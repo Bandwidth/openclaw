@@ -1,321 +1,407 @@
+import {
+  createChannelPartialDeliveryError,
+  isChannelPartialDeliveryError,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
+import { setReplyPayloadMetadata } from "openclaw/plugin-sdk/reply-payload-testing";
 import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
-import { sleep } from "openclaw/plugin-sdk/text-runtime";
+import { loadWebMedia } from "openclaw/plugin-sdk/web-media";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadWebMedia } from "../media.js";
-import type { WebInboundMsg } from "./types.js";
+import { createAcceptedWhatsAppSendResult } from "../inbound/send-result.test-helper.js";
+import { createTestWebInboundMessage } from "../inbound/test-message.test-helper.js";
+import type { AdmittedWebInboundMessage } from "../inbound/types.js";
+import { cacheInboundMessageMeta } from "../quoted-message.js";
+import { withWhatsAppSocketOperationTimeout } from "../socket-timing.js";
+import { whatsappOutboundLog } from "./loggers.js";
 
-vi.mock("openclaw/plugin-sdk/runtime-env", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/runtime-env")>();
-  return {
-    ...actual,
-    shouldLogVerbose: vi.fn(() => true),
-    logVerbose: vi.fn(),
-  };
-});
+const hoisted = vi.hoisted(() => ({
+  recordChannelActivity: vi.fn(),
+  transcodeAudioBufferToOpus: vi.fn(),
+}));
 
-vi.mock("openclaw/plugin-sdk/text-runtime", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/text-runtime")>();
-  return {
-    ...actual,
-    sleep: vi.fn(async () => {}),
-  };
-});
+vi.mock("openclaw/plugin-sdk/channel-activity-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/channel-activity-runtime")>()),
+  recordChannelActivity: (...args: unknown[]) => hoisted.recordChannelActivity(...args),
+}));
 
-vi.mock("../media.js", () => ({
+vi.mock("openclaw/plugin-sdk/media-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/media-runtime")>()),
+  transcodeAudioBufferToOpus: hoisted.transcodeAudioBufferToOpus,
+}));
+
+vi.mock("openclaw/plugin-sdk/runtime-env", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/runtime-env")>()),
+  shouldLogVerbose: vi.fn(() => true),
+  logVerbose: vi.fn(),
+}));
+
+vi.mock("openclaw/plugin-sdk/web-media", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/web-media")>()),
   loadWebMedia: vi.fn(),
 }));
 
 let deliverWebReply: typeof import("./deliver-reply.js").deliverWebReply;
+let createWhatsAppReplyTransportContext: typeof import("./deliver-reply.js").createWhatsAppReplyTransportContext;
 
-function makeMsg(): WebInboundMsg {
-  return {
-    from: "+10000000000",
-    to: "+20000000000",
-    id: "msg-1",
-    reply: vi.fn(async () => undefined),
-    sendMedia: vi.fn(async () => undefined),
-  } as unknown as WebInboundMsg;
-}
+type DeliveryParams = Parameters<typeof deliverWebReply>[0];
+type DeliveryOverrides = Partial<Omit<DeliveryParams, "replyResult" | "transport">>;
+type LoadedWebMedia = Awaited<ReturnType<typeof loadWebMedia>>;
+type LoadedMediaKind = LoadedWebMedia["kind"] | "file";
 
-function mockLoadedImageMedia() {
-  (
-    loadWebMedia as unknown as { mockResolvedValueOnce: (v: unknown) => void }
-  ).mockResolvedValueOnce({
-    buffer: Buffer.from("img"),
-    contentType: "image/jpeg",
-    kind: "image",
+function makeMsg() {
+  return createTestWebInboundMessage({
+    payload: { body: "latest batch body" },
+    platform: {
+      chatJid: "15551234567@s.whatsapp.net",
+      recipientJid: "+20000000000",
+      senderJid: "222@s.whatsapp.net",
+      reply: vi.fn(async () => createAcceptedWhatsAppSendResult("text", "reply-sent-1")),
+      sendMedia: vi.fn(async () => createAcceptedWhatsAppSendResult("media", "media-sent-1")),
+    },
+    admission: {
+      accountId: "work",
+      conversation: { kind: "group", id: "+10000000000" },
+      sender: { id: "222@s.whatsapp.net" },
+      senderAccess: { reasonCode: "group_policy_allowed" },
+    },
   });
 }
 
-function mockFirstSendMediaFailure(msg: WebInboundMsg, message: string) {
-  (
-    msg.sendMedia as unknown as { mockRejectedValueOnce: (v: unknown) => void }
-  ).mockRejectedValueOnce(new Error(message));
+function mockLoadedMedia(
+  bytes: string,
+  contentType: string | undefined,
+  kind: LoadedMediaKind,
+  fileName?: string,
+) {
+  vi.mocked(loadWebMedia).mockResolvedValueOnce({
+    buffer: Buffer.from(bytes),
+    contentType,
+    kind,
+    ...(fileName ? { fileName } : {}),
+  } as LoadedWebMedia);
 }
 
-function mockFirstReplyFailure(msg: WebInboundMsg, message: string) {
-  (msg.reply as unknown as { mockRejectedValueOnce: (v: unknown) => void }).mockRejectedValueOnce(
-    new Error(message),
-  );
+function replyText(msg: AdmittedWebInboundMessage): string {
+  return vi.mocked(msg.platform.reply).mock.calls[0]![0];
 }
 
-function mockSecondReplySuccess(msg: WebInboundMsg) {
-  (msg.reply as unknown as { mockResolvedValueOnce: (v: unknown) => void }).mockResolvedValueOnce(
-    undefined,
-  );
+function expectMedia(
+  msg: AdmittedWebInboundMessage,
+  payload: Record<string, unknown>,
+  callIndex = 0,
+) {
+  const [actual, options] = vi.mocked(msg.platform.sendMedia).mock.calls[callIndex]!;
+  expect(actual).toMatchObject(payload);
+  return { actual, options };
 }
 
-const replyLogger = {
-  info: vi.fn(),
-  warn: vi.fn(),
-};
+async function expectPartialDelivery(params: DeliveryParams, ids: string[], cause: Error) {
+  const failure: unknown = await deliverWebReply(params).catch((caught: unknown) => caught);
+  expect(isChannelPartialDeliveryError(failure)).toBe(true);
+  if (!isChannelPartialDeliveryError(failure)) {
+    throw new Error("accepted delivery receipt was not preserved");
+  }
+  expect(failure.deliveryResult.messageIds).toEqual(ids);
+  expect(failure.deliveryResult.receipt?.platformMessageIds).toEqual(ids);
+  expect(failure).toHaveProperty("cause", cause);
+  return failure;
+}
 
-async function expectReplySuppressed(replyResult: { text: string; isReasoning?: boolean }) {
+async function createSocketOperationTimeoutError(): Promise<unknown> {
+  vi.useFakeTimers();
+  try {
+    const failurePromise = withWhatsAppSocketOperationTimeout(
+      "sendMessage",
+      new Promise<never>(() => {}),
+      1_000,
+    ).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+    return await failurePromise;
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+}
+
+const replyLogger = { info: vi.fn(), warn: vi.fn() };
+
+function createDelivery(
+  replyResult: DeliveryParams["replyResult"],
+  overrides: DeliveryOverrides = {},
+): { msg: AdmittedWebInboundMessage; params: DeliveryParams } {
   const msg = makeMsg();
-  await deliverWebReply({
-    replyResult,
+  return {
     msg,
-    maxMediaBytes: 1024 * 1024,
-    textLimit: 200,
-    replyLogger,
-    skipLog: true,
-  });
-  expect(msg.reply).not.toHaveBeenCalled();
-  expect(msg.sendMedia).not.toHaveBeenCalled();
+    params: {
+      replyResult,
+      transport: createWhatsAppReplyTransportContext(msg),
+      maxMediaBytes: 1024 * 1024,
+      textLimit: 200,
+      replyLogger,
+      ...overrides,
+    },
+  };
+}
+
+function createImageDelivery(text: string, overrides: DeliveryOverrides = {}, replyToId?: string) {
+  const delivery = createDelivery(
+    { text, mediaUrl: "http://example.com/img.jpg", ...(replyToId ? { replyToId } : {}) },
+    overrides,
+  );
+  mockLoadedMedia("img", "image/jpeg", "image");
+  return delivery;
+}
+
+async function deliver(
+  replyResult: DeliveryParams["replyResult"],
+  overrides: DeliveryOverrides = {},
+) {
+  const { msg, params } = createDelivery(replyResult, overrides);
+  await deliverWebReply(params);
+  return msg;
 }
 
 describe("deliverWebReply", () => {
   beforeAll(async () => {
-    vi.resetModules();
-    ({ deliverWebReply } = await import("./deliver-reply.js"));
+    ({ createWhatsAppReplyTransportContext, deliverWebReply } = await import("./deliver-reply.js"));
   });
+  beforeEach(() => vi.clearAllMocks());
 
-  it("suppresses payloads flagged as reasoning", async () => {
-    await expectReplySuppressed({ text: "Reasoning:\n_hidden_", isReasoning: true });
-  });
-
-  it("suppresses payloads that start with reasoning prefix text", async () => {
-    await expectReplySuppressed({ text: "   \n Reasoning:\n_hidden_" });
-  });
-
-  it("does not suppress messages that mention Reasoning: mid-text", async () => {
-    const msg = makeMsg();
-
-    await deliverWebReply({
-      replyResult: { text: "Intro line\nReasoning: appears in content but is not a prefix" },
-      msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 200,
-      replyLogger,
-      skipLog: true,
-    });
-
-    expect(msg.reply).toHaveBeenCalledTimes(1);
-    expect(msg.reply).toHaveBeenCalledWith(
-      "Intro line\nReasoning: appears in content but is not a prefix",
-    );
-  });
-
-  it("sends chunked text replies and logs a summary", async () => {
-    const msg = makeMsg();
-
-    await deliverWebReply({
-      replyResult: { text: "aaaaaa" },
-      msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 3,
-      replyLogger,
-      skipLog: true,
-    });
-
-    expect(msg.reply).toHaveBeenCalledTimes(2);
-    expect(msg.reply).toHaveBeenNthCalledWith(1, "aaa");
-    expect(msg.reply).toHaveBeenNthCalledWith(2, "aaa");
-    expect(replyLogger.info).toHaveBeenCalledWith(expect.any(Object), "auto-reply sent (text)");
-  });
-
-  it.each(["connection closed", "operation timed out"])(
-    "retries text send on transient failure: %s",
-    async (errorMessage) => {
-      const msg = makeMsg();
-      mockFirstReplyFailure(msg, errorMessage);
-      mockSecondReplySuccess(msg);
-
-      await deliverWebReply({
-        replyResult: { text: "hi" },
-        msg,
-        maxMediaBytes: 1024 * 1024,
-        textLimit: 200,
-        replyLogger,
-        skipLog: true,
-      });
-
-      expect(msg.reply).toHaveBeenCalledTimes(2);
-      expect(sleep).toHaveBeenCalledWith(500);
+  it.each([false, true])(
+    "keeps delivered text and media captions out of diagnostics (media=%s)",
+    async (hasMedia) => {
+      const text = "private outbound WhatsApp message with confidential account details";
+      const { msg, params } = hasMedia ? createImageDelivery(text) : createDelivery({ text });
+      await deliverWebReply(params);
+      if (hasMedia) {
+        expectMedia(msg, { caption: text });
+      } else {
+        expect(replyText(msg)).toBe(text);
+      }
+      expect(replyLogger.info).toHaveBeenCalled();
+      for (const calls of [replyLogger.info.mock.calls, vi.mocked(logVerbose).mock.calls]) {
+        expect(JSON.stringify(calls)).not.toContain(text);
+        if (hasMedia) {
+          expect(JSON.stringify(calls)).not.toContain("http://example.com/img.jpg");
+        }
+      }
     },
   );
 
-  it("sends image media with caption and then remaining text", async () => {
-    const msg = makeMsg();
-    const mediaLocalRoots = ["/tmp/workspace-work"];
-    mockLoadedImageMedia();
-
-    await deliverWebReply({
-      replyResult: { text: "aaaaaa", mediaUrl: "http://example.com/img.jpg" },
-      msg,
-      mediaLocalRoots,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 3,
-      replyLogger,
-      skipLog: true,
+  it("does not resend an accepted reply when its transport reports a disconnect afterward", async () => {
+    const { msg, params } = createDelivery({ text: "already delivered" });
+    const disconnect = new Error("connection closed");
+    const acceptedFailure = createChannelPartialDeliveryError(disconnect, {
+      messageIds: ["reply-already-accepted"],
+      visibleReplySent: true,
     });
+    vi.mocked(msg.platform.reply).mockRejectedValue(acceptedFailure);
 
-    expect(loadWebMedia).toHaveBeenCalledWith("http://example.com/img.jpg", {
-      maxBytes: 1024 * 1024,
-      localRoots: mediaLocalRoots,
-    });
-
-    expect(msg.sendMedia).toHaveBeenCalledWith(
-      expect.objectContaining({
-        image: expect.any(Buffer),
-        caption: "aaa",
-        mimetype: "image/jpeg",
-      }),
-    );
-    expect(msg.reply).toHaveBeenCalledWith("aaa");
-    expect(replyLogger.info).toHaveBeenCalledWith(expect.any(Object), "auto-reply sent (media)");
-    expect(logVerbose).toHaveBeenCalled();
+    const failure = await expectPartialDelivery(params, ["reply-already-accepted"], disconnect);
+    expect(failure).not.toBe(acceptedFailure);
+    expect(failure).toMatchObject({ sentBeforeError: true, visibleReplySent: true });
+    expect(msg.platform.reply).toHaveBeenCalledOnce();
   });
 
-  it("retries media send on transient failure", async () => {
-    const msg = makeMsg();
-    mockLoadedImageMedia();
-    mockFirstSendMediaFailure(msg, "socket reset");
-    (
-      msg.sendMedia as unknown as { mockResolvedValueOnce: (v: unknown) => void }
-    ).mockResolvedValueOnce(undefined);
+  it.each([{ text: "hidden", isReasoning: true }, { text: " > Reasoning:\n> _hidden_" }])(
+    "suppresses reasoning payloads: %j",
+    async (payload) => {
+      const msg = await deliver(payload);
+      expect(msg.platform.reply).not.toHaveBeenCalled();
+      expect(msg.platform.sendMedia).not.toHaveBeenCalled();
+    },
+  );
 
-    await deliverWebReply({
-      replyResult: { text: "caption", mediaUrl: "http://example.com/img.jpg" },
-      msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 200,
-      replyLogger,
-      skipLog: true,
+  it("retains an accepted auto-reply receipt when outbound activity bookkeeping fails", async () => {
+    const activityError = new Error("auto-reply activity bookkeeping disconnected");
+    hoisted.recordChannelActivity.mockImplementationOnce(() => {
+      throw activityError;
     });
+    const { msg, params } = createDelivery({ text: "already accepted" });
 
-    expect(msg.sendMedia).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalledWith(500);
+    await expectPartialDelivery(params, ["reply-sent-1"], activityError);
+    expect(msg.platform.reply).toHaveBeenCalledOnce();
+    expect(hoisted.recordChannelActivity).toHaveBeenCalledOnce();
   });
 
-  it("falls back to text-only when the first media send fails", async () => {
-    const msg = makeMsg();
-    mockLoadedImageMedia();
-    mockFirstSendMediaFailure(msg, "boom");
+  it("merges earlier accepted chunks with a nested accepted-chunk bookkeeping failure", async () => {
+    const bookkeepingError = new Error("second accepted chunk bookkeeping failed");
+    const firstChunk = createAcceptedWhatsAppSendResult("text", "first");
+    const secondChunk = createAcceptedWhatsAppSendResult("text", "second");
+    const { msg, params } = createDelivery({ text: "aaaaaa" }, { textLimit: 3 });
+    vi.mocked(msg.platform.reply)
+      .mockResolvedValueOnce(firstChunk)
+      .mockRejectedValueOnce(
+        createChannelPartialDeliveryError(bookkeepingError, {
+          messageIds: [secondChunk.messageId],
+          receipt: secondChunk.receipt,
+          visibleReplySent: true,
+        }),
+      );
 
-    await deliverWebReply({
-      replyResult: { text: "caption", mediaUrl: "http://example.com/img.jpg" },
-      msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 20,
-      replyLogger,
-      skipLog: true,
-    });
-
-    expect(msg.reply).toHaveBeenCalledTimes(1);
-    expect(
-      String((msg.reply as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]?.[0]),
-    ).toContain("⚠️ Media failed");
-    expect(replyLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ mediaUrl: "http://example.com/img.jpg" }),
-      "failed to send web media reply",
-    );
+    await expectPartialDelivery(params, ["first", "second"], bookkeepingError);
+    expect(msg.platform.reply).toHaveBeenCalledTimes(2);
+    expect(hoisted.recordChannelActivity).toHaveBeenCalledOnce();
   });
 
-  it("sends audio media as ptt voice note", async () => {
-    const msg = makeMsg();
-    (
-      loadWebMedia as unknown as { mockResolvedValueOnce: (v: unknown) => void }
-    ).mockResolvedValueOnce({
-      buffer: Buffer.from("aud"),
-      contentType: "audio/ogg",
-      kind: "audio",
+  it("rejects text replies that Baileys did not accept without recording outbound activity", async () => {
+    const { msg, params } = createDelivery({ text: "hello" });
+    vi.mocked(msg.platform.reply).mockResolvedValueOnce({
+      ...createAcceptedWhatsAppSendResult("text", "unknown"),
+      receipt: undefined,
+      keys: [],
+      providerAccepted: false,
     });
 
-    await deliverWebReply({
-      replyResult: { text: "cap", mediaUrl: "http://example.com/a.ogg" },
-      msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 200,
-      replyLogger,
-      skipLog: true,
-    });
+    await expect(deliverWebReply(params)).rejects.toBeInstanceOf(PlatformMessageNotDispatchedError);
 
-    expect(msg.sendMedia).toHaveBeenCalledWith(
-      expect.objectContaining({
-        audio: expect.any(Buffer),
-        ptt: true,
-        mimetype: "audio/ogg",
-        caption: "cap",
-      }),
-    );
+    expect(msg.platform.reply).toHaveBeenCalledOnce();
+    expect(hoisted.recordChannelActivity).not.toHaveBeenCalled();
   });
 
-  it("sends video media", async () => {
-    const msg = makeMsg();
-    (
-      loadWebMedia as unknown as { mockResolvedValueOnce: (v: unknown) => void }
-    ).mockResolvedValueOnce({
-      buffer: Buffer.from("vid"),
-      contentType: "video/mp4",
-      kind: "video",
-    });
-
-    await deliverWebReply({
-      replyResult: { text: "cap", mediaUrl: "http://example.com/v.mp4" },
-      msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 200,
-      replyLogger,
-      skipLog: true,
-    });
-
-    expect(msg.sendMedia).toHaveBeenCalledWith(
-      expect.objectContaining({
-        video: expect.any(Buffer),
-        caption: "cap",
-        mimetype: "video/mp4",
-      }),
-    );
+  it.each([
+    [
+      'Before\n<function_calls>\n  <invoke name="send_message">\n    <parameter name="text"><b>hidden</b></parameter>\n  </invoke>\n</function_calls>\n<div>After</div>',
+      "Before\n\nAfter\n",
+    ],
+    ["\n \n    indented block", "    indented block"],
+  ])("sanitizes text while preserving visible whitespace: %j", async (text, expected) => {
+    const msg = await deliver({ text }, { textLimit: 4000 });
+    expect(msg.platform.reply).toHaveBeenCalledTimes(1);
+    expect(msg.platform.reply).toHaveBeenCalledWith(expected, undefined);
   });
 
-  it("sends non-audio/image/video media as document", async () => {
-    const msg = makeMsg();
-    (
-      loadWebMedia as unknown as { mockResolvedValueOnce: (v: unknown) => void }
-    ).mockResolvedValueOnce({
-      buffer: Buffer.from("bin"),
-      contentType: undefined,
-      kind: "file",
-      fileName: "x.bin",
+  it("does not retry terminal socket operation timeouts", async () => {
+    const { msg, params } = createDelivery({ text: "hi" });
+    const timeout = await createSocketOperationTimeoutError();
+    vi.mocked(msg.platform.reply).mockRejectedValueOnce(timeout);
+
+    await expect(deliverWebReply(params)).rejects.toBe(timeout);
+
+    expect(msg.platform.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks errors visible after accepted media delivery", async () => {
+    const { msg, params } = createImageDelivery("captiontail", { textLimit: 7 });
+    const error = new Error("tail send failed");
+    vi.mocked(msg.platform.reply).mockRejectedValue(error);
+
+    await expect(deliverWebReply(params)).rejects.toMatchObject({
+      sentBeforeError: true,
+      visibleReplySent: true,
     });
 
-    await deliverWebReply({
-      replyResult: { text: "cap", mediaUrl: "http://example.com/x.bin" },
+    expect(msg.platform.sendMedia).toHaveBeenCalledTimes(1);
+    expect(msg.platform.reply).toHaveBeenCalled();
+  });
+
+  it("keeps an explicit target on media and trailing text in first mode", async () => {
+    const { msg, params } = createImageDelivery("captiontrail", { textLimit: 7 }, "reply-2");
+    msg.admission.account.replyToMode = "first";
+    params.transport = createWhatsAppReplyTransportContext(msg);
+    setReplyPayloadMetadata(params.replyResult, { replyToIdExplicit: true });
+    cacheInboundMessageMeta("work", "15551234567@s.whatsapp.net", "reply-2", {
+      participant: "111@s.whatsapp.net",
+      body: "quoted media body",
+      fromMe: true,
+    });
+
+    await deliverWebReply(params);
+
+    const { options } = expectMedia(msg, {
+      image: expect.any(Buffer),
+      caption: "caption",
+      mimetype: "image/jpeg",
+    });
+    expect(replyText(msg)).toBe("trail");
+    for (const sentOptions of [options, vi.mocked(msg.platform.reply).mock.calls[0]![1]]) {
+      expect(sentOptions?.quoted?.key).toMatchObject({
+        id: "reply-2",
+        fromMe: true,
+        participant: "111@s.whatsapp.net",
+      });
+      expect(sentOptions?.quoted?.message).toEqual({ conversation: "quoted media body" });
+    }
+  });
+
+  it("quotes only the image when first-mode delivery splits its caption", async () => {
+    const { msg, params } = createImageDelivery("captiontrail", { textLimit: 7 }, "reply-2");
+    msg.admission.account.replyToMode = "first";
+    params.transport = createWhatsAppReplyTransportContext(msg);
+    cacheInboundMessageMeta("work", msg.platform.chatJid, "reply-2", { body: "original message" });
+
+    await deliverWebReply(params);
+
+    expect(expectMedia(msg, { caption: "caption" }).options?.quoted?.key.id).toBe("reply-2");
+    expect(msg.platform.reply).toHaveBeenCalledWith("trail", undefined);
+  });
+
+  it("still attempts later media after the first media fails", async () => {
+    const { msg, params } = createDelivery({
+      text: "caption",
+      mediaUrls: ["http://example.com/bad.jpg", "http://example.com/good.pdf"],
+    });
+    mockLoadedMedia("bad", "image/jpeg", "image");
+    mockLoadedMedia("good", "application/pdf", "file", "good.pdf");
+    const errorDetail = "upload failed for http://example.com/bad.jpg";
+    vi.mocked(msg.platform.sendMedia).mockRejectedValueOnce(new Error(errorDetail));
+
+    const outboundError = vi.spyOn(whatsappOutboundLog, "error").mockImplementation(() => {});
+    try {
+      await deliverWebReply(params);
+      expect(outboundError).toHaveBeenCalled();
+      expect(JSON.stringify(outboundError.mock.calls)).not.toContain(errorDetail);
+      expect(replyLogger.warn).toHaveBeenCalledWith(
+        { to: "+10000000000" },
+        "failed to send web media reply",
+      );
+      expect(JSON.stringify(replyLogger.warn.mock.calls)).not.toContain(errorDetail);
+    } finally {
+      outboundError.mockRestore();
+    }
+
+    expect(msg.platform.sendMedia).toHaveBeenCalledTimes(2);
+    const { actual, options } = expectMedia(
       msg,
-      maxMediaBytes: 1024 * 1024,
-      textLimit: 200,
-      replyLogger,
-      skipLog: true,
-    });
-
-    expect(msg.sendMedia).toHaveBeenCalledWith(
-      expect.objectContaining({
+      {
         document: expect.any(Buffer),
-        fileName: "x.bin",
-        caption: "cap",
-        mimetype: "application/octet-stream",
-      }),
+        fileName: "good.pdf",
+        mimetype: "application/pdf",
+      },
+      1,
     );
+    expect(actual).toHaveProperty("caption", undefined);
+    expect(options).toBeUndefined();
+    expect(msg.platform.reply).toHaveBeenCalledTimes(1);
+    expect(replyText(msg)).toContain("⚠️ Media failed");
+    expect(replyText(msg)).not.toContain(errorDetail);
+  });
+
+  it.each(["ogg", "mp3", "pdf"] as const)("delivers native %s with safe metadata", async (ext) => {
+    const audio = ext !== "pdf";
+    const mime = { ogg: "audio/ogg", mp3: "audio/mpeg", pdf: "application/pdf" }[ext];
+    hoisted.transcodeAudioBufferToOpus.mockResolvedValue(Buffer.from("opus-output"));
+    mockLoadedMedia(ext, mime, audio ? "audio" : "file", ext === "mp3" ? "voice.mp3" : undefined);
+    const msg = await deliver({
+      text: "cap",
+      mediaUrl: audio
+        ? `http://example.com/a.${ext}`
+        : "https://example.com/report.pdf?X-Amz-Signature=secret#frag",
+    });
+    const { actual, options } = expectMedia(
+      msg,
+      audio
+        ? {
+            audio: Buffer.from("opus-output"),
+            ptt: true,
+            mimetype: "audio/ogg; codecs=opus",
+          }
+        : { document: expect.any(Buffer), fileName: "report.pdf", caption: "cap", mimetype: mime },
+    );
+    expect(options).toBeUndefined();
+    if (audio) {
+      expect(actual).not.toHaveProperty("caption");
+      expect(msg.platform.reply).toHaveBeenCalledWith("cap", undefined);
+    }
   });
 });

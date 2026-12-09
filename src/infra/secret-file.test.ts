@@ -1,189 +1,183 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createTrackedTempDirs } from "../test-utils/tracked-temp-dirs.js";
 import {
   DEFAULT_SECRET_FILE_MAX_BYTES,
-  loadSecretFileSync,
+  PRIVATE_SECRET_DIR_MODE,
+  PRIVATE_SECRET_FILE_MODE,
   readSecretFileSync,
+  readSecretFile,
   tryReadSecretFileSync,
+  writePrivateSecretFileAtomic,
 } from "./secret-file.js";
 
 const tempDirs = createTrackedTempDirs();
 const createTempDir = () => tempDirs.make("openclaw-secret-file-test-");
 
-afterEach(async () => {
-  await tempDirs.cleanup();
+afterEach(() => tempDirs.cleanup());
+
+async function secret(content: string) {
+  const file = path.join(await createTempDir(), "secret.txt");
+  await fsPromises.writeFile(file, content, "utf8");
+  return file;
+}
+const writeSecret = (rootDir: string, filePath = path.join(rootDir, "nested", "auth.json")) =>
+  writePrivateSecretFileAtomic({ rootDir, filePath, content: '{"ok":true}\n' });
+const diagnostic = { configPath: "channels.telegram.tokenFile" };
+const read = (file: string, options?: Parameters<typeof readSecretFileSync>[2]) =>
+  readSecretFileSync(file, "Gateway password", options);
+const tryRead = (file?: string) =>
+  tryReadSecretFileSync(file, "Telegram bot token", undefined, diagnostic);
+const mode = async (file: string) => (await fsPromises.stat(file)).mode & 0o777;
+
+async function symlink(target: string) {
+  const link = path.join(await createTempDir(), "secret-link.txt");
+  await fsPromises.symlink(target, link);
+  return link;
+}
+
+it("rejects blank file paths", () => {
+  expect(() => read("   ")).toThrow("Gateway password file path is empty.");
 });
 
-async function expectSecretFileError(params: {
-  setup: (dir: string) => Promise<string>;
-  expectedMessage: (file: string) => string;
-  secretLabel?: string;
-  options?: Parameters<typeof readSecretFileSync>[2];
-}): Promise<void> {
-  const dir = await createTempDir();
-  const file = await params.setup(dir);
-  expect(() =>
-    readSecretFileSync(file, params.secretLabel ?? "Gateway password", params.options),
-  ).toThrow(params.expectedMessage(file));
-}
+it("reads and trims a regular secret file", async () => {
+  const file = await secret(" top-secret \n");
 
-async function createSecretPath(setup: (dir: string) => Promise<string>): Promise<string> {
-  const dir = await createTempDir();
-  return setup(dir);
-}
+  expect(read(file)).toBe("top-secret");
+  expect(tryReadSecretFileSync(file, "Gateway password")).toBe("top-secret");
+});
 
-describe("readSecretFileSync", () => {
-  it("rejects blank file paths", () => {
-    expect(() => readSecretFileSync("   ", "Gateway password")).toThrow(
-      "Gateway password file path is empty.",
+it("preserves the underlying cause when throwing for missing files", async () => {
+  const file = path.join(await createTempDir(), "missing-secret.txt");
+  assert.throws(
+    () => read(file),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      expect(error.message).toContain(`Failed to inspect Gateway password file at ${file}:`);
+      expect(error.cause).toBeInstanceOf(Error);
+      return true;
+    },
+  );
+});
+
+it.each([
+  [
+    "oversized",
+    () => secret("x".repeat(DEFAULT_SECRET_FILE_MAX_BYTES + 1)),
+    `exceeds ${DEFAULT_SECRET_FILE_MAX_BYTES} bytes.`,
+  ],
+  ["non-regular", createTempDir, "must be a regular file."],
+  ["symlink", async () => symlink(await secret("top-secret\n")), "must not be a symlink."],
+  ["empty", () => secret(" \n\t "), "is empty."],
+] as const)("rejects %s secret files", async (kind, setup, message) => {
+  const file = await setup();
+  expect(() => read(file, kind === "symlink" ? { rejectSymlink: true } : undefined)).toThrow(
+    `Gateway password file at ${file} ${message}`,
+  );
+});
+
+it("throws from the try helper for rejected files", async () => {
+  const target = await secret("top-secret\n");
+  const file = await symlink(target);
+
+  expect(() => tryReadSecretFileSync(file, "Telegram bot token", { rejectSymlink: true })).toThrow(
+    `Telegram bot token file at ${file} must not be a symlink.`,
+  );
+});
+
+it.each(["   ", undefined])("returns undefined for absent path %j", (file) => {
+  expect(tryReadSecretFileSync(file, "Telegram bot token")).toBeUndefined();
+});
+it.each(["invalid-path", "not-found"] as const)("redacts a configured %s file", async (reason) => {
+  const file =
+    reason === "invalid-path"
+      ? await secret(" \n\t ")
+      : path.join(await createTempDir(), "missing-token.txt");
+  const result = tryRead(file);
+  expect(result).toEqual({
+    status: "configured_unavailable",
+    diagnostic: {
+      code: "CREDENTIAL_FILE_UNAVAILABLE",
+      path: "channels.telegram.tokenFile",
+      reason,
+    },
+  });
+  expect(JSON.stringify(result)).not.toContain(file);
+});
+
+it("distinguishes missing input from an unavailable configured file", () => {
+  expect(tryRead()).toEqual({ status: "missing" });
+});
+it.each([false, true])("writes private files (existing directory: %s)", async (existing) => {
+  const dir = await createTempDir();
+  const file = path.join(dir, "nested", "auth.json");
+  if (existing) {
+    await fsPromises.mkdir(path.dirname(file), { mode: 0o777 });
+  }
+  await writeSecret(dir, file);
+
+  expect(read(file)).toBe('{"ok":true}');
+  if (process.platform !== "win32") {
+    expect([await mode(path.dirname(file)), await mode(file)]).toEqual([
+      PRIVATE_SECRET_DIR_MODE,
+      PRIVATE_SECRET_FILE_MODE,
+    ]);
+  }
+});
+
+it.each(["file", "parent", "root"] as const)("rejects a symlinked %s", async (kind) => {
+  const dir = await createTempDir();
+  const target = kind === "file" ? await secret("outside") : await createTempDir();
+  const link = path.join(dir, kind === "file" ? "nested/auth.json" : kind);
+  if (kind === "file") {
+    await fsPromises.mkdir(path.dirname(link));
+  }
+  if (kind === "root" && process.platform !== "win32") {
+    await fsPromises.chmod(target, 0o777);
+  }
+  await fsPromises.symlink(target, link);
+  await expect(
+    writeSecret(
+      kind === "root" ? link : dir,
+      kind === "file" ? link : path.join(link, "auth.json"),
+    ),
+  ).rejects.toThrow("must not be a symlink");
+  if (kind === "root" && process.platform !== "win32") {
+    expect(await mode(target)).toBe(0o777);
+  }
+});
+
+it("reads live file credentials off the main thread and preserves validation errors", async () => {
+  const file = await secret("first-placeholder");
+  const link = await symlink(file);
+  expect(await readSecretFile(file, "Credential")).toBe("first-placeholder");
+  const reads = vi.spyOn(fs, "lstatSync");
+  try {
+    await fsPromises.writeFile(file, "second-placeholder");
+    expect(await readSecretFile(file, "Credential")).toBe("second-placeholder");
+    expect(reads).not.toHaveBeenCalled();
+    await expect(readSecretFile(link, "Credential", { rejectSymlink: true })).rejects.toMatchObject(
+      { code: "symlink" },
     );
-  });
-
-  it("reads and trims a regular secret file", async () => {
-    const dir = await createTempDir();
-    const file = path.join(dir, "secret.txt");
-    await writeFile(file, " top-secret \n", "utf8");
-
-    expect(readSecretFileSync(file, "Gateway password")).toBe("top-secret");
-    expect(tryReadSecretFileSync(file, "Gateway password")).toBe("top-secret");
-  });
-
-  it.each([
-    {
-      name: "surfaces resolvedPath and error details for missing files",
-      assert: (file: string) => {
-        expect(loadSecretFileSync(file, "Gateway password")).toMatchObject({
-          ok: false,
-          resolvedPath: file,
-          message: expect.stringContaining(`Failed to inspect Gateway password file at ${file}:`),
-          error: expect.any(Error),
+    await expect(readSecretFile(file, "Credential", { maxBytes: 1 })).rejects.toMatchObject({
+      code: "too-large",
+    });
+    await readSecretFile(path.join(path.dirname(file), "missing"), "Credential").then(
+      () => assert.fail("Expected a missing-file error"),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        expect(error).toHaveProperty("code", "not-found");
+        expect(error.cause).toMatchObject({
+          code: "ENOENT",
+          message: expect.stringContaining("ENOENT"),
         });
       },
-    },
-    {
-      name: "preserves the underlying cause when throwing for missing files",
-      assert: (file: string) => {
-        let thrown: Error | undefined;
-        try {
-          readSecretFileSync(file, "Gateway password");
-        } catch (error) {
-          thrown = error as Error;
-        }
-
-        expect(thrown).toBeInstanceOf(Error);
-        expect(thrown?.message).toContain(`Failed to inspect Gateway password file at ${file}:`);
-        expect((thrown as Error & { cause?: unknown }).cause).toBeInstanceOf(Error);
-      },
-    },
-  ])("$name", async ({ assert }) => {
-    const file = await createSecretPath(async (dir) => path.join(dir, "missing-secret.txt"));
-    assert(file);
-  });
-
-  it.each([
-    {
-      name: "rejects files larger than the secret-file limit",
-      setup: async (dir: string) => {
-        const file = path.join(dir, "secret.txt");
-        await writeFile(file, "x".repeat(DEFAULT_SECRET_FILE_MAX_BYTES + 1), "utf8");
-        return file;
-      },
-      expectedMessage: (file: string) =>
-        `Gateway password file at ${file} exceeds ${DEFAULT_SECRET_FILE_MAX_BYTES} bytes.`,
-    },
-    {
-      name: "rejects non-regular files",
-      setup: async (dir: string) => {
-        const nestedDir = path.join(dir, "secret-dir");
-        await mkdir(nestedDir);
-        return nestedDir;
-      },
-      expectedMessage: (file: string) => `Gateway password file at ${file} must be a regular file.`,
-    },
-    {
-      name: "rejects symlinks when configured",
-      setup: async (dir: string) => {
-        const target = path.join(dir, "target.txt");
-        const link = path.join(dir, "secret-link.txt");
-        await writeFile(target, "top-secret\n", "utf8");
-        await symlink(target, link);
-        return link;
-      },
-      options: { rejectSymlink: true },
-      expectedMessage: (file: string) => `Gateway password file at ${file} must not be a symlink.`,
-    },
-    {
-      name: "rejects empty secret files after trimming",
-      setup: async (dir: string) => {
-        const file = path.join(dir, "secret.txt");
-        await writeFile(file, " \n\t ", "utf8");
-        return file;
-      },
-      expectedMessage: (file: string) => `Gateway password file at ${file} is empty.`,
-    },
-  ])("$name", async ({ setup, expectedMessage, options }) => {
-    await expectSecretFileError({ setup, expectedMessage, options });
-  });
-
-  it.each([
-    {
-      name: "exposes resolvedPath on non-throwing read failures",
-      pathValue: async () =>
-        createSecretPath(async (dir) => {
-          const file = path.join(dir, "secret.txt");
-          await writeFile(file, " \n\t ", "utf8");
-          return file;
-        }),
-      label: "Gateway password",
-      options: undefined,
-      helper: "load" as const,
-      expected: (file: string | undefined) => ({
-        ok: false,
-        resolvedPath: file,
-        message: `Gateway password file at ${file} is empty.`,
-      }),
-    },
-    {
-      name: "returns undefined from the non-throwing helper for rejected files",
-      pathValue: async () =>
-        createSecretPath(async (dir) => {
-          const target = path.join(dir, "target.txt");
-          const link = path.join(dir, "secret-link.txt");
-          await writeFile(target, "top-secret\n", "utf8");
-          await symlink(target, link);
-          return link;
-        }),
-      label: "Telegram bot token",
-      options: { rejectSymlink: true },
-      helper: "try" as const,
-      expected: () => undefined,
-    },
-    {
-      name: "returns undefined from the non-throwing helper for blank file paths",
-      pathValue: async () => "   ",
-      label: "Telegram bot token",
-      options: undefined,
-      helper: "try" as const,
-      expected: () => undefined,
-    },
-    {
-      name: "returns undefined from the non-throwing helper for missing path values",
-      pathValue: async () => undefined,
-      label: "Telegram bot token",
-      options: undefined,
-      helper: "try" as const,
-      expected: () => undefined,
-    },
-  ])("$name", async ({ pathValue, label, options, helper, expected }) => {
-    const file = await pathValue();
-    if (helper === "load") {
-      expect(loadSecretFileSync(file as string, label, options)).toMatchObject(
-        (expected as (file: string | undefined) => Record<string, unknown>)(file),
-      );
-      return;
-    }
-    expect(tryReadSecretFileSync(file, label, options)).toBe((expected as () => undefined)());
-  });
+    );
+    expect(reads).not.toHaveBeenCalled();
+  } finally {
+    reads.mockRestore();
+  }
 });

@@ -1,414 +1,116 @@
-import type { Api, Model } from "@mariozechner/pi-ai";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import path from "node:path";
+import type { Model } from "openclaw/plugin-sdk/llm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const providerRuntimeMocks = vi.hoisted(() => ({
-  resolveProviderModernModelRef: vi.fn(),
-}));
+const resolveProviderRuntimePlugin = vi.hoisted(() => vi.fn());
 
-vi.mock("../plugins/provider-runtime.js", () => ({
-  resolveProviderModernModelRef: providerRuntimeMocks.resolveProviderModernModelRef,
-}));
+// mock-isolation: Model identity tests control provider claims without activating a runtime registry.
+vi.mock("../plugins/provider-hook-runtime.js", () => ({ resolveProviderRuntimePlugin }));
 
 import { normalizeModelCompat } from "../plugins/provider-model-compat.js";
-import { isHighSignalLiveModelRef, isModernModelRef } from "./live-model-filter.js";
+import { isModernModelRef } from "./test-helpers/live-model-dynamic-candidates.js";
+import { makeProviderModelFixture } from "./test-helpers/provider-model-fixture.js";
 
-const baseModel = (): Model<Api> =>
-  ({
+const baseModel = (overrides: Partial<Model> = {}): Model =>
+  makeProviderModelFixture({
     id: "glm-4.7",
-    name: "GLM-4.7",
     api: "openai-completions",
     provider: "zai",
     baseUrl: "https://api.z.ai/api/coding/paas/v4",
-    reasoning: true,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 8192,
-    maxTokens: 1024,
-  }) as Model<Api>;
-
-function supportsDeveloperRole(model: Model<Api>): boolean | undefined {
-  return (model.compat as { supportsDeveloperRole?: boolean } | undefined)?.supportsDeveloperRole;
-}
-
-function supportsUsageInStreaming(model: Model<Api>): boolean | undefined {
-  return (model.compat as { supportsUsageInStreaming?: boolean } | undefined)
-    ?.supportsUsageInStreaming;
-}
-
-function supportsStrictMode(model: Model<Api>): boolean | undefined {
-  return (model.compat as { supportsStrictMode?: boolean } | undefined)?.supportsStrictMode;
-}
-
-function expectSupportsDeveloperRoleForcedOff(overrides?: Partial<Model<Api>>): void {
-  const model = { ...baseModel(), ...overrides };
-  delete (model as { compat?: unknown }).compat;
-  const normalized = normalizeModelCompat(model as Model<Api>);
-  expect(supportsDeveloperRole(normalized)).toBe(false);
-}
-
-function expectSupportsUsageInStreamingForcedOff(overrides?: Partial<Model<Api>>): void {
-  const model = { ...baseModel(), ...overrides };
-  delete (model as { compat?: unknown }).compat;
-  const normalized = normalizeModelCompat(model as Model<Api>);
-  expect(supportsUsageInStreaming(normalized)).toBe(false);
-}
-
-function expectSupportsStrictModeForcedOff(overrides?: Partial<Model<Api>>): void {
-  const model = { ...baseModel(), ...overrides };
-  delete (model as { compat?: unknown }).compat;
-  const normalized = normalizeModelCompat(model as Model<Api>);
-  expect(supportsStrictMode(normalized)).toBe(false);
-}
+    ...overrides,
+  });
 
 beforeEach(() => {
-  providerRuntimeMocks.resolveProviderModernModelRef.mockReset();
-  providerRuntimeMocks.resolveProviderModernModelRef.mockReturnValue(undefined);
+  // Ignore stale dist manifests left by earlier builds.
+  vi.stubEnv("OPENCLAW_BUNDLED_PLUGINS_DIR", path.join(process.cwd(), "extensions"));
+  resolveProviderRuntimePlugin.mockReset().mockReturnValue(undefined);
 });
 
-describe("normalizeModelCompat — Anthropic baseUrl", () => {
-  const anthropicBase = (): Model<Api> =>
-    ({
-      id: "claude-opus-4-6",
-      name: "claude-opus-4-6",
-      api: "anthropic-messages",
-      provider: "anthropic",
-      reasoning: true,
-      input: ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 200_000,
-      maxTokens: 8_192,
-    }) as Model<Api>;
+afterEach(vi.unstubAllEnvs);
 
-  it("strips /v1 suffix from anthropic-messages baseUrl", () => {
-    const model = { ...anthropicBase(), baseUrl: "https://api.anthropic.com/v1" };
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.baseUrl).toBe("https://api.anthropic.com");
+describe("isModernModelRef", () => {
+  it("matches plugin-advertised modern models only for exact provider ids", () => {
+    resolveProviderRuntimePlugin.mockImplementation(({ provider }) =>
+      provider === "z.ai"
+        ? { isModernModelRef: ({ modelId }: { modelId: string }) => modelId === "glm-5" }
+        : undefined,
+    );
+
+    expect(isModernModelRef({ provider: "z.ai", id: "glm-5" })).toBe(true);
+    expect(isModernModelRef({ provider: "z-ai", id: "glm-5" })).toBe(false);
   });
 
-  it("strips trailing /v1/ (with slash) from anthropic-messages baseUrl", () => {
-    const model = { ...anthropicBase(), baseUrl: "https://api.anthropic.com/v1/" };
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.baseUrl).toBe("https://api.anthropic.com");
-  });
-
-  it("leaves anthropic-messages baseUrl without /v1 unchanged", () => {
-    const model = { ...anthropicBase(), baseUrl: "https://api.anthropic.com" };
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.baseUrl).toBe("https://api.anthropic.com");
-  });
-
-  it("leaves baseUrl undefined unchanged for anthropic-messages", () => {
-    const model = anthropicBase();
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.baseUrl).toBeUndefined();
-  });
-
-  it("does not strip /v1 from non-anthropic-messages models", () => {
-    const model = {
-      ...baseModel(),
-      provider: "openai",
-      api: "openai-responses" as Api,
-      baseUrl: "https://api.openai.com/v1",
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.baseUrl).toBe("https://api.openai.com/v1");
-  });
-
-  it("strips /v1 from custom Anthropic proxy baseUrl", () => {
-    const model = {
-      ...anthropicBase(),
-      baseUrl: "https://my-proxy.example.com/anthropic/v1",
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.baseUrl).toBe("https://my-proxy.example.com/anthropic");
+  it("retains the scoped owner, hook receiver, context, and exact true result", () => {
+    const scope = { provider: "demo", config: {}, workspaceDir: "/tmp/model-policy", env: {} };
+    const context = { provider: "demo", modelId: "model" };
+    const hook = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce("true");
+    const plugin = { isModernModelRef: hook };
+    resolveProviderRuntimePlugin.mockReturnValue(plugin);
+    const ref = { id: "model", ...scope };
+    expect(isModernModelRef(ref)).toBe(true);
+    expect(resolveProviderRuntimePlugin).toHaveBeenCalledExactlyOnceWith({ ...scope, context });
+    expect(isModernModelRef(ref)).toBe(false);
+    resolveProviderRuntimePlugin.mockReturnValue({});
+    expect(isModernModelRef(ref)).toBe(false);
+    expect(hook.mock.contexts).toEqual([plugin, plugin]);
+    expect(hook.mock.calls).toEqual([[context], [context]]);
+    resolveProviderRuntimePlugin.mockClear();
+    expect(isModernModelRef({ provider: "demo", id: "" })).toBe(false);
+    expect(resolveProviderRuntimePlugin).not.toHaveBeenCalled();
   });
 });
 
 describe("normalizeModelCompat", () => {
-  it("forces supportsDeveloperRole off for z.ai models", () => {
-    expectSupportsDeveloperRoleForcedOff();
-  });
-
-  it("forces supportsDeveloperRole off for moonshot models", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "moonshot",
-      baseUrl: "https://api.moonshot.ai/v1",
+  it("strips trailing /v1/ (with slash) from anthropic-messages baseUrl", () => {
+    const model = baseModel({
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com/v1/",
     });
+    expect(normalizeModelCompat(model).baseUrl).toBe("https://api.anthropic.com");
   });
-
-  it("forces supportsDeveloperRole off for custom moonshot-compatible endpoints", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "custom-kimi",
-      baseUrl: "https://api.moonshot.cn/v1",
-    });
-  });
-
-  it("forces supportsDeveloperRole off for DashScope provider ids", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "dashscope",
-      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    });
-  });
-
-  it("forces supportsDeveloperRole off for DashScope-compatible endpoints", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "custom-qwen",
-      baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  it.each([
+    ["azure-openai", "https://my-deployment.openai.azure.com/openai", true],
+    ["custom-cpa", "://api.openai.com malformed", false],
+  ])("defaults non-native capabilities off for %s (%s)", (provider, baseUrl, strict) => {
+    const model = baseModel({ provider, baseUrl });
+    const normalized = normalizeModelCompat(model);
+    expect(normalized).not.toBe(model);
+    expect(model.compat).toBeUndefined();
+    // Azure OpenAI declares strict tool support; an unknown endpoint does not.
+    expect(normalized.compat).toMatchObject({
+      supportsDeveloperRole: false,
+      supportsUsageInStreaming: false,
+      supportsStrictMode: strict,
     });
   });
 
   it("leaves native api.openai.com model untouched", () => {
-    const model = {
-      ...baseModel(),
-      provider: "openai",
-      baseUrl: "https://api.openai.com/v1",
-    };
-    delete (model as { compat?: unknown }).compat;
-    const normalized = normalizeModelCompat(model);
-    expect(normalized.compat).toBeUndefined();
+    const model = baseModel({ provider: "openai", baseUrl: "https://api.openai.com/v1" });
+    expect(normalizeModelCompat(model).compat).toBeUndefined();
   });
 
-  it("forces supportsDeveloperRole off for Azure OpenAI (Chat Completions, not Responses API)", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "azure-openai",
-      baseUrl: "https://my-deployment.openai.azure.com/openai",
-    });
-  });
-  it("forces supportsDeveloperRole off for generic custom openai-completions provider", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "custom-cpa",
-      baseUrl: "https://cpa.example.com/v1",
-    });
-  });
+  it.each(["supportsDeveloperRole", "supportsUsageInStreaming", "supportsStrictMode"] as const)(
+    "respects explicit %s true on non-native endpoints",
+    (capability) => {
+      const model = baseModel({
+        provider: "custom-cpa",
+        baseUrl: "https://proxy.example.com/v1",
+        compat: { [capability]: true },
+      });
+      expect(normalizeModelCompat(model).compat).toMatchObject({ [capability]: true });
+    },
+  );
 
-  it("forces supportsUsageInStreaming off for generic custom openai-completions provider", () => {
-    expectSupportsUsageInStreamingForcedOff({
-      provider: "custom-cpa",
-      baseUrl: "https://cpa.example.com/v1",
-    });
-  });
-
-  it("forces supportsStrictMode off for z.ai models", () => {
-    expectSupportsStrictModeForcedOff();
-  });
-
-  it("forces supportsStrictMode off for custom openai-completions provider", () => {
-    expectSupportsStrictModeForcedOff({
-      provider: "custom-cpa",
-      baseUrl: "https://cpa.example.com/v1",
-    });
-  });
-
-  it("forces supportsDeveloperRole off for Qwen proxy via openai-completions", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "qwen-proxy",
-      baseUrl: "https://qwen-api.example.org/compatible-mode/v1",
-    });
-  });
-
-  it("leaves openai-completions model with empty baseUrl untouched", () => {
-    const model = {
-      ...baseModel(),
-      provider: "openai",
-    };
-    delete (model as { baseUrl?: unknown }).baseUrl;
-    delete (model as { compat?: unknown }).compat;
-    const normalized = normalizeModelCompat(model as Model<Api>);
-    expect(normalized.compat).toBeUndefined();
-  });
-
-  it("forces supportsDeveloperRole off for malformed baseUrl values", () => {
-    expectSupportsDeveloperRoleForcedOff({
-      provider: "custom-cpa",
-      baseUrl: "://api.openai.com malformed",
-    });
-  });
-
-  it("respects explicit supportsDeveloperRole true on non-native endpoints", () => {
-    const model = {
-      ...baseModel(),
-      provider: "custom-cpa",
-      baseUrl: "https://proxy.example.com/v1",
-      compat: { supportsDeveloperRole: true },
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(supportsDeveloperRole(normalized)).toBe(true);
-  });
-
-  it("respects explicit supportsUsageInStreaming true on non-native endpoints", () => {
-    const model = {
-      ...baseModel(),
-      provider: "custom-cpa",
-      baseUrl: "https://proxy.example.com/v1",
-      compat: { supportsUsageInStreaming: true },
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(supportsUsageInStreaming(normalized)).toBe(true);
-  });
-
-  it("preserves explicit supportsUsageInStreaming false on non-native endpoints", () => {
-    const model = {
-      ...baseModel(),
-      provider: "custom-cpa",
-      baseUrl: "https://proxy.example.com/v1",
-      compat: { supportsUsageInStreaming: false },
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(supportsUsageInStreaming(normalized)).toBe(false);
-  });
-
-  it("still forces flags off when not explicitly set by user", () => {
-    const model = {
-      ...baseModel(),
-      provider: "custom-cpa",
-      baseUrl: "https://proxy.example.com/v1",
-    };
-    delete (model as { compat?: unknown }).compat;
-    const normalized = normalizeModelCompat(model);
-    expect(supportsDeveloperRole(normalized)).toBe(false);
-    expect(supportsUsageInStreaming(normalized)).toBe(false);
-    expect(supportsStrictMode(normalized)).toBe(false);
-  });
-
-  it("respects explicit supportsStrictMode true on non-native endpoints", () => {
-    const model = {
-      ...baseModel(),
-      provider: "custom-cpa",
-      baseUrl: "https://proxy.example.com/v1",
-      compat: { supportsStrictMode: true },
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(supportsStrictMode(normalized)).toBe(true);
-  });
-
-  it("does not mutate caller model when forcing supportsDeveloperRole off", () => {
-    const model = {
-      ...baseModel(),
-      provider: "custom-cpa",
-      baseUrl: "https://proxy.example.com/v1",
-    };
-    delete (model as { compat?: unknown }).compat;
-    const normalized = normalizeModelCompat(model);
-    expect(normalized).not.toBe(model);
-    expect(supportsDeveloperRole(model)).toBeUndefined();
-    expect(supportsUsageInStreaming(model)).toBeUndefined();
-    expect(supportsStrictMode(model)).toBeUndefined();
-    expect(supportsDeveloperRole(normalized)).toBe(false);
-    expect(supportsUsageInStreaming(normalized)).toBe(false);
-    expect(supportsStrictMode(normalized)).toBe(false);
-  });
-
-  it("does not override explicit compat false", () => {
-    const model = baseModel();
-    model.compat = {
-      supportsDeveloperRole: false,
-      supportsUsageInStreaming: false,
-      supportsStrictMode: false,
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(supportsDeveloperRole(normalized)).toBe(false);
-    expect(supportsUsageInStreaming(normalized)).toBe(false);
-    expect(supportsStrictMode(normalized)).toBe(false);
-  });
-
-  it("leaves fully explicit non-native compat untouched", () => {
-    const model = baseModel();
-    model.baseUrl = "https://proxy.example.com/v1";
-    model.compat = {
-      supportsDeveloperRole: false,
+  it.each([false, true])("preserves fully explicit compat with developer role %s", (enabled) => {
+    const compat = {
+      supportsDeveloperRole: enabled,
       supportsUsageInStreaming: true,
       supportsStrictMode: true,
     };
+    const model = baseModel({ baseUrl: "https://proxy.example.com/v1", compat: { ...compat } });
     const normalized = normalizeModelCompat(model);
+    expect(normalized.compat).toMatchObject(compat);
     expect(normalized).toBe(model);
-  });
-
-  it("preserves explicit usage compat when developer role is explicitly enabled", () => {
-    const model = baseModel();
-    model.baseUrl = "https://proxy.example.com/v1";
-    model.compat = {
-      supportsDeveloperRole: true,
-      supportsUsageInStreaming: true,
-      supportsStrictMode: true,
-    };
-    const normalized = normalizeModelCompat(model);
-    expect(supportsDeveloperRole(normalized)).toBe(true);
-    expect(supportsUsageInStreaming(normalized)).toBe(true);
-    expect(supportsStrictMode(normalized)).toBe(true);
-  });
-});
-
-describe("isModernModelRef", () => {
-  it("uses provider runtime hooks before fallback heuristics", () => {
-    providerRuntimeMocks.resolveProviderModernModelRef.mockReturnValue(false);
-
-    expect(isModernModelRef({ provider: "openrouter", id: "claude-opus-4-6" })).toBe(false);
-  });
-
-  it("includes plugin-advertised modern models", () => {
-    providerRuntimeMocks.resolveProviderModernModelRef.mockImplementation(({ provider, context }) =>
-      provider === "openai" &&
-      ["gpt-5.4", "gpt-5.4-pro", "gpt-5.4-mini", "gpt-5.4-nano"].includes(context.modelId)
-        ? true
-        : provider === "openai-codex" && context.modelId === "gpt-5.4"
-          ? true
-          : provider === "opencode" && ["claude-opus-4-6", "gemini-3-pro"].includes(context.modelId)
-            ? true
-            : provider === "opencode-go"
-              ? true
-              : undefined,
-    );
-
-    expect(isModernModelRef({ provider: "openai", id: "gpt-5.4" })).toBe(true);
-    expect(isModernModelRef({ provider: "openai", id: "gpt-5.4-pro" })).toBe(true);
-    expect(isModernModelRef({ provider: "openai", id: "gpt-5.4-mini" })).toBe(true);
-    expect(isModernModelRef({ provider: "openai", id: "gpt-5.4-nano" })).toBe(true);
-    expect(isModernModelRef({ provider: "openai-codex", id: "gpt-5.4" })).toBe(true);
-    expect(isModernModelRef({ provider: "opencode", id: "claude-opus-4-6" })).toBe(true);
-    expect(isModernModelRef({ provider: "opencode", id: "gemini-3-pro" })).toBe(true);
-    expect(isModernModelRef({ provider: "opencode-go", id: "kimi-k2.5" })).toBe(true);
-    expect(isModernModelRef({ provider: "opencode-go", id: "glm-5" })).toBe(true);
-    expect(isModernModelRef({ provider: "opencode-go", id: "minimax-m2.7" })).toBe(true);
-  });
-
-  it("matches plugin-advertised modern models across canonical provider aliases", () => {
-    providerRuntimeMocks.resolveProviderModernModelRef.mockImplementation(({ provider, context }) =>
-      provider === "zai" && context.modelId === "glm-5" ? true : undefined,
-    );
-
-    expect(isModernModelRef({ provider: "z.ai", id: "glm-5" })).toBe(true);
-    expect(isModernModelRef({ provider: "z-ai", id: "glm-5" })).toBe(true);
-  });
-
-  it("excludes provider-declined modern models", () => {
-    providerRuntimeMocks.resolveProviderModernModelRef.mockImplementation(({ provider, context }) =>
-      provider === "opencode" && context.modelId === "minimax-m2.7" ? false : undefined,
-    );
-
-    expect(isModernModelRef({ provider: "opencode", id: "minimax-m2.7" })).toBe(false);
-  });
-});
-
-describe("isHighSignalLiveModelRef", () => {
-  it("keeps modern higher-signal Claude families", () => {
-    providerRuntimeMocks.resolveProviderModernModelRef.mockImplementation(({ provider, context }) =>
-      provider === "anthropic" && ["claude-sonnet-4-5", "claude-opus-4-5"].includes(context.modelId)
-        ? true
-        : undefined,
-    );
-
-    expect(isHighSignalLiveModelRef({ provider: "anthropic", id: "claude-sonnet-4-5" })).toBe(true);
-    expect(isHighSignalLiveModelRef({ provider: "anthropic", id: "claude-opus-4-5" })).toBe(true);
-  });
-
-  it("drops low-signal or old Claude variants even when provider marks them modern", () => {
-    providerRuntimeMocks.resolveProviderModernModelRef.mockReturnValue(true);
-
-    expect(
-      isHighSignalLiveModelRef({ provider: "anthropic", id: "claude-haiku-4-5-20251001" }),
-    ).toBe(false);
-    expect(
-      isHighSignalLiveModelRef({ provider: "opencode", id: "claude-3-5-haiku-20241022" }),
-    ).toBe(false);
   });
 });

@@ -1,219 +1,370 @@
-import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import {
+  normalizeDeviceBootstrapHandoffProfile,
   normalizeDeviceBootstrapProfile,
   PAIRING_SETUP_BOOTSTRAP_PROFILE,
   type DeviceBootstrapProfile,
   type DeviceBootstrapProfileInput,
 } from "../shared/device-bootstrap-profile.js";
-import { roleScopesAllow } from "../shared/operator-scope-compat.js";
-import { resolvePairingPaths } from "./pairing-files.js";
+import { registerOpenClawStateDatabaseLifecycleListener } from "../state/openclaw-state-db-cache.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import type { DeviceBootstrapOperations } from "./device-bootstrap.worker-kernel.js";
+import type {
+  CloudWorkerSetupMutationAdmission,
+  DeviceBootstrapMutationAdmission,
+} from "./device-bootstrap.worker-types.js";
+import { loadBoundDeviceBootstrapContextReadOnly } from "./device-pairing-store-readonly.js";
 import {
-  createAsyncLock,
-  pruneExpiredPending,
-  readJsonFile,
-  writeJsonAtomic,
-} from "./pairing-files.js";
-import { generatePairingToken, verifyPairingToken } from "./pairing-token.js";
-
-export const DEVICE_BOOTSTRAP_TOKEN_TTL_MS = 10 * 60 * 1000;
-
-export type DeviceBootstrapTokenRecord = {
-  token: string;
-  ts: number;
-  deviceId?: string;
-  publicKey?: string;
-  profile?: DeviceBootstrapProfile;
-  roles?: string[];
-  scopes?: string[];
-  issuedAtMs: number;
-  lastUsedAtMs?: number;
-};
-
-type DeviceBootstrapStateFile = Record<string, DeviceBootstrapTokenRecord>;
+  DevicePairingAuthorityRefusedError,
+  executeDevicePairingMutation,
+  onDevicePairSetupChange,
+} from "./device-pairing-worker.js";
+import type { DeviceBootstrapTokenRecord, PairedDevice } from "./device-pairing.types.js";
+import type { GatewaySchedulerScope } from "./gateway-scheduler.js";
+import { createAsyncLock } from "./pairing-files.js";
 
 const withLock = createAsyncLock();
+const log = createSubsystemLogger("device-bootstrap");
 
-function resolveBootstrapPath(baseDir?: string): string {
-  return path.join(resolvePairingPaths(baseDir, "devices").dir, "bootstrap.json");
+function assertBootstrapTokenCurrent(
+  facts: Exclude<DeviceBootstrapMutationAdmission, { kind: "bootstrap.cloudWorkerSetup" }>,
+): void {
+  if (facts.expiresAtMs < Date.now()) {
+    throw new DevicePairingAuthorityRefusedError();
+  }
 }
 
-function resolvePersistedBootstrapProfile(
-  record: Partial<DeviceBootstrapTokenRecord>,
-): DeviceBootstrapProfile {
-  return normalizeDeviceBootstrapProfile(record.profile ?? record);
+function warnIfIssuedBootstrapScopesWereStripped(params: {
+  input: DeviceBootstrapProfileInput | undefined;
+  profile: DeviceBootstrapProfile;
+}): void {
+  if (!params.input) {
+    return;
+  }
+  const requestedProfile = normalizeDeviceBootstrapProfile(params.input);
+  const requestedScopes = requestedProfile.scopes;
+  if (requestedScopes.length === 0) {
+    return;
+  }
+  const retainedScopeSet = new Set(params.profile.scopes);
+  const strippedScopes = requestedScopes.filter((scope) => !retainedScopeSet.has(scope));
+  if (strippedScopes.length === 0) {
+    return;
+  }
+  log.warn("bootstrap_token_scopes_stripped", {
+    roles: requestedProfile.roles,
+    requestedScopes,
+    retainedScopes: params.profile.scopes,
+    strippedScopes,
+    consoleMessage: "bootstrap token scopes stripped to bootstrap handoff allowlist",
+  });
 }
 
-function resolveIssuedBootstrapProfile(params: {
+type DeviceBootstrapTokenIssueParams = {
+  /** Revalidate caller authority at the worker's transaction and commit boundaries. */
+  assertCurrent?: () => void;
+  baseDir?: string;
   profile?: DeviceBootstrapProfileInput;
   roles?: readonly string[];
   scopes?: readonly string[];
-}): DeviceBootstrapProfile {
-  if (params.profile) {
-    return normalizeDeviceBootstrapProfile(params.profile);
-  }
-  if (params.roles || params.scopes) {
-    return normalizeDeviceBootstrapProfile({
-      roles: params.roles,
-      scopes: params.scopes,
-    });
-  }
-  return PAIRING_SETUP_BOOTSTRAP_PROFILE;
-}
+};
 
-function bootstrapProfileAllowsRequest(params: {
-  allowedProfile: DeviceBootstrapProfile;
-  requestedRole: string;
-  requestedScopes: readonly string[];
-}): boolean {
-  return (
-    params.allowedProfile.roles.includes(params.requestedRole) &&
-    roleScopesAllow({
-      role: params.requestedRole,
-      requestedScopes: params.requestedScopes,
-      allowedScopes: params.allowedProfile.scopes,
-    })
-  );
-}
-
-async function loadState(baseDir?: string): Promise<DeviceBootstrapStateFile> {
-  const bootstrapPath = resolveBootstrapPath(baseDir);
-  const rawState = (await readJsonFile<DeviceBootstrapStateFile>(bootstrapPath)) ?? {};
-  const state: DeviceBootstrapStateFile = {};
-  if (!rawState || typeof rawState !== "object" || Array.isArray(rawState)) {
-    return state;
-  }
-  for (const [tokenKey, entry] of Object.entries(rawState)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      continue;
-    }
-    const record = entry as Partial<DeviceBootstrapTokenRecord>;
-    const token =
-      typeof record.token === "string" && record.token.trim().length > 0 ? record.token : tokenKey;
-    const issuedAtMs = typeof record.issuedAtMs === "number" ? record.issuedAtMs : 0;
-    const profile = resolvePersistedBootstrapProfile(record);
-    state[tokenKey] = {
-      token,
-      profile,
-      deviceId: typeof record.deviceId === "string" ? record.deviceId : undefined,
-      publicKey: typeof record.publicKey === "string" ? record.publicKey : undefined,
-      issuedAtMs,
-      ts: typeof record.ts === "number" ? record.ts : issuedAtMs,
-      lastUsedAtMs: typeof record.lastUsedAtMs === "number" ? record.lastUsedAtMs : undefined,
-    };
-  }
-  pruneExpiredPending(state, Date.now(), DEVICE_BOOTSTRAP_TOKEN_TTL_MS);
-  return state;
-}
-
-async function persistState(state: DeviceBootstrapStateFile, baseDir?: string): Promise<void> {
-  const bootstrapPath = resolveBootstrapPath(baseDir);
-  await writeJsonAtomic(bootstrapPath, state);
-}
-
-export async function issueDeviceBootstrapToken(
-  params: {
-    baseDir?: string;
-    profile?: DeviceBootstrapProfileInput;
-    roles?: readonly string[];
-    scopes?: readonly string[];
-  } = {},
+async function issueDeviceBootstrapTokenRecord(
+  params: DeviceBootstrapTokenIssueParams & { setupId?: string },
 ): Promise<{ token: string; expiresAtMs: number }> {
+  const assertCurrent = params.assertCurrent;
   return await withLock(async () => {
-    const state = await loadState(params.baseDir);
-    const token = generatePairingToken();
-    const issuedAtMs = Date.now();
-    const profile = resolveIssuedBootstrapProfile(params);
-    state[token] = {
-      token,
-      ts: issuedAtMs,
-      profile,
-      issuedAtMs,
-    };
-    await persistState(state, params.baseDir);
-    return { token, expiresAtMs: issuedAtMs + DEVICE_BOOTSTRAP_TOKEN_TTL_MS };
+    const input =
+      params.profile ||
+      (params.roles || params.scopes ? { roles: params.roles, scopes: params.scopes } : undefined);
+    // Explicit profiles retain only the handoff allowlist; generic callers stay least-privilege.
+    const profile = input
+      ? normalizeDeviceBootstrapHandoffProfile(input)
+      : PAIRING_SETUP_BOOTSTRAP_PROFILE;
+    warnIfIssuedBootstrapScopesWereStripped({ input, profile });
+    return await executeDevicePairingMutation(
+      { type: "bootstrap.issue", input: { profile, setupId: params.setupId, nowMs: Date.now() } },
+      { baseDir: params.baseDir, assertCurrent },
+    );
+  });
+}
+
+/** Issue a short-lived generic bootstrap token with a bounded role/scope handoff profile. */
+export async function issueDeviceBootstrapToken(
+  params: DeviceBootstrapTokenIssueParams = {},
+): Promise<{ token: string; expiresAtMs: number }> {
+  return await issueDeviceBootstrapTokenRecord(params);
+}
+
+/**
+ * Issue a setup bootstrap token plus an opaque correlation id. `setupId` is
+ * minted here, beside the credential, so the presenting client can follow one
+ * exact credential without ever handling the bearer token. Generic bootstrap
+ * handoffs stay uncorrelated: only setup codes have a presenting client.
+ */
+export async function issueDevicePairSetupBootstrapToken(params: {
+  baseDir?: string;
+  profile: DeviceBootstrapProfileInput;
+}): Promise<{ token: string; expiresAtMs: number; setupId: string }> {
+  const setupId = randomUUID();
+  const issued = await issueDeviceBootstrapTokenRecord({ ...params, setupId });
+  return { ...issued, setupId };
+}
+
+type BootstrapParams<Key extends keyof DeviceBootstrapOperations> = Omit<
+  DeviceBootstrapOperations[Key]["input"],
+  "nowMs"
+> & { baseDir?: string };
+
+function runBootstrapMutation<Key extends keyof DeviceBootstrapOperations>(
+  type: Key,
+  input: (nowMs: number) => DeviceBootstrapOperations[Key]["input"],
+  options: Parameters<typeof executeDevicePairingMutation<Key>>[1],
+): Promise<DeviceBootstrapOperations[Key]["output"]> {
+  return withLock(() => executeDevicePairingMutation({ type, input: input(Date.now()) }, options));
+}
+
+/** Reuse one environment-owned setup credential across provider replay. */
+export async function ensureDevicePairSetupBootstrapToken(
+  params: BootstrapParams<"bootstrap.ensure">,
+): Promise<DeviceBootstrapOperations["bootstrap.ensure"]["output"]> {
+  const { baseDir, ...input } = params;
+  return await runBootstrapMutation("bootstrap.ensure", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
+  });
+}
+
+/** Consume only while the bound device and its live handoff authority remain current. */
+export async function consumeDeviceBootstrapTokenWithSetupCompletion(
+  params: BootstrapParams<"bootstrap.consume"> & {
+    pairedDeviceMatches?: (device: PairedDevice | null) => boolean;
+    admitsCloudWorkerSetup?: (setup: CloudWorkerSetupMutationAdmission) => boolean;
+  },
+): Promise<DeviceBootstrapOperations["bootstrap.consume"]["output"]> {
+  const { baseDir, pairedDeviceMatches, admitsCloudWorkerSetup, ...input } = params;
+  return await runBootstrapMutation("bootstrap.consume", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
+    onAuthorityRefused: () => null,
+    admit: (facts) => {
+      if (facts.kind === "bootstrap.consume") {
+        assertBootstrapTokenCurrent(facts);
+        if (pairedDeviceMatches && !pairedDeviceMatches(facts.pairedDevice)) {
+          throw new DevicePairingAuthorityRefusedError();
+        }
+      }
+      if (facts.kind === "bootstrap.cloudWorkerSetup" && admitsCloudWorkerSetup?.(facts) !== true) {
+        throw new DevicePairingAuthorityRefusedError();
+      }
+    },
+  });
+}
+
+/** Confirm that the pairing client received the credential-bearing handoff response. */
+export async function confirmDevicePairSetupCompletionDelivery(
+  params: BootstrapParams<"bootstrap.confirm">,
+): Promise<DeviceBootstrapOperations["bootstrap.confirm"]["output"]> {
+  const { baseDir, ...input } = params;
+  return await runBootstrapMutation("bootstrap.confirm", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
+  });
+}
+
+/** Read the terminal outcome and prune expired completions under the settlement lock. */
+export async function readDevicePairSetupCompletion(
+  params: BootstrapParams<"bootstrap.readCompletion">,
+): Promise<DeviceBootstrapOperations["bootstrap.readCompletion"]["output"]> {
+  const { baseDir, ...input } = params;
+  return await runBootstrapMutation("bootstrap.readCompletion", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
   });
 }
 
 export async function clearDeviceBootstrapTokens(
-  params: {
-    baseDir?: string;
-  } = {},
+  params: { baseDir?: string; assertCurrent?: () => void } = {},
 ): Promise<{ removed: number }> {
-  return await withLock(async () => {
-    const state = await loadState(params.baseDir);
-    const removed = Object.keys(state).length;
-    await persistState({}, params.baseDir);
-    return { removed };
+  const { baseDir, assertCurrent, ...input } = params;
+  return await runBootstrapMutation("bootstrap.clear", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
+    assertCurrent,
   });
 }
 
+/** Revoke a bootstrap token unless its cloud-worker environment is already bound to the token's device. */
 export async function revokeDeviceBootstrapToken(params: {
   token: string;
   baseDir?: string;
-}): Promise<{ removed: boolean }> {
-  return await withLock(async () => {
-    const providedToken = params.token.trim();
-    if (!providedToken) {
-      return { removed: false };
-    }
-    const state = await loadState(params.baseDir);
-    const found = Object.entries(state).find(([, candidate]) =>
-      verifyPairingToken(providedToken, candidate.token),
-    );
-    if (!found) {
-      return { removed: false };
-    }
-    delete state[found[0]];
-    await persistState(state, params.baseDir);
-    return { removed: true };
+}): Promise<{ removed: boolean; record?: DeviceBootstrapTokenRecord }> {
+  const { baseDir, ...input } = params;
+  return await runBootstrapMutation("bootstrap.revoke", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
   });
 }
 
-export async function verifyDeviceBootstrapToken(params: {
+/** Restore an uncorrelated bootstrap bearer after an undelivered credential response. */
+export async function restoreGenericDeviceBootstrapToken(params: {
+  record: DeviceBootstrapTokenRecord;
+}): Promise<DeviceBootstrapOperations["bootstrap.restore"]["output"]> {
+  return await runBootstrapMutation("bootstrap.restore", (nowMs) => ({ ...params, nowMs }), {});
+}
+
+/** Record one role/scope leg of a multi-role bootstrap handoff. */
+export async function redeemDeviceBootstrapTokenProfile(
+  params: BootstrapParams<"bootstrap.redeem">,
+): Promise<DeviceBootstrapOperations["bootstrap.redeem"]["output"]> {
+  const { baseDir, ...input } = params;
+  return await runBootstrapMutation("bootstrap.redeem", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
+    onAuthorityRefused: () => ({ recorded: false, fullyRedeemed: false }),
+    admit: (facts) => {
+      if (facts.kind === "bootstrap.token") {
+        assertBootstrapTokenCurrent(facts);
+      }
+    },
+  });
+}
+
+/** Verify a bootstrap token, bind its first device identity, and stage requested scopes. */
+export async function verifyDeviceBootstrapToken(
+  params: BootstrapParams<"bootstrap.verify">,
+): Promise<DeviceBootstrapOperations["bootstrap.verify"]["output"]> {
+  const { baseDir, ...input } = params;
+  return await runBootstrapMutation("bootstrap.verify", (nowMs) => ({ ...input, nowMs }), {
+    baseDir,
+    onAuthorityRefused: () => ({ ok: false, reason: "bootstrap_token_invalid" }),
+    admit: (facts) => {
+      if (facts.kind === "bootstrap.token") {
+        assertBootstrapTokenCurrent(facts);
+      }
+    },
+  });
+}
+
+let setupExpiryObservation:
+  | {
+      path: string;
+      dirty: boolean;
+      result: DeviceBootstrapOperations["bootstrap.prune"]["output"];
+    }
+  | undefined;
+registerOpenClawStateDatabaseLifecycleListener((event) => {
+  if (event.kind !== "opened") {
+    setupExpiryObservation = undefined;
+  }
+});
+onDevicePairSetupChange((path) => {
+  if (setupExpiryObservation?.path === path) {
+    setupExpiryObservation.dirty = true;
+  }
+});
+
+/** Remove retained setup outcomes independently of status requests or later pairings. */
+async function pruneExpiredDevicePairSetupCompletions(
+  params: { nowMs?: number; baseDir?: string } = {},
+): Promise<number> {
+  return await withLock(async () => {
+    const nowMs = params.nowMs ?? Date.now();
+    const context = captureOpenClawStateWorkerContext(
+      params.baseDir ? { env: { ...process.env, OPENCLAW_STATE_DIR: params.baseDir } } : {},
+    );
+    const path = context.admission.databasePath;
+    const retained = setupExpiryObservation?.path === path ? setupExpiryObservation : undefined;
+    if (
+      retained &&
+      !retained.dirty &&
+      (retained.result.nextExpiryAtMs === null || nowMs < retained.result.nextExpiryAtMs)
+    ) {
+      return 0;
+    }
+    const observation: NonNullable<typeof setupExpiryObservation> = {
+      path,
+      dirty: false,
+      result: { removed: 0, nextExpiryAtMs: null },
+    };
+    setupExpiryObservation = observation;
+    try {
+      const result = await executeDevicePairingMutation(
+        { type: "bootstrap.prune", input: { nowMs } },
+        { context },
+      );
+      // A receipt received during the read remains dirty for the next pass.
+      observation.result = result;
+      return result.removed;
+    } catch (error) {
+      observation.dirty = true;
+      throw error;
+    }
+  });
+}
+
+/** Rebuild retained deadlines at startup, then wake only for setup writes or expiry. */
+export function startDevicePairSetupMaintenance(params: {
+  scheduler: GatewaySchedulerScope;
+  onError: (error: unknown) => void;
+}): void {
+  const { scheduler } = params;
+  if (scheduler.signal.aborted) {
+    return;
+  }
+  setupExpiryObservation = undefined;
+  let running = false;
+  const schedule = (atMs: number) => {
+    if (!scheduler.signal.aborted) {
+      scheduler.schedule({ id: "maintenance:device-pair-setup", atMs, mode: "earliest", run });
+    }
+  };
+  const run = async () => {
+    if (running) {
+      return;
+    }
+    running = true;
+    try {
+      await pruneExpiredDevicePairSetupCompletions({ nowMs: scheduler.now() });
+      const observation = setupExpiryObservation;
+      if (!observation || observation.dirty) {
+        schedule(scheduler.now());
+      } else if (observation.result.nextExpiryAtMs !== null) {
+        schedule(observation.result.nextExpiryAtMs);
+      }
+    } catch (error) {
+      params.onError(error);
+      schedule(scheduler.now() + 60_000);
+    } finally {
+      running = false;
+    }
+  };
+  const unsubscribe = onDevicePairSetupChange(() => schedule(scheduler.now()));
+  const unsubscribeLifecycle = registerOpenClawStateDatabaseLifecycleListener((event) => {
+    if (event.kind !== "opened") {
+      schedule(scheduler.now());
+    }
+  });
+  scheduler.signal.addEventListener(
+    "abort",
+    () => {
+      unsubscribe();
+      unsubscribeLifecycle();
+    },
+    { once: true },
+  );
+  schedule(scheduler.now());
+}
+
+/** Read already-bound context only after verifying the same credential and identity. */
+export async function getBoundDeviceBootstrapContext(params: {
   token: string;
   deviceId: string;
   publicKey: string;
-  role: string;
-  scopes: readonly string[];
   baseDir?: string;
-}): Promise<{ ok: true } | { ok: false; reason: string }> {
-  return await withLock(async () => {
-    const state = await loadState(params.baseDir);
-    const providedToken = params.token.trim();
-    if (!providedToken) {
-      return { ok: false, reason: "bootstrap_token_invalid" };
-    }
-    const found = Object.entries(state).find(([, candidate]) =>
-      verifyPairingToken(providedToken, candidate.token),
-    );
-    if (!found) {
-      return { ok: false, reason: "bootstrap_token_invalid" };
-    }
-    const [, record] = found;
+}) {
+  const { baseDir, ...input } = params;
+  return await withLock(() =>
+    loadBoundDeviceBootstrapContextReadOnly({ ...input, nowMs: Date.now() }, baseDir),
+  );
+}
 
-    const deviceId = params.deviceId.trim();
-    const publicKey = params.publicKey.trim();
-    const role = params.role.trim();
-    if (!deviceId || !publicKey || !role) {
-      return { ok: false, reason: "bootstrap_token_invalid" };
-    }
-    const allowedProfile = resolvePersistedBootstrapProfile(record);
-    // Fail closed for unbound legacy setup codes and for any attempt to redeem
-    // the token outside the issued role/scope allowlist.
-    if (
-      allowedProfile.roles.length === 0 ||
-      !bootstrapProfileAllowsRequest({
-        allowedProfile,
-        requestedRole: role,
-        requestedScopes: params.scopes,
-      })
-    ) {
-      return { ok: false, reason: "bootstrap_token_invalid" };
-    }
-
-    // Keep valid setup codes alive until they expire or are explicitly revoked.
-    // Approval happens after bootstrap verification, so consuming the token here
-    // makes post-approval reconnect impossible.
-    return { ok: true };
-  });
+export async function getBoundDeviceBootstrapProfile(
+  params: Parameters<typeof getBoundDeviceBootstrapContext>[0],
+): Promise<DeviceBootstrapProfile | null> {
+  return (await getBoundDeviceBootstrapContext(params))?.profile ?? null;
 }

@@ -1,993 +1,607 @@
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { captureEnv } from "../../../test/helpers/plugins/env.js";
+import path from "node:path";
+import type { Message } from "grammy/types";
+import type { ChannelMessageActionContext } from "openclaw/plugin-sdk/channel-contract";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import {
-  handleTelegramAction,
-  readTelegramButtons,
-  telegramActionRuntime,
-} from "./action-runtime.js";
+  createTestRegistry,
+  getActivePluginRegistry,
+  resetPluginRuntimeStateForTest,
+  setActivePluginRegistry,
+} from "openclaw/plugin-sdk/plugin-test-runtime";
+import { resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
+import { captureEnv } from "openclaw/plugin-sdk/test-env";
+import { awaitGateBeforeSettlement, withinTest } from "openclaw/plugin-sdk/test-fixtures";
+import { createOpenClawTestState, type OpenClawTestState } from "openclaw/plugin-sdk/test-state";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { telegramPlugin } from "./channel.js";
+import {
+  isTelegramMessageCacheSourceMessage,
+  resolveTelegramMessageCacheScope,
+} from "./message-cache-persistence.js";
+import { createTelegramMessageCache } from "./message-cache.js";
+import { recordOutboundMessageForPromptContext } from "./outbound-message-context.js";
+import { setTelegramPluginStateRuntimeForTests } from "./runtime-state.test-support.js";
+import {
+  clearTelegramRuntimeForTest,
+  resetTelegramMessageCacheForTest,
+} from "./runtime.test-support.js";
+import {
+  resolveTelegramTestUpload,
+  useTelegramHttpFixture,
+} from "./send.telegram-http.test-support.js";
+import { getTopicName, resolveTelegramDirectTopicNameCacheScope } from "./topic-name-cache.js";
 
-const originalTelegramActionRuntime = { ...telegramActionRuntime };
-const reactMessageTelegram = vi.fn(async () => ({ ok: true }));
-const sendMessageTelegram = vi.fn(async () => ({
-  messageId: "789",
-  chatId: "123",
-}));
-const sendPollTelegram = vi.fn(async () => ({
-  messageId: "790",
-  chatId: "123",
-  pollId: "poll-1",
-}));
-const sendStickerTelegram = vi.fn(async () => ({
-  messageId: "456",
-  chatId: "123",
-}));
-const deleteMessageTelegram = vi.fn(async () => ({ ok: true }));
-const editMessageTelegram = vi.fn(async () => ({
-  ok: true,
-  messageId: "456",
-  chatId: "123",
-}));
-const editForumTopicTelegram = vi.fn(async () => ({
-  ok: true,
-  chatId: "123",
-  messageThreadId: 42,
-  name: "Renamed",
-}));
-const createForumTopicTelegram = vi.fn(async () => ({
-  topicId: 99,
-  name: "Topic",
-  chatId: "123",
-}));
-let envSnapshot: ReturnType<typeof captureEnv>;
-
-describe("handleTelegramAction", () => {
-  const defaultReactionAction = {
-    action: "react",
-    chatId: "123",
-    messageId: "456",
-    emoji: "✅",
-  } as const;
-
-  function reactionConfig(reactionLevel: "minimal" | "extensive" | "off" | "ack"): OpenClawConfig {
-    return {
-      channels: { telegram: { botToken: "tok", reactionLevel } },
-    } as OpenClawConfig;
-  }
-
-  function telegramConfig(overrides?: Record<string, unknown>): OpenClawConfig {
-    return {
-      channels: {
-        telegram: {
-          botToken: "tok",
-          ...overrides,
-        },
-      },
-    } as OpenClawConfig;
-  }
-
-  async function sendInlineButtonsMessage(params: {
-    to: string;
-    buttons: Array<Array<{ text: string; callback_data: string; style?: string }>>;
-    inlineButtons: "dm" | "group" | "all";
-  }) {
-    await handleTelegramAction(
-      {
-        action: "sendMessage",
-        to: params.to,
-        content: "Choose",
-        buttons: params.buttons,
-      },
-      telegramConfig({ capabilities: { inlineButtons: params.inlineButtons } }),
-    );
-  }
-
-  async function expectReactionAdded(reactionLevel: "minimal" | "extensive") {
-    await handleTelegramAction(defaultReactionAction, reactionConfig(reactionLevel));
-    expect(reactMessageTelegram).toHaveBeenCalledWith(
-      "123",
-      456,
-      "✅",
-      expect.objectContaining({ token: "tok", remove: false }),
-    );
-  }
-
-  beforeEach(() => {
-    envSnapshot = captureEnv(["TELEGRAM_BOT_TOKEN"]);
-    Object.assign(telegramActionRuntime, originalTelegramActionRuntime, {
-      reactMessageTelegram,
-      sendMessageTelegram,
-      sendPollTelegram,
-      sendStickerTelegram,
-      deleteMessageTelegram,
-      editMessageTelegram,
-      editForumTopicTelegram,
-      createForumTopicTelegram,
+describe("Telegram registered action authority and input contracts", () => {
+  const fixture = useTelegramHttpFixture();
+  const { requests, endpoints, rejections } = fixture;
+  let state: OpenClawTestState;
+  let env = captureEnv([]);
+  let cfg: OpenClawConfig;
+  const trusted = {
+    conversationReadOrigin: "delegated" as const,
+    requesterAccountId: "default",
+    toolContext: {
+      currentChannelProvider: "telegram" as const,
+      currentChannelId: "telegram:-1001:topic:77",
+      currentMessageId: "456",
+    },
+  };
+  const invoke = (
+    action: ChannelMessageActionContext["action"],
+    params: Record<string, unknown>,
+    context: Partial<ChannelMessageActionContext> = {},
+  ) =>
+    telegramPlugin.actions!.handleAction!({
+      channel: "telegram",
+      action,
+      params,
+      cfg,
+      conversationReadOrigin: "direct-operator",
+      ...context,
     });
-    reactMessageTelegram.mockClear();
-    sendMessageTelegram.mockClear();
-    sendPollTelegram.mockClear();
-    sendStickerTelegram.mockClear();
-    deleteMessageTelegram.mockClear();
-    editMessageTelegram.mockClear();
-    editForumTopicTelegram.mockClear();
-    createForumTopicTelegram.mockClear();
-    process.env.TELEGRAM_BOT_TOKEN = "tok";
-  });
 
-  afterEach(() => {
-    envSnapshot.restore();
-  });
-
-  it("adds reactions when reactionLevel is minimal", async () => {
-    await expectReactionAdded("minimal");
-  });
-
-  it("surfaces non-fatal reaction warnings", async () => {
-    reactMessageTelegram.mockResolvedValueOnce({
-      ok: false,
-      warning: "Reaction unavailable: ✅",
-    } as unknown as Awaited<ReturnType<typeof reactMessageTelegram>>);
-    const result = await handleTelegramAction(defaultReactionAction, reactionConfig("minimal"));
-    const textPayload = result.content.find((item) => item.type === "text");
-    expect(textPayload?.type).toBe("text");
-    const parsed = JSON.parse((textPayload as { type: "text"; text: string }).text) as {
-      ok: boolean;
-      warning?: string;
-      added?: string;
+  beforeEach(async () => {
+    env = captureEnv(["TELEGRAM_BOT_TOKEN"]);
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    state = await createOpenClawTestState({
+      layout: "state-only",
+      prefix: "telegram-actions-http-",
+    });
+    cfg = {
+      ...fixture.cfg,
+      channels: { telegram: { ...fixture.cfg.channels.telegram, reactionLevel: "minimal" } },
+      session: { store: path.join(state.stateDir, "{agentId}", "sessions.json") },
     };
-    expect(parsed).toMatchObject({
-      ok: false,
-      warning: "Reaction unavailable: ✅",
-      added: "✅",
-    });
+    resetTelegramMessageCacheForTest();
+    setTelegramPluginStateRuntimeForTests();
+  });
+  afterEach(async () => {
+    clearTelegramRuntimeForTest();
+    resetTelegramMessageCacheForTest();
+    env.restore();
+    await state.cleanup();
   });
 
-  it("adds reactions when reactionLevel is extensive", async () => {
-    await expectReactionAdded("extensive");
+  const pollInput = { question: "Ready?", answers: ["Yes", "No"] };
+  const sendInput = { to: "123", message: "Shipped" };
+  const nativeButtons = '[[{"text":"Yes","callback_data":"yes"}]]';
+  const conflictingPoll = { to: "123", ...pollInput, pollAnonymous: true, pollPublic: true };
+  const customEmojis = (length: number) =>
+    Array.from({ length }, (_, id) => ({
+      type: "custom_emoji",
+      custom_emoji_id: String(9000 + id),
+    }));
+
+  it("uploads media using the selected agent without a producing session", async () => {
+    cfg.agents = { ownership: "explicit", entries: { main: {}, ops: {} } };
+    cfg.bindings = [{ agentId: "ops", match: { channel: "telegram", accountId: "default" } }];
+    const context = { agentId: "ops", mediaAccess: { localRoots: [fixture.mediaDir] } };
+    const previousRegistry = getActivePluginRegistry();
+    setActivePluginRegistry(
+      createTestRegistry([{ pluginId: "telegram", source: "test", plugin: telegramPlugin }]),
+    );
+    try {
+      await invoke("send", sendInput, context);
+      await invoke("send", { ...sendInput, media: fixture.photoPath }, context);
+      expect(requests.map(({ method }) => method)).toEqual(["sendMessage", "sendPhoto"]);
+      const fields = requests[1]!.fields;
+      expect(fields).toMatchObject({ chat_id: "123", caption: "Shipped" });
+      expect(resolveTelegramTestUpload(fields, "photo").size).toBe(68);
+    } finally {
+      if (previousRegistry) {
+        setActivePluginRegistry(previousRegistry);
+      } else {
+        resetPluginRuntimeStateForTest();
+      }
+    }
+  });
+  it.each([
+    { label: "true", params: { silent: true }, notification: { disable_notification: true } },
+    { label: "false", params: { silent: false }, notification: {} },
+    { label: "omitted", params: {}, notification: {} },
+  ])("preserves silent sticker delivery ($label)", async ({ params, notification }) => {
+    cfg.channels!.telegram!.actions = { sticker: true };
+    await invoke("sticker", { to: "-1001", stickerId: ["sticker-file"], ...params });
+    const fields = { chat_id: "-1001", sticker: "sticker-file", ...notification };
+    expect(requests).toEqual([{ method: "sendSticker", fields }]);
   });
 
-  it("accepts snake_case message_id for reactions", async () => {
-    await handleTelegramAction(
-      {
-        action: "react",
-        chatId: "123",
-        message_id: "456",
-        emoji: "✅",
-      },
-      reactionConfig("minimal"),
-    );
-    expect(reactMessageTelegram).toHaveBeenCalledWith(
-      "123",
-      456,
-      "✅",
-      expect.objectContaining({ token: "tok", remove: false }),
-    );
-  });
-
-  it("soft-fails when messageId is missing", async () => {
-    const cfg = {
-      channels: { telegram: { botToken: "tok", reactionLevel: "minimal" } },
-    } as OpenClawConfig;
-    const result = await handleTelegramAction(
-      {
-        action: "react",
-        chatId: "123",
-        emoji: "✅",
-      },
-      cfg,
-    );
-    expect(result.details).toMatchObject({
-      ok: false,
-      reason: "missing_message_id",
-    });
-    expect(reactMessageTelegram).not.toHaveBeenCalled();
-  });
-
-  it("removes reactions on empty emoji", async () => {
-    await handleTelegramAction(
-      {
-        action: "react",
-        chatId: "123",
-        messageId: "456",
-        emoji: "",
-      },
-      reactionConfig("minimal"),
-    );
-    expect(reactMessageTelegram).toHaveBeenCalledWith(
-      "123",
-      456,
-      "",
-      expect.objectContaining({ token: "tok", remove: false }),
-    );
-  });
-
-  it("rejects sticker actions when disabled by default", async () => {
-    const cfg = { channels: { telegram: { botToken: "tok" } } } as OpenClawConfig;
-    await expect(
-      handleTelegramAction(
+  it.for([
+    { action: "poll", params: pollInput, method: "sendPoll", revoke: false },
+    { action: "poll", params: pollInput, method: "sendPoll", revoke: true },
+    { action: "sticker", params: { fileId: "fixture-sticker" }, revoke: true },
+    { action: "topic-create", params: { name: "Guarded topic" }, revoke: true },
+    { action: "topic-edit", params: { threadId: 77, name: "Guarded topic" }, revoke: true },
+    { action: "react", params: { messageId: 456, emoji: "👍" }, revoke: true },
+  ] as const)(
+    "retains host authority after $action chat lookup (revoked: $revoke)",
+    async (testCase, { signal }) => {
+      cfg.channels!.telegram!.actions = {
+        sticker: true,
+        createForumTopic: true,
+        editForumTopic: true,
+      };
+      fixture.responseFor = (method) =>
+        method === "getChat"
+          ? { id: -1001, type: "supergroup", title: "Fixture forum", is_forum: true }
+          : method === "createForumTopic"
+            ? { message_thread_id: 77, name: "Guarded topic" }
+            : undefined;
+      const held = { arrived: createDeferred<void>(), release: createDeferred<void>() };
+      fixture.requestHold = held;
+      let current = true;
+      const pending = invoke(
+        testCase.action,
+        { to: "@retirement_fixture", ...testCase.params },
         {
-          action: "sendSticker",
-          to: "123",
-          fileId: "sticker",
+          assertDirectAdapterHandoff: () => {
+            signal.throwIfAborted();
+            if (!current) {
+              throw new Error("Telegram action owner retired");
+            }
+          },
         },
-        cfg,
-      ),
-    ).rejects.toThrow(/sticker actions are disabled/i);
-    expect(sendStickerTelegram).not.toHaveBeenCalled();
-  });
-
-  it("sends stickers when enabled", async () => {
-    const cfg = {
-      channels: { telegram: { botToken: "tok", actions: { sticker: true } } },
-    } as OpenClawConfig;
-    await handleTelegramAction(
-      {
-        action: "sendSticker",
-        to: "123",
-        fileId: "sticker",
-      },
-      cfg,
-    );
-    expect(sendStickerTelegram).toHaveBeenCalledWith(
-      "123",
-      "sticker",
-      expect.objectContaining({ token: "tok" }),
-    );
-  });
-
-  it("accepts shared sticker action aliases", async () => {
-    const cfg = {
-      channels: { telegram: { botToken: "tok", actions: { sticker: true } } },
-    } as OpenClawConfig;
-    await handleTelegramAction(
-      {
-        action: "sticker",
-        target: "123",
-        stickerId: ["sticker"],
-        replyTo: 9,
-        threadId: 11,
-      },
-      cfg,
-    );
-    expect(sendStickerTelegram).toHaveBeenCalledWith(
-      "123",
-      "sticker",
-      expect.objectContaining({
-        token: "tok",
-        replyToMessageId: 9,
-        messageThreadId: 11,
-      }),
-    );
-  });
-
-  it("removes reactions when remove flag set", async () => {
-    const cfg = reactionConfig("extensive");
-    await handleTelegramAction(
-      {
-        action: "react",
-        chatId: "123",
-        messageId: "456",
-        emoji: "✅",
-        remove: true,
-      },
-      cfg,
-    );
-    expect(reactMessageTelegram).toHaveBeenCalledWith(
-      "123",
-      456,
-      "✅",
-      expect.objectContaining({ token: "tok", remove: true }),
-    );
-  });
-
-  it.each(["off", "ack"] as const)(
-    "soft-fails reactions when reactionLevel is %s",
-    async (level) => {
-      const result = await handleTelegramAction(
-        {
-          action: "react",
-          chatId: "123",
-          messageId: "456",
-          emoji: "✅",
-        },
-        reactionConfig(level),
       );
-      expect(result.details).toMatchObject({
-        ok: false,
-        reason: "disabled",
-      });
+      try {
+        await withinTest(
+          awaitGateBeforeSettlement(held.arrived.promise, pending, "Action skipped chat lookup"),
+          signal,
+        );
+        expect(requests).toEqual([
+          { method: "getChat", fields: { chat_id: "@retirement_fixture" } },
+        ]);
+        current = !testCase.revoke;
+        held.release.resolve();
+        if (!testCase.revoke) {
+          await expect(pending).resolves.toMatchObject({ details: { ok: true } });
+          expect(requests.map(({ method }) => method)).toEqual(["getChat", testCase.method]);
+        } else {
+          await pending.catch(() => undefined);
+          if (testCase.action === "react") {
+            await expect(pending).resolves.toMatchObject({
+              details: { ok: false, reason: "error", hint: "Reaction failed. Do not retry." },
+            });
+          } else {
+            await expect(pending).rejects.toThrow("Telegram action owner retired");
+          }
+          expect(requests.map(({ method }) => method)).toEqual(["getChat"]);
+        }
+      } finally {
+        current = false;
+        held.release.resolve();
+        if (fixture.requestHold === held) {
+          fixture.requestHold = undefined;
+        }
+        await pending.catch(() => undefined);
+      }
     },
   );
 
-  it("soft-fails when reactions are disabled via actions.reactions", async () => {
-    const cfg = {
-      channels: {
-        telegram: {
-          botToken: "tok",
-          reactionLevel: "minimal",
-          actions: { reactions: false },
-        },
-      },
-    } as OpenClawConfig;
-    const result = await handleTelegramAction(
-      {
-        action: "react",
-        chatId: "123",
-        messageId: "456",
-        emoji: "✅",
-      },
-      cfg,
-    );
-    expect(result.details).toMatchObject({
-      ok: false,
-      reason: "disabled",
-    });
-  });
+  it.each(["123", "-1001"])(
+    "records topic edits in the metadata owner's scope for %s",
+    async (chatId) => {
+      cfg.agents = { ownership: "explicit", entries: { main: {}, ops: {} } };
+      cfg.bindings = [{ agentId: "ops", match: { channel: "telegram", accountId: "alerts" } }];
+      cfg.channels!.telegram!.defaultAccount = "alerts";
+      cfg.channels!.telegram!.accounts = { alerts: { botToken: "654321:topic-edit-fixture" } };
+      cfg.channels!.telegram!.actions = { editForumTopic: true };
+      await invoke("topic-edit", { chatId, threadId: 77, name: "Explicit topic title" });
+      const ownerStore = resolveStorePath(cfg.session?.store, { agentId: "ops" });
+      const scope =
+        chatId === "123"
+          ? resolveTelegramDirectTopicNameCacheScope(ownerStore, "alerts")
+          : ownerStore;
+      expect(await getTopicName(chatId, 77, scope)).toBe("Explicit topic title");
+      expect(
+        await getTopicName(
+          chatId,
+          77,
+          resolveTelegramDirectTopicNameCacheScope(ownerStore, "other"),
+        ),
+      ).toBeUndefined();
+      expect(
+        await getTopicName(chatId, 77, resolveStorePath(cfg.session?.store, { agentId: "main" })),
+      ).toBeUndefined();
+    },
+  );
 
-  it("sends a text message", async () => {
-    const result = await handleTelegramAction(
-      {
-        action: "sendMessage",
-        to: "@testchannel",
-        content: "Hello, Telegram!",
-      },
-      telegramConfig(),
-    );
-    expect(sendMessageTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      "Hello, Telegram!",
-      expect.objectContaining({ token: "tok", mediaUrl: undefined }),
-    );
-    expect(result.content).toContainEqual({
-      type: "text",
-      text: expect.stringContaining('"ok": true'),
-    });
-  });
-
-  it("accepts shared send action aliases", async () => {
-    await handleTelegramAction(
-      {
-        action: "send",
-        to: "@testchannel",
-        message: "Hello from alias",
-        media: "https://example.com/image.jpg",
-      },
-      telegramConfig(),
-    );
-    expect(sendMessageTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      "Hello from alias",
-      expect.objectContaining({
-        token: "tok",
-        mediaUrl: "https://example.com/image.jpg",
-      }),
-    );
-  });
-
-  it("sends a poll", async () => {
-    const result = await handleTelegramAction(
-      {
-        action: "poll",
-        to: "@testchannel",
-        question: "Ready?",
-        answers: ["Yes", "No"],
-        allowMultiselect: true,
-        durationSeconds: 60,
-        isAnonymous: false,
-        silent: true,
-      },
-      telegramConfig(),
-    );
-    expect(sendPollTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      {
-        question: "Ready?",
-        options: ["Yes", "No"],
-        maxSelections: 2,
-        durationSeconds: 60,
-        durationHours: undefined,
-      },
-      expect.objectContaining({
-        token: "tok",
-        isAnonymous: false,
-        silent: true,
-      }),
-    );
-    expect(result.details).toMatchObject({
-      ok: true,
-      messageId: "790",
-      chatId: "123",
-      pollId: "poll-1",
-    });
-  });
-
-  it("accepts shared poll action aliases", async () => {
-    await handleTelegramAction(
-      {
-        action: "poll",
-        to: "@testchannel",
-        pollQuestion: "Ready?",
-        pollOption: ["Yes", "No"],
-        pollMulti: "true",
-        pollPublic: "true",
-        pollDurationSeconds: 60,
-        replyTo: 55,
-        threadId: 77,
-        silent: "true",
-      },
-      telegramConfig(),
-    );
-    expect(sendPollTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      {
-        question: "Ready?",
-        options: ["Yes", "No"],
-        maxSelections: 2,
-        durationSeconds: 60,
-        durationHours: undefined,
-      },
-      expect.objectContaining({
-        token: "tok",
-        isAnonymous: false,
-        replyToMessageId: 55,
-        messageThreadId: 77,
-        silent: true,
-      }),
-    );
-  });
-
-  it("parses string booleans for poll flags", async () => {
-    await handleTelegramAction(
-      {
-        action: "poll",
-        to: "@testchannel",
-        question: "Ready?",
-        answers: ["Yes", "No"],
-        allowMultiselect: "true",
-        isAnonymous: "false",
-        silent: "true",
-      },
-      telegramConfig(),
-    );
-    expect(sendPollTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      expect.objectContaining({
-        question: "Ready?",
-        options: ["Yes", "No"],
-        maxSelections: 2,
-      }),
-      expect.objectContaining({
-        isAnonymous: false,
-        silent: true,
-      }),
-    );
-  });
-
-  it("forwards trusted mediaLocalRoots into sendMessageTelegram", async () => {
-    await handleTelegramAction(
-      {
-        action: "sendMessage",
-        to: "@testchannel",
-        content: "Hello with local media",
-      },
-      telegramConfig(),
-      { mediaLocalRoots: ["/tmp/agent-root"] },
-    );
-    expect(sendMessageTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      "Hello with local media",
-      expect.objectContaining({ mediaLocalRoots: ["/tmp/agent-root"] }),
-    );
-  });
-
-  it.each([
-    {
-      name: "react",
-      params: { action: "react", chatId: "123", messageId: 456, emoji: "✅" },
-      cfg: reactionConfig("minimal"),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(reactMessageTelegram.mock.calls as unknown[][], 3),
-    },
-    {
-      name: "sendMessage",
-      params: { action: "sendMessage", to: "123", content: "hello" },
-      cfg: telegramConfig(),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(sendMessageTelegram.mock.calls as unknown[][], 2),
-    },
-    {
-      name: "poll",
-      params: {
-        action: "poll",
-        to: "123",
-        question: "Q?",
-        answers: ["A", "B"],
-      },
-      cfg: telegramConfig(),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(sendPollTelegram.mock.calls as unknown[][], 2),
-    },
-    {
-      name: "deleteMessage",
-      params: { action: "deleteMessage", chatId: "123", messageId: 1 },
-      cfg: telegramConfig(),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(deleteMessageTelegram.mock.calls as unknown[][], 2),
-    },
-    {
-      name: "editMessage",
-      params: { action: "editMessage", chatId: "123", messageId: 1, content: "updated" },
-      cfg: telegramConfig(),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(editMessageTelegram.mock.calls as unknown[][], 3),
-    },
-    {
-      name: "sendSticker",
-      params: { action: "sendSticker", to: "123", fileId: "sticker-1" },
-      cfg: telegramConfig({ actions: { sticker: true } }),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(sendStickerTelegram.mock.calls as unknown[][], 2),
-    },
-    {
-      name: "createForumTopic",
-      params: { action: "createForumTopic", chatId: "123", name: "Topic" },
-      cfg: telegramConfig({ actions: { createForumTopic: true } }),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(createForumTopicTelegram.mock.calls as unknown[][], 2),
-    },
-    {
-      name: "editForumTopic",
-      params: { action: "editForumTopic", chatId: "123", messageThreadId: 42, name: "New" },
-      cfg: telegramConfig({ actions: { editForumTopic: true } }),
-      assertCall: (
-        readCallOpts: (calls: unknown[][], argIndex: number) => Record<string, unknown>,
-      ) => readCallOpts(editForumTopicTelegram.mock.calls as unknown[][], 2),
-    },
-  ])("forwards resolved cfg for $name action", async ({ params, cfg, assertCall }) => {
-    const readCallOpts = (calls: unknown[][], argIndex: number): Record<string, unknown> => {
-      const args = calls[0];
-      if (!Array.isArray(args)) {
-        throw new Error("Expected Telegram action call args");
-      }
-      const opts = args[argIndex];
-      if (!opts || typeof opts !== "object") {
-        throw new Error("Expected Telegram action options object");
-      }
-      return opts as Record<string, unknown>;
+  it("requires host-owned current-message authority for reactions, edits and deletes", async () => {
+    const params = {
+      chatId: "telegram:-1001:topic:77",
+      messageId: 456,
+      emoji: "👍",
+      message: "updated",
     };
-    await handleTelegramAction(params as Record<string, unknown>, cfg);
-    const opts = assertCall(readCallOpts);
-    expect(opts.cfg).toBe(cfg);
-  });
-
-  it.each([
-    {
-      name: "media",
-      params: {
-        action: "sendMessage",
-        to: "123456",
-        content: "Check this image!",
-        mediaUrl: "https://example.com/image.jpg",
-      },
-      expectedTo: "123456",
-      expectedContent: "Check this image!",
-      expectedOptions: { mediaUrl: "https://example.com/image.jpg" },
-    },
-    {
-      name: "quoteText",
-      params: {
-        action: "sendMessage",
-        to: "123456",
-        content: "Replying now",
-        replyToMessageId: 144,
-        quoteText: "The text you want to quote",
-      },
-      expectedTo: "123456",
-      expectedContent: "Replying now",
-      expectedOptions: {
-        replyToMessageId: 144,
-        quoteText: "The text you want to quote",
-      },
-    },
-    {
-      name: "media-only",
-      params: {
-        action: "sendMessage",
-        to: "123456",
-        mediaUrl: "https://example.com/note.ogg",
-      },
-      expectedTo: "123456",
-      expectedContent: "",
-      expectedOptions: { mediaUrl: "https://example.com/note.ogg" },
-    },
-  ] as const)("maps sendMessage params for $name", async (testCase) => {
-    await handleTelegramAction(testCase.params, telegramConfig());
-    expect(sendMessageTelegram).toHaveBeenCalledWith(
-      testCase.expectedTo,
-      testCase.expectedContent,
-      expect.objectContaining({
-        token: "tok",
-        ...testCase.expectedOptions,
-      }),
-    );
-  });
-
-  it("requires content when no mediaUrl is provided", async () => {
-    await expect(
-      handleTelegramAction(
+    for (const action of ["react", "edit", "delete"] as const) {
+      const denied = invoke(
+        action,
         {
-          action: "sendMessage",
-          to: "123456",
+          ...params,
+          conversationReadOrigin: "direct-operator",
+          requesterAccountId: "default",
+          toolContext: trusted.toolContext,
         },
-        telegramConfig(),
-      ),
-    ).rejects.toThrow(/content required/i);
-  });
-
-  it("respects sendMessage gating", async () => {
-    const cfg = {
-      channels: {
-        telegram: { botToken: "tok", actions: { sendMessage: false } },
-      },
-    } as OpenClawConfig;
-    await expect(
-      handleTelegramAction(
-        {
-          action: "sendMessage",
-          to: "@testchannel",
-          content: "Hello!",
-        },
-        cfg,
-      ),
-    ).rejects.toThrow(/Telegram sendMessage is disabled/);
-  });
-
-  it("respects poll gating", async () => {
-    const cfg = {
-      channels: {
-        telegram: { botToken: "tok", actions: { poll: false } },
-      },
-    } as OpenClawConfig;
-    await expect(
-      handleTelegramAction(
-        {
-          action: "poll",
-          to: "@testchannel",
-          question: "Lunch?",
-          answers: ["Pizza", "Sushi"],
-        },
-        cfg,
-      ),
-    ).rejects.toThrow(/Telegram polls are disabled/);
-  });
-
-  it("deletes a message", async () => {
-    const cfg = {
-      channels: { telegram: { botToken: "tok" } },
-    } as OpenClawConfig;
-    await handleTelegramAction(
-      {
-        action: "deleteMessage",
-        chatId: "123",
-        messageId: 456,
-      },
-      cfg,
-    );
-    expect(deleteMessageTelegram).toHaveBeenCalledWith(
-      "123",
-      456,
-      expect.objectContaining({ token: "tok" }),
-    );
-  });
-
-  it("respects deleteMessage gating", async () => {
-    const cfg = {
-      channels: {
-        telegram: { botToken: "tok", actions: { deleteMessage: false } },
-      },
-    } as OpenClawConfig;
-    await expect(
-      handleTelegramAction(
-        {
-          action: "deleteMessage",
-          chatId: "123",
-          messageId: 456,
-        },
-        cfg,
-      ),
-    ).rejects.toThrow(/Telegram deleteMessage is disabled/);
-  });
-
-  it("throws on missing bot token for sendMessage", async () => {
-    delete process.env.TELEGRAM_BOT_TOKEN;
-    const cfg = {} as OpenClawConfig;
-    await expect(
-      handleTelegramAction(
-        {
-          action: "sendMessage",
-          to: "@testchannel",
-          content: "Hello!",
-        },
-        cfg,
-      ),
-    ).rejects.toThrow(/Telegram bot token missing/);
-  });
-
-  it("allows inline buttons by default (allowlist)", async () => {
-    const cfg = {
-      channels: { telegram: { botToken: "tok" } },
-    } as OpenClawConfig;
-    await handleTelegramAction(
-      {
-        action: "sendMessage",
-        to: "@testchannel",
-        content: "Choose",
-        buttons: [[{ text: "Ok", callback_data: "cmd:ok" }]],
-      },
-      cfg,
-    );
-    expect(sendMessageTelegram).toHaveBeenCalled();
-  });
-
-  it.each([
-    {
-      name: "scope is off",
-      to: "@testchannel",
-      inlineButtons: "off" as const,
-      expectedMessage: /inline buttons are disabled/i,
-    },
-    {
-      name: "scope is dm and target is group",
-      to: "-100123456",
-      inlineButtons: "dm" as const,
-      expectedMessage: /inline buttons are limited to DMs/i,
-    },
-  ])("blocks inline buttons when $name", async ({ to, inlineButtons, expectedMessage }) => {
-    await expect(
-      handleTelegramAction(
-        {
-          action: "sendMessage",
-          to,
-          content: "Choose",
-          buttons: [[{ text: "Ok", callback_data: "cmd:ok" }]],
-        },
-        telegramConfig({ capabilities: { inlineButtons } }),
-      ),
-    ).rejects.toThrow(expectedMessage);
-  });
-
-  it("allows inline buttons in DMs with tg: prefixed targets", async () => {
-    await sendInlineButtonsMessage({
-      to: "tg:5232990709",
-      buttons: [[{ text: "Ok", callback_data: "cmd:ok" }]],
-      inlineButtons: "dm",
-    });
-    expect(sendMessageTelegram).toHaveBeenCalled();
-  });
-
-  it("allows inline buttons in groups with topic targets", async () => {
-    await sendInlineButtonsMessage({
-      to: "telegram:group:-1001234567890:topic:456",
-      buttons: [[{ text: "Ok", callback_data: "cmd:ok" }]],
-      inlineButtons: "group",
-    });
-    expect(sendMessageTelegram).toHaveBeenCalled();
-  });
-
-  it("sends messages with inline keyboard buttons when enabled", async () => {
-    await sendInlineButtonsMessage({
-      to: "@testchannel",
-      buttons: [[{ text: "  Option A ", callback_data: " cmd:a " }]],
-      inlineButtons: "all",
-    });
-    expect(sendMessageTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      "Choose",
-      expect.objectContaining({
-        buttons: [[{ text: "Option A", callback_data: "cmd:a" }]],
-      }),
-    );
-  });
-
-  it("forwards optional button style", async () => {
-    await sendInlineButtonsMessage({
-      to: "@testchannel",
-      inlineButtons: "all",
-      buttons: [
-        [
-          {
-            text: "Option A",
-            callback_data: "cmd:a",
-            style: "primary",
-          },
-        ],
-      ],
-    });
-    expect(sendMessageTelegram).toHaveBeenCalledWith(
-      "@testchannel",
-      "Choose",
-      expect.objectContaining({
-        buttons: [
-          [
-            {
-              text: "Option A",
-              callback_data: "cmd:a",
-              style: "primary",
-            },
-          ],
-        ],
-      }),
-    );
-  });
-});
-
-describe("readTelegramButtons", () => {
-  it("returns trimmed button rows for valid input", () => {
-    const result = readTelegramButtons({
-      buttons: [[{ text: "  Option A ", callback_data: " cmd:a " }]],
-    });
-    expect(result).toEqual([[{ text: "Option A", callback_data: "cmd:a" }]]);
-  });
-
-  it("normalizes optional style", () => {
-    const result = readTelegramButtons({
-      buttons: [
-        [
-          {
-            text: "Option A",
-            callback_data: "cmd:a",
-            style: " PRIMARY ",
-          },
-        ],
-      ],
-    });
-    expect(result).toEqual([
-      [
-        {
-          text: "Option A",
-          callback_data: "cmd:a",
-          style: "primary",
-        },
-      ],
+        { ...trusted, toolContext: { ...trusted.toolContext, currentMessageId: "999" } },
+      );
+      if (action === "react") {
+        await expect(denied).resolves.toMatchObject({ details: { ok: false, reason: "error" } });
+      } else {
+        await expect(denied).rejects.toThrow(/provider-observed binding/);
+      }
+    }
+    expect(requests).toEqual([]);
+    for (const action of ["react", "edit", "delete"] as const) {
+      await invoke(action, params, trusted);
+    }
+    expect(
+      requests.map(({ method, fields }) => [method, fields.chat_id, fields.message_id]),
+    ).toEqual([
+      ["setMessageReaction", "-1001", 456],
+      ["editMessageText", "-1001", 456],
+      ["deleteMessage", "-1001", 456],
     ]);
-  });
-
-  it("rejects unsupported button style", () => {
-    expect(() =>
-      readTelegramButtons({
-        buttons: [[{ text: "Option A", callback_data: "cmd:a", style: "secondary" }]],
-      }),
-    ).toThrow(/style must be one of danger, success, primary/i);
-  });
-});
-
-describe("handleTelegramAction per-account gating", () => {
-  function accountTelegramConfig(params: {
-    accounts: Record<
-      string,
-      { botToken: string; actions?: { sticker?: boolean; reactions?: boolean } }
-    >;
-    topLevelBotToken?: string;
-    topLevelActions?: { reactions?: boolean };
-  }): OpenClawConfig {
-    return {
-      channels: {
-        telegram: {
-          ...(params.topLevelBotToken ? { botToken: params.topLevelBotToken } : {}),
-          ...(params.topLevelActions ? { actions: params.topLevelActions } : {}),
-          accounts: params.accounts,
-        },
-      },
-    } as OpenClawConfig;
-  }
-
-  async function expectAccountStickerSend(cfg: OpenClawConfig, accountId = "media") {
-    await handleTelegramAction(
-      { action: "sendSticker", to: "123", fileId: "sticker-id", accountId },
-      cfg,
-    );
-    expect(sendStickerTelegram).toHaveBeenCalledWith(
-      "123",
-      "sticker-id",
-      expect.objectContaining({ token: "tok-media" }),
-    );
-  }
-
-  it("allows sticker when account config enables it", async () => {
-    const cfg = accountTelegramConfig({
-      accounts: {
-        media: { botToken: "tok-media", actions: { sticker: true } },
-      },
-    });
-    await expectAccountStickerSend(cfg);
-  });
-
-  it("blocks sticker when account omits it", async () => {
-    const cfg = {
-      channels: {
-        telegram: {
-          accounts: {
-            chat: { botToken: "tok-chat" },
-          },
-        },
-      },
-    } as OpenClawConfig;
-
-    await expect(
-      handleTelegramAction(
-        { action: "sendSticker", to: "123", fileId: "sticker-id", accountId: "chat" },
-        cfg,
-      ),
-    ).rejects.toThrow(/sticker actions are disabled/i);
-  });
-
-  it("uses account-merged config, not top-level config", async () => {
-    // Top-level has no sticker enabled, but the account does
-    const cfg = accountTelegramConfig({
-      topLevelBotToken: "tok-base",
-      accounts: {
-        media: { botToken: "tok-media", actions: { sticker: true } },
-      },
-    });
-    await expectAccountStickerSend(cfg);
-  });
-
-  it("inherits top-level reaction gate when account overrides sticker only", async () => {
-    const cfg = accountTelegramConfig({
-      topLevelActions: { reactions: false },
-      accounts: {
-        media: { botToken: "tok-media", actions: { sticker: true } },
-      },
-    });
-
-    const result = await handleTelegramAction(
-      {
-        action: "react",
-        chatId: "123",
-        messageId: 1,
-        emoji: "👀",
-        accountId: "media",
-      },
-      cfg,
-    );
-    expect(result.details).toMatchObject({
+    rejections.push("Bad Request: message can't be deleted");
+    const refused = await invoke("delete", params, trusted);
+    expect(refused.details).toMatchObject({
       ok: false,
-      reason: "disabled",
+      deleted: false,
+      warning: expect.stringContaining("message can't be deleted"),
     });
   });
 
-  it("allows account to explicitly re-enable top-level disabled reaction gate", async () => {
-    const cfg = accountTelegramConfig({
-      topLevelActions: { reactions: false },
-      accounts: {
-        media: { botToken: "tok-media", actions: { sticker: true, reactions: true } },
-      },
-    });
+  it.each([
+    ["after a lost delete response", [{ resetConnection: true } as const]],
+    ["when it is already gone", []],
+  ])("reports a delete as done %s", async (_case, before) => {
+    rejections.push(...before, "Bad Request: message to delete not found");
+    const params = { chatId: "telegram:-1001:topic:77", messageId: 456 };
+    const result = await invoke("delete", params, trusted);
+    expect(result.details).toEqual({ ok: true, deleted: true });
+    expect(requests.map(({ method }) => method)).toEqual(
+      Array.from({ length: before.length + 1 }, () => "deleteMessage"),
+    );
+  });
 
-    await handleTelegramAction(
+  it.each(["77"])(
+    "binds a topicless reaction to trusted topic %s without borrowing another chat",
+    async (thread) => {
+      const context = {
+        ...trusted,
+        toolContext: {
+          ...trusted.toolContext,
+          currentChannelId: "telegram:-1001",
+          currentThreadTs: thread,
+        },
+      };
+      await expect(
+        invoke("react", { chatId: "-1002", emoji: "👍" }, context),
+      ).resolves.toMatchObject({ details: { ok: false, reason: "error" } });
+      expect(requests).toEqual([]);
+      await invoke("react", { chatId: "-1001", emoji: "👍" }, context);
+      expect(requests).toEqual([
+        {
+          method: "setMessageReaction",
+          fields: { chat_id: "-1001", message_id: 456, reaction: [{ type: "emoji", emoji: "👍" }] },
+        },
+      ]);
+    },
+  );
+
+  it("rejects conflicting host authority, including threadless and missing-origin invocations", async () => {
+    const params = { chatId: "-1001:topic:77", messageId: 456 };
+    for (const context of [
+      { ...trusted, requesterAccountId: "other" },
+      { ...trusted, requesterAccountId: " !!! " },
+      { ...trusted, toolContext: { ...trusted.toolContext, currentChannelProvider: "slack" } },
+      { ...trusted, toolContext: { ...trusted.toolContext, currentThreadTs: "88" } },
       {
-        action: "react",
-        chatId: "123",
-        messageId: 1,
-        emoji: "👀",
-        accountId: "media",
+        ...trusted,
+        toolContext: { ...trusted.toolContext, currentMessagingTarget: "-1002:topic:77" },
       },
-      cfg,
-    );
+      { conversationReadOrigin: undefined },
+    ] satisfies Partial<ChannelMessageActionContext>[]) {
+      await expect(invoke("delete", params, context)).rejects.toThrow(/provider-observed binding/);
+    }
+    await expect(
+      invoke(
+        "delete",
+        { chatId: "-1002", messageId: 456 },
+        {
+          ...trusted,
+          toolContext: { ...trusted.toolContext, currentChannelId: "telegram:-1001" },
+        },
+      ),
+    ).rejects.toThrow(/provider-observed binding/);
+    expect(requests).toEqual([]);
+    await invoke("delete", params, trusted);
+    expect(requests.map(({ method }) => method)).toEqual(["deleteMessage"]);
+  });
 
-    expect(reactMessageTelegram).toHaveBeenCalledWith(
-      "123",
-      1,
-      "👀",
-      expect.objectContaining({ token: "tok-media", accountId: "media" }),
+  it("retains account- and topic-bound historical authority after the cache restarts", async () => {
+    cfg.channels!.telegram!.accounts = { work: { botToken: "654321:other-account" } };
+    const cache = createTelegramMessageCache({
+      scope: resolveTelegramMessageCacheScope(
+        resolveStorePath(cfg.session?.store, { agentId: "main" }),
+      ),
+    });
+    const message = (id: number, thread: number) =>
+      ({
+        message_id: id,
+        message_thread_id: thread,
+        is_topic_message: true,
+        date: 1_736_380_700,
+        chat: { id: -1001, type: "supergroup", title: "QA", is_forum: true },
+        text: "historical context",
+        from: { id: 1, is_bot: false, first_name: "QA" },
+      }) satisfies Message.TextMessage;
+    for (const [id, thread, observed] of [
+      [900, 77, true],
+      [898, 77, false],
+      [897, 88, true],
+    ] as const) {
+      const msg: unknown = {
+        ...message(id, thread),
+        ...(id === 900 ? { reply_to_message: message(899, 77) } : {}),
+      };
+      if (!isTelegramMessageCacheSourceMessage(msg)) {
+        throw new Error("Invalid Telegram cache source fixture");
+      }
+      await cache.record({
+        accountId: "default",
+        chatId: -1001,
+        msg,
+        threadId: thread,
+        ...(observed ? { providerObservedThread: { scope: "forum" as const, id: thread } } : {}),
+      });
+    }
+    resetTelegramMessageCacheForTest();
+    const mutate = (messageId: number, accountId = "default") =>
+      invoke(
+        "delete",
+        { chatId: "-1001:topic:77", messageId },
+        {
+          ...trusted,
+          accountId,
+          requesterAccountId: accountId,
+        },
+      );
+    await mutate(900);
+    await mutate(899);
+    await expect(mutate(898)).rejects.toThrow(/provider-observed binding/);
+    await expect(mutate(897)).rejects.toThrow(/provider-observed binding/);
+    await expect(mutate(900, "work")).rejects.toThrow(/provider-observed binding/);
+    expect(requests.map(({ fields }) => fields.message_id)).toEqual([900, 899]);
+  });
+
+  it("reads a routed account owner's persisted send observation after restart", async () => {
+    cfg.agents = { ownership: "explicit", entries: { main: {}, ops: {}, research: {} } };
+    cfg.channels!.telegram!.accounts = { alerts: { botToken: "654321:routed-alerts" } };
+    cfg.bindings = [{ agentId: "ops", match: { channel: "telegram", accountId: "alerts" } }];
+    await recordOutboundMessageForPromptContext({
+      cfg,
+      account: { accountId: "alerts", name: "Alerts" },
+      chatId: -1001,
+      messageId: 902,
+      message: {
+        message_id: 902,
+        message_thread_id: 77,
+        date: 1_736_380_700,
+        chat: { id: -1001, type: "supergroup", title: "QA" },
+        text: "earlier reply",
+      },
+      successfulSendThread: { scope: "forum", id: 77 },
+    });
+    resetTelegramMessageCacheForTest();
+    await invoke(
+      "delete",
+      { chatId: "-1001:topic:77", messageId: 902 },
+      { ...trusted, accountId: "alerts", requesterAccountId: "alerts" },
     );
+    expect(endpoints).toEqual(["/bot654321:routed-alerts/deleteMessage"]);
+    expect(requests[0]!.fields).toEqual({ chat_id: "-1001", message_id: 902 });
+  });
+
+  it("keeps direct operator bypass local to its concurrent operation", async () => {
+    const params = { chatId: "-1001:topic:77", messageId: 800 };
+    const outcomes = await Promise.allSettled([
+      invoke("delete", params),
+      invoke("delete", params, trusted),
+    ]);
+    expect(outcomes.map(({ status }) => status)).toEqual(["fulfilled", "rejected"]);
+    expect(requests.map(({ fields }) => fields.message_id)).toEqual([800]);
+  });
+
+  it("uses the configured default account for reaction permission and the actual endpoint", async () => {
+    cfg.channels!.telegram = {
+      ...fixture.cfg.channels.telegram,
+      defaultAccount: "kitt",
+      reactionLevel: "minimal",
+      actions: { reactions: false },
+      accounts: { kitt: { botToken: "654321:default-kitt", actions: { reactions: true } } },
+    };
+    await invoke("react", { chatId: "123", messageId: 456, emoji: "👍" });
+    expect(endpoints).toEqual(["/bot654321:default-kitt/setMessageReaction"]);
+  });
+
+  it("bounds rejected-reaction guidance while preferring portable alternatives", async () => {
+    rejections.push("Bad Request: REACTION_INVALID");
+    fixture.responseFor = (method) =>
+      method === "getChat"
+        ? {
+            id: 123,
+            type: "private",
+            first_name: "Fixture",
+            available_reactions: [...customEmojis(25), { type: "emoji", emoji: "👍" }],
+          }
+        : undefined;
+    const result = await invoke("react", { chatId: "123", messageId: 456, emoji: "✅" });
+    expect(result.details).toMatchObject({ ok: false });
+    const details = JSON.stringify(result.details);
+    expect(details).toContain("👍");
+    expect(details).toContain("9018");
+    expect(details).not.toContain("9019");
+    expect(requests.map(({ method }) => method)).toEqual(["setMessageReaction", "getChat"]);
+  });
+
+  it.each([false, true])(
+    "distinguishes unrestricted reactions from failed discovery (failed: %s)",
+    async (failed) => {
+      rejections.push(
+        "Bad Request: REACTION_INVALID",
+        ...(failed ? ["Bad Request: chat not found"] : []),
+      );
+      const result = await invoke("react", { chatId: "123", messageId: 456, emoji: "✅" });
+      expect(result.details).toMatchObject({ ok: false });
+      expect(JSON.stringify(result.details).includes("This chat allows:")).toBe(!failed);
+    },
+  );
+
+  it("discovers only the delegated current chat and bounds provider reaction lists", async () => {
+    fixture.responseFor = () => ({
+      id: -1001,
+      type: "supergroup",
+      title: "Fixture",
+      available_reactions: [{ type: "emoji", emoji: "👍" }, ...customEmojis(120)],
+    });
+    for (const context of [
+      { ...trusted, requesterAccountId: "other" },
+      { ...trusted, toolContext: { ...trusted.toolContext, currentChannelProvider: "discord" } },
+    ]) {
+      await expect(invoke("emoji-list", {}, context)).rejects.toThrow(
+        /exact current chat and account/,
+      );
+    }
+    await expect(invoke("emoji-list", { chatId: "-1002" }, trusted)).rejects.toThrow(
+      /exact current chat and account/,
+    );
+    expect(requests).toEqual([]);
+    const emojis = [
+      { name: "👍", identifier: "👍" },
+      { identifier: "9000", type: "custom_emoji" },
+    ];
+    await expect(invoke("emoji-list", { limit: 2 }, trusted)).resolves.toMatchObject({
+      details: { ok: true, emojis },
+    });
+    const capped = await invoke("emoji-list", { chatId: "-1002", limit: 200 });
+    expect(capped.details).toMatchObject({
+      emojis: expect.arrayContaining([{ identifier: "9098", type: "custom_emoji" }]),
+    });
+    expect(JSON.stringify(capped.details)).not.toContain("9099");
+    expect(requests.map(({ fields }) => fields.chat_id)).toEqual(["-1001", "-1002"]);
+  });
+
+  it.each([
+    ["send", { to: "123" }, /content required/i],
+    ["poll", conflictingPoll, /mutually exclusive/i],
+    [
+      "send",
+      {
+        to: "123",
+        location: { latitude: 1, longitude: 2 },
+        presentation: { blocks: [{ type: "text", text: "caption" }] },
+      },
+      /cannot be combined/,
+    ],
+    ["send", { ...sendInput, buttons: nativeButtons }, /native "buttons" is unsupported/],
+  ] as const)("rejects invalid %s input %j", async (action, params, error) => {
+    cfg.channels!.telegram!.actions = { sticker: true };
+    await expect(invoke(action, params)).rejects.toThrow(error);
+    expect(requests).toEqual([]);
+  });
+
+  it("preserves structured missing-topic-name validation", async () => {
+    cfg.channels!.telegram!.actions = { createForumTopic: true };
+    await expect(invoke("topic-create", { chatId: "123" })).rejects.toMatchObject({
+      name: "ToolInputError",
+      status: 400,
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it.each([undefined, 456.5])("soft-fails invalid reaction message ids (%s)", async (messageId) => {
+    await expect(invoke("react", { chatId: "123", messageId, emoji: "👍" })).resolves.toMatchObject(
+      { details: { ok: false, reason: "missing_message_id" } },
+    );
+    expect(requests).toEqual([]);
+  });
+
+  it.each(["off", "action"] as const)(
+    "soft-fails reactions disabled by %s policy",
+    async (policy) => {
+      cfg.channels!.telegram = {
+        ...fixture.cfg.channels.telegram,
+        reactionLevel: policy === "action" ? "minimal" : policy,
+        actions: { reactions: policy !== "action" },
+      };
+      await expect(
+        invoke("react", { chatId: "123", messageId: 456, emoji: "👍" }),
+      ).resolves.toMatchObject({ details: { ok: false, reason: "disabled" } });
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it.each([
+    { action: "send", params: { to: "123", message: "hello" }, gate: "sendMessage" },
+    {
+      action: "poll",
+      params: { to: "123", question: "Ready?", answers: ["Yes", "No"] },
+      gate: "poll",
+    },
+    { action: "delete", params: { chatId: "123", messageId: 456 }, gate: "deleteMessage" },
+    { action: "emoji-list", params: { chatId: "123" }, gate: "reactions" },
+    { action: "sticker", params: { to: "123", fileId: "sticker" }, gate: "sticker" },
+  ] as const)(
+    "enforces registered $action gates before provider execution",
+    async ({ action, params, gate }) => {
+      cfg.channels!.telegram!.actions = { [gate]: false };
+      await expect(invoke(action, params)).rejects.toThrow(/disabled/i);
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it.each(["off", "dm"] as const)(
+    "enforces inline-button %s scope before sending to groups",
+    async (scope) => {
+      cfg.channels!.telegram!.capabilities = { inlineButtons: scope };
+      await expect(
+        invoke("send", {
+          to: "-1001",
+          message: "Choose",
+          presentation: {
+            blocks: [{ type: "buttons", buttons: [{ label: "OK", value: "env|prod" }] }],
+          },
+        }),
+      ).rejects.toThrow(/inline buttons/);
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it("rejects sending without a configured credential", async () => {
+    cfg = {};
+    await expect(invoke("send", { to: "123", message: "hello" })).rejects.toThrow(
+      /bot token missing/,
+    );
+    expect(requests).toEqual([]);
   });
 });

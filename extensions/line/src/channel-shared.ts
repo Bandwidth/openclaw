@@ -1,15 +1,11 @@
 import { describeWebhookAccountSnapshot } from "openclaw/plugin-sdk/account-helpers";
-import type { ChannelPlugin } from "../api.js";
-import {
-  resolveLineAccount,
-  type OpenClawConfig,
-  type ResolvedLineAccount,
-} from "../runtime-api.js";
-import { hasLineCredentials, parseLineAllowFromId } from "./account-helpers.js";
+import type { ChannelPlugin } from "openclaw/plugin-sdk/core";
+import { hasLineCredentials } from "./account-helpers.js";
 import { lineConfigAdapter } from "./config-adapter.js";
 import { LineChannelConfigSchema } from "./config-schema.js";
+import type { ResolvedLineAccount } from "./types.js";
 
-export const lineChannelMeta = {
+const lineChannelMeta = {
   id: "line",
   label: "LINE",
   selectionLabel: "LINE (Messaging API)",
@@ -43,7 +39,10 @@ export const lineChannelPluginCommon = {
         account,
         configured: hasLineCredentials(account),
         extra: {
-          tokenSource: account.tokenSource ?? undefined,
+          tokenSource: account.tokenSource,
+          signingSecretSource: account.signingSecretSource,
+          tokenStatus: account.tokenStatus,
+          signingSecretStatus: account.signingSecretStatus,
         },
       }),
   },
@@ -51,10 +50,3 @@ export const lineChannelPluginCommon = {
   ChannelPlugin<ResolvedLineAccount>,
   "meta" | "capabilities" | "reload" | "configSchema" | "config"
 >;
-
-export function isLineConfigured(cfg: OpenClawConfig, accountId: string): boolean {
-  return hasLineCredentials(resolveLineAccount({ cfg, accountId }));
-}
-
-export { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "../runtime-api.js";
-export { parseLineAllowFromId };

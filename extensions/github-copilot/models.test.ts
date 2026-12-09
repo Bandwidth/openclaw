@@ -1,43 +1,40 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  createProviderUsageFetch,
-  makeResponse,
-} from "../../test/helpers/plugins/provider-usage-fetch.js";
-import { buildCopilotModelDefinition, getDefaultCopilotModelIds } from "./models-defaults.js";
-import { fetchCopilotUsage } from "./usage.js";
+import { streamSimpleAnthropic } from "@openclaw/ai/internal/anthropic";
+import { streamSimpleOpenAIResponses } from "@openclaw/ai/internal/openai";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveThinkingProfile } from "./provider-policy-api.js";
+import { CopilotRuntimeAuthError } from "./runtime-auth-error.js";
+import { resolveCopilotRuntimeAuth } from "./runtime-auth.js";
+import { resolveCopilotStarterModel } from "./starter-model.js";
 
-vi.mock("@mariozechner/pi-ai/oauth", async () => {
-  const actual = await vi.importActual<typeof import("@mariozechner/pi-ai/oauth")>(
-    "@mariozechner/pi-ai/oauth",
-  );
+const catalogTransport = vi.hoisted(() => ({
+  lookup: vi.fn(async () => [{ address: "93.184.216.34", family: 4 }]),
+  releases: [] as Array<() => Promise<void>>,
+}));
+
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>();
   return {
     ...actual,
-    getOAuthApiKey: vi.fn(),
-    getOAuthProviders: vi.fn(() => []),
+    fetchWithSsrFGuard: vi.fn(async (params: Parameters<typeof actual.fetchWithSsrFGuard>[0]) => {
+      const result = await actual.fetchWithSsrFGuard({
+        ...params,
+        lookupFn: catalogTransport.lookup,
+      });
+      const release = vi.fn(result.release);
+      catalogTransport.releases.push(release);
+      return { ...result, release };
+    }),
   };
 });
 
-vi.mock("openclaw/plugin-sdk/provider-model-shared", () => ({
-  normalizeModelCompat: (model: Record<string, unknown>) => model,
-}));
-
-const loadJsonFile = vi.fn();
-const saveJsonFile = vi.fn();
-
-vi.mock("openclaw/plugin-sdk/json-store", () => ({
-  loadJsonFile,
-  saveJsonFile,
-}));
-
-vi.mock("openclaw/plugin-sdk/state-paths", () => ({
-  resolveStateDir: () => "/tmp/openclaw-state",
-}));
-
 import type { ProviderResolveDynamicModelContext } from "openclaw/plugin-sdk/core";
-import { resolveCopilotForwardCompatModel } from "./models.js";
-
-let deriveCopilotApiBaseUrlFromToken: typeof import("./token.js").deriveCopilotApiBaseUrlFromToken;
-let resolveCopilotApiToken: typeof import("./token.js").resolveCopilotApiToken;
+import {
+  COPILOT_MODELS_LIST_DEFAULT_TIMEOUT_MS,
+  fetchCopilotModelCatalog,
+  resolveCopilotForwardCompatModel,
+  selectCopilotStarterModel,
+} from "./models.js";
 
 function createMockCtx(
   modelId: string,
@@ -53,54 +50,26 @@ function createMockCtx(
   } as unknown as ProviderResolveDynamicModelContext;
 }
 
-function requireResolvedModel(ctx: ProviderResolveDynamicModelContext) {
-  const result = resolveCopilotForwardCompatModel(ctx);
-  if (!result) {
-    throw new Error(`expected model ${ctx.modelId} to resolve`);
-  }
-  return result;
-}
+const requireResolvedModel = (ctx: ProviderResolveDynamicModelContext) =>
+  expectDefined(resolveCopilotForwardCompatModel(ctx), `expected model ${ctx.modelId} to resolve`);
 
-describe("github-copilot model defaults", () => {
-  describe("getDefaultCopilotModelIds", () => {
-    it("includes claude-sonnet-4.6", () => {
-      expect(getDefaultCopilotModelIds()).toContain("claude-sonnet-4.6");
-    });
-
-    it("includes claude-sonnet-4.5", () => {
-      expect(getDefaultCopilotModelIds()).toContain("claude-sonnet-4.5");
-    });
-
-    it("returns a mutable copy", () => {
-      const a = getDefaultCopilotModelIds();
-      const b = getDefaultCopilotModelIds();
-      expect(a).not.toBe(b);
-      expect(a).toEqual(b);
-    });
+const messages = [{ role: "user" as const, content: "Reply OK", timestamp: 1 }];
+const authenticate = (fetchImpl: typeof fetch) =>
+  resolveCopilotRuntimeAuth({ githubToken: "github-source-token", fetchImpl });
+const jsonFetch = (data: unknown) => vi.fn<typeof fetch>().mockResolvedValue(Response.json(data));
+const capturePayload = () =>
+  vi.fn((_payload: unknown) => {
+    throw new Error("captured before sending");
   });
-
-  describe("buildCopilotModelDefinition", () => {
-    it("builds a valid definition for claude-sonnet-4.6", () => {
-      const def = buildCopilotModelDefinition("claude-sonnet-4.6");
-      expect(def.id).toBe("claude-sonnet-4.6");
-      expect(def.api).toBe("openai-responses");
-    });
-
-    it("trims whitespace from model id", () => {
-      const def = buildCopilotModelDefinition("  gpt-4o  ");
-      expect(def.id).toBe("gpt-4o");
-    });
-
-    it("throws on empty model id", () => {
-      expect(() => buildCopilotModelDefinition("")).toThrow("Model id required");
-      expect(() => buildCopilotModelDefinition("  ")).toThrow("Model id required");
-    });
-  });
-});
+const completionsCompat = {
+  supportsStore: false,
+  supportsDeveloperRole: false,
+  supportsUsageInStreaming: false,
+  maxTokensField: "max_tokens",
+};
 
 describe("resolveCopilotForwardCompatModel", () => {
   it("returns undefined for empty modelId", () => {
-    expect(resolveCopilotForwardCompatModel(createMockCtx(""))).toBeUndefined();
     expect(resolveCopilotForwardCompatModel(createMockCtx("  "))).toBeUndefined();
   });
 
@@ -111,196 +80,404 @@ describe("resolveCopilotForwardCompatModel", () => {
     expect(resolveCopilotForwardCompatModel(ctx)).toBeUndefined();
   });
 
-  it("clones gpt-5.2-codex template for gpt-5.4", () => {
-    const template = {
-      id: "gpt-5.2-codex",
-      name: "gpt-5.2-codex",
-      provider: "github-copilot",
-      api: "openai-responses",
-      reasoning: true,
-      contextWindow: 200_000,
-    };
-    const ctx = createMockCtx("gpt-5.4", {
-      "github-copilot/gpt-5.2-codex": template,
-    });
-    const result = requireResolvedModel(ctx);
-    expect(result.id).toBe("gpt-5.4");
-    expect(result.name).toBe("gpt-5.4");
-    expect((result as unknown as Record<string, unknown>).reasoning).toBe(true);
-  });
-
-  it("falls through to synthetic catch-all when codex template is missing", () => {
-    const ctx = createMockCtx("gpt-5.4");
-    const result = requireResolvedModel(ctx);
-    expect(result.id).toBe("gpt-5.4");
-  });
-
-  it("creates synthetic model for arbitrary unknown model ID", () => {
-    const ctx = createMockCtx("gpt-5.4-mini");
-    const result = requireResolvedModel(ctx);
-    expect(result.id).toBe("gpt-5.4-mini");
-    expect(result.name).toBe("gpt-5.4-mini");
-    expect((result as unknown as Record<string, unknown>).api).toBe("openai-responses");
-    expect((result as unknown as Record<string, unknown>).input).toEqual(["text", "image"]);
-  });
-
-  it("infers reasoning=true for o1/o3 model IDs", () => {
-    for (const id of ["o1", "o3", "o3-mini", "o1-preview"]) {
-      const ctx = createMockCtx(id);
-      const result = requireResolvedModel(ctx);
-      expect((result as unknown as Record<string, unknown>).reasoning).toBe(true);
-    }
-  });
-
-  it("sets reasoning=false for non-reasoning model IDs including mid-string o1/o3", () => {
-    for (const id of [
-      "gpt-5.4-mini",
-      "claude-sonnet-4.6",
-      "gpt-4o",
-      "audio-o1-hd",
-      "turbo-o3-voice",
-    ]) {
-      const ctx = createMockCtx(id);
-      const result = requireResolvedModel(ctx);
-      expect((result as unknown as Record<string, unknown>).reasoning).toBe(false);
+  it("infers reasoning=true for Codex model IDs", () => {
+    for (const id of ["gpt-5.4-codex-mini", "gpt-5.3-codex"]) {
+      expect(requireResolvedModel(createMockCtx(id)).reasoning).toBe(true);
     }
   });
 });
 
-describe("fetchCopilotUsage", () => {
-  it("returns HTTP errors for failed requests", async () => {
-    const mockFetch = createProviderUsageFetch(async () => makeResponse(500, "boom"));
-    const result = await fetchCopilotUsage("token", 5000, mockFetch);
+describe("github-copilot runtime auth", () => {
+  it.each([undefined, "https://api.individual.githubcopilot.com/"])(
+    "resolves account endpoint %s without exchanging the source token",
+    async (api) => {
+      const fetchImpl = jsonFetch({ endpoints: { api } });
+      expect(await authenticate(fetchImpl)).toEqual({
+        apiKey: "github-source-token",
+        baseUrl: "https://api.individual.githubcopilot.com",
+      });
+      expect(fetchImpl).toHaveBeenCalledWith(
+        "https://api.github.com/copilot_internal/user",
+        expect.objectContaining({
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: "Bearer github-source-token",
+          },
+        }),
+      );
+    },
+  );
 
-    expect(result.error).toBe("HTTP 500");
-    expect(result.windows).toHaveLength(0);
+  it.each([
+    "http://api.individual.githubcopilot.com",
+    "https://api.individual.githubcopilot.com.attacker.test",
+    "https://user@api.individual.githubcopilot.com",
+  ])("rejects an untrusted account endpoint: %s", async (api) => {
+    await expect(authenticate(jsonFetch({ endpoints: { api } }))).rejects.toThrow(
+      "untrusted endpoints.api URL",
+    );
   });
 
-  it("parses premium/chat usage from remaining percentages", async () => {
-    const mockFetch = createProviderUsageFetch(async (_url, init) => {
-      const headers = (init?.headers as Record<string, string> | undefined) ?? {};
-      expect(headers.Authorization).toBe("token token");
-      expect(headers["X-Github-Api-Version"]).toBe("2025-04-01");
+  it("explains forbidden auth without waiting for capture", async () => {
+    const response = new Response(new ReadableStream<Uint8Array>(), { status: 403 });
+    const capture = response.clone();
+    const rejection = authenticate(vi.fn<typeof fetch>().mockResolvedValue(response)).catch(
+      (error: unknown) => error,
+    );
+    try {
+      const error = await Promise.race([
+        rejection,
+        new Promise<undefined>((resolve) => {
+          setImmediate(() => resolve(undefined));
+        }),
+      ]);
+      expect(error).toBeInstanceOf(CopilotRuntimeAuthError);
+      expect(error).toMatchObject({
+        code: "github_copilot_auth_failed",
+        reason: "http_error",
+        status: 403,
+        message: expect.stringContaining("Verify that your GitHub account has Copilot access"),
+      });
+      expect(response.bodyUsed).toBe(true);
+    } finally {
+      await capture.body?.cancel();
+      await rejection;
+    }
+  });
 
-      return makeResponse(200, {
-        quota_snapshots: {
-          premium_interactions: { percent_remaining: 20 },
-          chat: { percent_remaining: 75 },
+  it("maps a stalled response body to a runtime-auth timeout", async () => {
+    const controller = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => controller.signal);
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(streamController) {
+            signal?.addEventListener("abort", () => streamController.error(signal.reason), {
+              once: true,
+            });
+            queueMicrotask(() => controller.abort(new DOMException("timed out", "TimeoutError")));
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    try {
+      await expect(authenticate(fetchImpl)).rejects.toMatchObject({
+        name: "CopilotRuntimeAuthError",
+        reason: "timeout",
+        message: "Copilot authentication failed: timed out after 30000ms",
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+});
+
+describe("fetchCopilotModelCatalog", () => {
+  beforeEach(() => {
+    catalogTransport.lookup.mockReset();
+    catalogTransport.releases.length = 0;
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    for (const release of catalogTransport.releases) {
+      expect(release).toHaveBeenCalledOnce();
+    }
+  });
+
+  function fetchCatalogWithFetch(
+    fetchImpl: typeof fetch,
+    params: Partial<Parameters<typeof fetchCopilotModelCatalog>[0]> = {},
+  ) {
+    vi.stubGlobal("fetch", fetchImpl);
+    return fetchCopilotModelCatalog({
+      copilotApiToken: "tid=test",
+      baseUrl: "https://api.githubcopilot.com",
+      ...params,
+    });
+  }
+
+  function selectableModelEntry(
+    id: string,
+    category = "versatile",
+    contextWindow = 200_000,
+    extra: { policy?: { state: string }; preview?: boolean } = {},
+  ) {
+    return {
+      id,
+      capabilities: {
+        type: "chat",
+        limits: {
+          max_context_window_tokens: contextWindow,
+          max_output_tokens: 64_000,
         },
-        copilot_plan: "pro",
+        supports: { streaming: true, tool_calls: true },
+      },
+      object: "model",
+      model_picker_enabled: true,
+      model_picker_category: category,
+      policy: { state: "enabled" },
+      ...extra,
+    };
+  }
+
+  const fetchSelectionFixture = (data: unknown[]) => fetchCatalogWithFetch(jsonFetch({ data }));
+
+  it("keeps static catalog policy and xhigh Responses effort aligned", async () => {
+    const model = {
+      ...requireResolvedModel(createMockCtx("gpt-5.6-luna")),
+      provider: "github-copilot",
+      api: "openai-responses" as const,
+      baseUrl: "https://api.githubcopilot.com",
+    };
+    const profile = resolveThinkingProfile({ ...model, modelId: model.id });
+    expect(profile?.levels.some(({ id }) => id === "xhigh")).toBe(true);
+    const onPayload = capturePayload();
+    const result = await streamSimpleOpenAIResponses(
+      model,
+      { messages },
+      { apiKey: "test-token", reasoning: "xhigh", onPayload },
+    ).result();
+    expect(result.errorMessage).toBe("captured before sending");
+    expect(onPayload).toHaveBeenCalledWith(
+      expect.objectContaining({ reasoning: { effort: "xhigh", summary: "auto" } }),
+      model,
+    );
+  });
+  it("selects onboarding's starter model using the configured integration identity", async () => {
+    catalogTransport.lookup.mockResolvedValueOnce([{ address: "10.0.0.5", family: 4 }]);
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const requestUrl = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
+      if (requestUrl.endsWith("/copilot_internal/user")) {
+        return Response.json({ endpoints: { api: "https://copilot-api.acme.ghe.com" } });
+      }
+      const headers = new Headers(init?.headers);
+      expect(init?.method).toBe("GET");
+      expect(headers.get("accept-encoding")).toBe("identity");
+      expect(headers.get("copilot-integration-id")).toBe("vscode-chat");
+      expect(headers.get("authorization")).toBe("Bearer setup-source-token");
+      expect(headers.has("x-private-header")).toBe(false);
+      return Response.json({ data: [selectableModelEntry("tenant-model")] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const provider = {
+      baseUrl: "https://copilot-api.acme.ghe.com",
+      models: [],
+      headers: {
+        "copilot-integration-id": "vscode-chat",
+        "X-Private-Header": "not-for-catalog",
+      },
+    };
+    await expect(
+      resolveCopilotStarterModel({
+        githubToken: "setup-source-token",
+        githubDomain: "acme.ghe.com",
+        config: { models: { providers: { "github-copilot": provider } } },
+      }),
+    ).resolves.toBe("github-copilot/tenant-model");
+  });
+
+  it("uses a deterministic eligible fallback when the preferred model is policy-disabled", async () => {
+    const entries = [
+      selectableModelEntry("preferred", "versatile", 200_000, { policy: { state: "disabled" } }),
+      selectableModelEntry("preview", "versatile", 1_000_000, { preview: true }),
+      selectableModelEntry("powerful", "powerful", 1_000_000),
+      selectableModelEntry("versatile-b", "versatile", 400_000),
+      selectableModelEntry("versatile-a", "versatile", 400_000),
+    ];
+    const forward = await fetchSelectionFixture(entries);
+    const reversed = await fetchSelectionFixture(entries.toReversed());
+    expect(selectCopilotStarterModel(forward, "preferred")?.id).toBe("versatile-a");
+    expect(selectCopilotStarterModel(reversed, "preferred")?.id).toBe("versatile-a");
+  });
+
+  it("filters non-chat models and internal routers", async () => {
+    const models = await fetchSelectionFixture([
+      { id: "chat", capabilities: { type: "chat" } },
+      { id: "accounts/msft/routers/abc123", capabilities: { type: "chat" } },
+      { id: "text-embedding-3-small", capabilities: { type: "embedding" } },
+    ]);
+    expect(models.map(({ id }) => id)).toEqual(["chat"]);
+  });
+
+  it.each<[unknown, string | undefined, string, string]>([
+    [undefined, "OpenAI", "endpoint-fixture", "openai-responses"],
+    [undefined, undefined, "gemini-3.1-pro-preview", "openai-completions"],
+    [undefined, "Acme Labs", "claude-lookalike-9", "anthropic-messages"],
+    [[42, " /v1/chat/completions/ "], "OpenAI", "endpoint-fixture", "openai-completions"],
+    [["/chat/completions", "/responses"], "OpenAI", "endpoint-fixture", "openai-responses"],
+    [["/responses", "/v1/messages"], "Anthropic", "endpoint-fixture", "anthropic-messages"],
+    [["/v1/messages"], "OpenAI", "endpoint-fixture", "anthropic-messages"],
+    [["/responses"], "Google", "gemini-endpoint-fixture", "openai-responses"],
+    [["/chat/completions"], "Anthropic", "claude-sonnet-4.5", "openai-completions"],
+    [["/responses"], "Anthropic", "claude-sonnet-4.5", "openai-responses"],
+    [["/messages"], "Anthropic", "claude-sonnet-4.5", "anthropic-messages"],
+  ])("uses advertised transport %s for %s/%s (%s)", async (endpoints, vendor, id, api) => {
+    const efforts = endpoints === undefined ? ["low", "medium", "high"] : ["low", "high", "max"];
+    const vision = vendor === "OpenAI";
+    const prompt = vendor === undefined ? undefined : 917_504;
+    const out = await fetchSelectionFixture([
+      {
+        id,
+        vendor,
+        supported_endpoints: endpoints,
+        capabilities: {
+          type: "chat",
+          limits: {
+            max_context_window_tokens: 1_048_576,
+            max_output_tokens: 128_000,
+            max_prompt_tokens: prompt,
+          },
+          supports: { vision, reasoning_effort: efforts },
+        },
+      },
+    ]);
+    const model = expectDefined(out[0], "discovered endpoint fixture");
+    expect(model).toMatchObject({
+      api,
+      contextWindow: 1_048_576,
+      maxTokens: 128_000,
+      reasoning: true,
+      input: vision ? ["text", "image"] : ["text"],
+    });
+    expect(model.contextTokens).toBe(prompt);
+    expect(model.family).toBe(
+      vendor === "Acme Labs"
+        ? undefined
+        : vendor === "Anthropic"
+          ? "anthropic"
+          : vendor === "OpenAI"
+            ? "openai"
+            : "google",
+    );
+    if (api === "openai-completions") {
+      expect(model.compat).toEqual({
+        ...completionsCompat,
+        supportedReasoningEfforts: efforts,
+      });
+    } else {
+      expect(model.compat?.maxTokensField).toBeUndefined();
+      expect(model.compat?.supportsEagerToolInputStreaming).toBe(
+        id === "claude-sonnet-4.5" && api === "anthropic-messages" ? false : undefined,
+      );
+    }
+    if (api === "openai-responses") {
+      expect(model.thinkingLevelMap).toEqual({
+        minimal: "low",
+        xhigh: null,
+        max: efforts.includes("max") ? "max" : null,
+      });
+    }
+    if (id === "claude-sonnet-4.5" && api === "anthropic-messages") {
+      expect(model.thinkingLevelMap).toEqual({ xhigh: null, max: null });
+    }
+  });
+  it("sends adaptive thinking for a listed Claude id OpenClaw does not know", async () => {
+    const [listed] = await fetchSelectionFixture([
+      {
+        id: "claude-novel-9",
+        vendor: "Anthropic",
+        supported_endpoints: ["/v1/messages"],
+        capabilities: {
+          type: "chat",
+          supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] },
+        },
+      },
+    ]);
+    const model = {
+      ...expectDefined(listed, "listed Claude model"),
+      provider: "github-copilot",
+      api: "anthropic-messages" as const,
+      baseUrl: "https://api.githubcopilot.com",
+    };
+    expect(model.thinkingLevelMap).toEqual({ xhigh: "xhigh", max: "max" });
+    const onPayload = capturePayload();
+    const result = await streamSimpleAnthropic(
+      model,
+      { messages },
+      { apiKey: "test-token", reasoning: "high", onPayload },
+    ).result();
+    expect(result.errorMessage).toBe("captured before sending");
+    const payload = onPayload.mock.calls[0]?.[0];
+    expect(payload).toMatchObject({
+      thinking: { type: "adaptive" },
+      output_config: { effort: "high" },
+    });
+    expect(payload).not.toHaveProperty("thinking.budget_tokens");
+  });
+
+  it.each(["redirect", "metadata DNS"] as const)(
+    "blocks unsafe catalog %s targets",
+    async (source) => {
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          source === "redirect"
+            ? new Response(null, { status: 302, headers: { location: "http://127.0.0.1/private" } })
+            : Response.json({ data: [] }),
+        );
+      if (source === "metadata DNS") {
+        catalogTransport.lookup.mockResolvedValueOnce([{ address: "169.254.169.254", family: 4 }]);
+      }
+      await expect(fetchCatalogWithFetch(fetchImpl)).rejects.toThrow(/blocked|private|metadata/i);
+      expect(fetchImpl).toHaveBeenCalledTimes(source === "redirect" ? 1 : 0);
+    },
+  );
+
+  it("cancels pending catalog transport on timeout", async () => {
+    vi.useFakeTimers();
+    const started = Promise.withResolvers<void>();
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      const signal = expectDefined(init?.signal, "catalog request signal");
+      return await new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener(
+          "abort",
+          () =>
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new Error("Expected catalog abort to carry an Error"),
+            ),
+          { once: true },
+        );
+        started.resolve();
       });
     });
-
-    const result = await fetchCopilotUsage("token", 5000, mockFetch);
-
-    expect(result.plan).toBe("pro");
-    expect(result.windows).toEqual([
-      { label: "Premium", usedPercent: 80 },
-      { label: "Chat", usedPercent: 25 },
-    ]);
+    const pending = fetchCatalogWithFetch(fetchImpl);
+    const rejected = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(COPILOT_MODELS_LIST_DEFAULT_TIMEOUT_MS);
+    await rejected;
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("defaults missing snapshot values and clamps invalid remaining percentages", async () => {
-    const mockFetch = createProviderUsageFetch(async () =>
-      makeResponse(200, {
-        quota_snapshots: {
-          premium_interactions: { percent_remaining: null },
-          chat: { percent_remaining: 140 },
-        },
+  it("cancels stalled non-2xx response bodies before the caller falls back", async () => {
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream<Uint8Array>({ cancel }), { status: 401 });
+    await expect(
+      fetchCatalogWithFetch(vi.fn<typeof fetch>().mockResolvedValue(response), {
+        copilotApiToken: "tid=bad",
       }),
-    );
-
-    const result = await fetchCopilotUsage("token", 5000, mockFetch);
-
-    expect(result.windows).toEqual([
-      { label: "Premium", usedPercent: 100 },
-      { label: "Chat", usedPercent: 0 },
-    ]);
-    expect(result.plan).toBeUndefined();
+    ).rejects.toThrow(/HTTP 401/);
+    expect(cancel).toHaveBeenCalled();
   });
 
-  it("returns an empty window list when quota snapshots are missing", async () => {
-    const mockFetch = createProviderUsageFetch(async () =>
-      makeResponse(200, {
-        copilot_plan: "free",
-      }),
-    );
-
-    const result = await fetchCopilotUsage("token", 5000, mockFetch);
-
-    expect(result).toEqual({
-      provider: "github-copilot",
-      displayName: "Copilot",
-      windows: [],
-      plan: "free",
-    });
-  });
-});
-
-describe("github-copilot token", () => {
-  const cachePath = "/tmp/openclaw-state/credentials/github-copilot.token.json";
-
-  beforeEach(async () => {
-    vi.resetModules();
-    loadJsonFile.mockClear();
-    saveJsonFile.mockClear();
-    ({ deriveCopilotApiBaseUrlFromToken, resolveCopilotApiToken } = await import("./token.js"));
+  it("throws provider-owned errors for malformed successful /models payloads", async () => {
+    for (const payload of [[], { data: {} }, { data: [null] }]) {
+      await expect(fetchCatalogWithFetch(jsonFetch(payload))).rejects.toThrow(
+        "Copilot /models: malformed JSON response",
+      );
+    }
   });
 
-  it("derives baseUrl from token", async () => {
-    expect(deriveCopilotApiBaseUrlFromToken("token;proxy-ep=proxy.example.com;")).toBe(
-      "https://api.example.com",
+  it.each(["copilotApiToken", "baseUrl"] as const)("rejects empty %s", async (field) => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    await expect(fetchCatalogWithFetch(fetchImpl, { [field]: "" })).rejects.toThrow(
+      `${field} required`,
     );
-    expect(deriveCopilotApiBaseUrlFromToken("token;proxy-ep=https://proxy.foo.bar;")).toBe(
-      "https://api.foo.bar",
-    );
-  });
-
-  it("uses cache when token is still valid", async () => {
-    const now = Date.now();
-    loadJsonFile.mockReturnValue({
-      token: "cached;proxy-ep=proxy.example.com;",
-      expiresAt: now + 60 * 60 * 1000,
-      updatedAt: now,
-    });
-
-    const fetchImpl = vi.fn();
-    const res = await resolveCopilotApiToken({
-      githubToken: "gh",
-      cachePath,
-      loadJsonFileImpl: loadJsonFile,
-      saveJsonFileImpl: saveJsonFile,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    });
-
-    expect(res.token).toBe("cached;proxy-ep=proxy.example.com;");
-    expect(res.baseUrl).toBe("https://api.example.com");
-    expect(String(res.source)).toContain("cache:");
     expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("fetches and stores token when cache is missing", async () => {
-    loadJsonFile.mockReturnValue(undefined);
-
-    const fetchImpl = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        token: "fresh;proxy-ep=https://proxy.contoso.test;",
-        expires_at: Math.floor(Date.now() / 1000) + 3600,
-      }),
-    });
-
-    const res = await resolveCopilotApiToken({
-      githubToken: "gh",
-      cachePath,
-      loadJsonFileImpl: loadJsonFile,
-      saveJsonFileImpl: saveJsonFile,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    });
-
-    expect(res.token).toBe("fresh;proxy-ep=https://proxy.contoso.test;");
-    expect(res.baseUrl).toBe("https://api.contoso.test");
-    expect(saveJsonFile).toHaveBeenCalledTimes(1);
   });
 });

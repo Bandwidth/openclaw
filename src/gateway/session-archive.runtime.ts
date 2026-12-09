@@ -1,4 +1,8 @@
+// Runtime archive barrel used by lazy session archive paths.
 export {
-  archiveSessionTranscripts,
+  archiveSessionTranscriptPaths,
+  archiveSessionTranscriptsDetailed,
   cleanupArchivedSessionTranscripts,
-} from "./session-archive.fs.js";
+  resolveSessionTranscriptCandidates,
+  resolveStableSessionEndTranscript,
+} from "./session-transcript-files.fs.js";

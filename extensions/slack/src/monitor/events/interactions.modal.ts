@@ -1,33 +1,24 @@
-import { enqueueSystemEvent } from "openclaw/plugin-sdk/channel-runtime";
+import type { AllMiddlewareArgs } from "@slack/bolt";
+import { resolveAgentIdFromSessionKey } from "openclaw/plugin-sdk/routing";
+import {
+  dispatchSlackPluginInteractiveHandler,
+  type SlackInteractiveHandlerResult,
+} from "../../interactive-dispatch.js";
 import { parseSlackModalPrivateMetadata } from "../../modal-metadata.js";
+import type { SlackMessageEvent } from "../../types.js";
 import { authorizeSlackSystemEventSender } from "../auth.js";
 import type { SlackMonitorContext } from "../context.js";
+import { resolveSlackDeferredActionTarget } from "../deferred-action-routing.js";
+import { resolveSlackInteractionEventScope } from "../event-scope.js";
+import {
+  captureSlackInteractionEventRoute,
+  enqueueSlackInteractionEvent,
+} from "./interaction-event.js";
+import { summarizeSlackViewState } from "./modal-input-summary.js";
 
-export type ModalInputSummary = {
-  blockId: string;
-  actionId: string;
-  actionType?: string;
-  inputKind?: "text" | "number" | "email" | "url" | "rich_text";
-  value?: string;
-  selectedValues?: string[];
-  selectedUsers?: string[];
-  selectedChannels?: string[];
-  selectedConversations?: string[];
-  selectedLabels?: string[];
-  selectedDate?: string;
-  selectedTime?: string;
-  selectedDateTime?: number;
-  inputValue?: string;
-  inputNumber?: number;
-  inputEmail?: string;
-  inputUrl?: string;
-  richTextValue?: unknown;
-  richTextPreview?: string;
-};
-
-export type SlackModalBody = {
+type SlackModalBody = {
   user?: { id?: string };
-  team?: { id?: string };
+  trigger_id?: string;
   view?: {
     id?: string;
     callback_id?: string;
@@ -41,222 +32,290 @@ export type SlackModalBody = {
   is_cleared?: boolean;
 };
 
-type SlackModalEventBase = {
-  callbackId: string;
-  userId: string;
-  expectedUserId?: string;
-  viewId?: string;
-  sessionRouting: ReturnType<typeof resolveModalSessionRouting>;
-  payload: {
-    actionId: string;
-    callbackId: string;
-    viewId?: string;
-    userId: string;
-    teamId?: string;
-    rootViewId?: string;
-    previousViewId?: string;
-    externalId?: string;
-    viewHash?: string;
-    isStackedView?: boolean;
-    privateMetadata?: string;
-    routedChannelId?: string;
-    routedChannelType?: string;
-    inputs: ModalInputSummary[];
+type SlackModalInteractionKind = "view_submission" | "view_closed";
+type SlackModalEventHandlerArgs = { ack: () => Promise<void>; body: unknown } & Pick<
+  AllMiddlewareArgs,
+  "context" | "client"
+>;
+
+const OPENCLAW_MODAL_CALLBACK_PREFIX = "openclaw:";
+
+function resolveSlackPluginSystemEventPayload(
+  result: SlackInteractiveHandlerResult,
+): Record<string, unknown> | undefined {
+  const systemEvent = result?.systemEvent;
+  if (!systemEvent) {
+    return undefined;
+  }
+  const output = {
+    ...(systemEvent.summary?.trim() ? { summary: systemEvent.summary } : {}),
+    ...(systemEvent.reference?.trim() ? { reference: systemEvent.reference } : {}),
+    ...(systemEvent.data ? { data: systemEvent.data } : {}),
   };
-};
-
-export type SlackModalInteractionKind = "view_submission" | "view_closed";
-export type SlackModalEventHandlerArgs = { ack: () => Promise<void>; body: unknown };
-export type RegisterSlackModalHandler = (
-  matcher: RegExp,
-  handler: (args: SlackModalEventHandlerArgs) => Promise<void>,
-) => void;
-
-type SlackInteractionContextPrefix = "slack:interaction:view" | "slack:interaction:view-closed";
-
-function resolveModalSessionRouting(params: {
-  ctx: SlackMonitorContext;
-  metadata: ReturnType<typeof parseSlackModalPrivateMetadata>;
-  userId?: string;
-}): { sessionKey: string; channelId?: string; channelType?: string } {
-  const metadata = params.metadata;
-  if (metadata.sessionKey) {
-    return {
-      sessionKey: metadata.sessionKey,
-      channelId: metadata.channelId,
-      channelType: metadata.channelType,
-    };
-  }
-  if (metadata.channelId) {
-    return {
-      sessionKey: params.ctx.resolveSlackSystemEventSessionKey({
-        channelId: metadata.channelId,
-        channelType: metadata.channelType,
-        senderId: params.userId,
-      }),
-      channelId: metadata.channelId,
-      channelType: metadata.channelType,
-    };
-  }
-  return {
-    sessionKey: params.ctx.resolveSlackSystemEventSessionKey({}),
-  };
-}
-
-function summarizeSlackViewLifecycleContext(view: {
-  root_view_id?: string;
-  previous_view_id?: string;
-  external_id?: string;
-  hash?: string;
-}): {
-  rootViewId?: string;
-  previousViewId?: string;
-  externalId?: string;
-  viewHash?: string;
-  isStackedView?: boolean;
-} {
-  const rootViewId = view.root_view_id;
-  const previousViewId = view.previous_view_id;
-  const externalId = view.external_id;
-  const viewHash = view.hash;
-  return {
-    rootViewId,
-    previousViewId,
-    externalId,
-    viewHash,
-    isStackedView: Boolean(previousViewId),
-  };
-}
-
-function resolveSlackModalEventBase(params: {
-  ctx: SlackMonitorContext;
-  body: SlackModalBody;
-  summarizeViewState: (values: unknown) => ModalInputSummary[];
-}): SlackModalEventBase {
-  const metadata = parseSlackModalPrivateMetadata(params.body.view?.private_metadata);
-  const callbackId = params.body.view?.callback_id ?? "unknown";
-  const userId = params.body.user?.id ?? "unknown";
-  const viewId = params.body.view?.id;
-  const inputs = params.summarizeViewState(params.body.view?.state?.values);
-  const sessionRouting = resolveModalSessionRouting({
-    ctx: params.ctx,
-    metadata,
-    userId,
-  });
-  return {
-    callbackId,
-    userId,
-    expectedUserId: metadata.userId,
-    viewId,
-    sessionRouting,
-    payload: {
-      actionId: `view:${callbackId}`,
-      callbackId,
-      viewId,
-      userId,
-      teamId: params.body.team?.id,
-      ...summarizeSlackViewLifecycleContext({
-        root_view_id: params.body.view?.root_view_id,
-        previous_view_id: params.body.view?.previous_view_id,
-        external_id: params.body.view?.external_id,
-        hash: params.body.view?.hash,
-      }),
-      privateMetadata: params.body.view?.private_metadata,
-      routedChannelId: sessionRouting.channelId,
-      routedChannelType: sessionRouting.channelType,
-      inputs,
-    },
-  };
-}
-
-export async function emitSlackModalLifecycleEvent(params: {
-  ctx: SlackMonitorContext;
-  body: SlackModalBody;
-  interactionType: SlackModalInteractionKind;
-  contextPrefix: SlackInteractionContextPrefix;
-  summarizeViewState: (values: unknown) => ModalInputSummary[];
-  formatSystemEvent: (payload: Record<string, unknown>) => string;
-}): Promise<void> {
-  const { callbackId, userId, expectedUserId, viewId, sessionRouting, payload } =
-    resolveSlackModalEventBase({
-      ctx: params.ctx,
-      body: params.body,
-      summarizeViewState: params.summarizeViewState,
-    });
-  const isViewClosed = params.interactionType === "view_closed";
-  const isCleared = params.body.is_cleared === true;
-  const eventPayload = isViewClosed
-    ? {
-        interactionType: params.interactionType,
-        ...payload,
-        isCleared,
-      }
-    : {
-        interactionType: params.interactionType,
-        ...payload,
-      };
-
-  if (isViewClosed) {
-    params.ctx.runtime.log?.(
-      `slack:interaction view_closed callback=${callbackId} user=${userId} cleared=${isCleared}`,
-    );
-  } else {
-    params.ctx.runtime.log?.(
-      `slack:interaction view_submission callback=${callbackId} user=${userId} inputs=${payload.inputs.length}`,
-    );
-  }
-
-  if (!expectedUserId) {
-    params.ctx.runtime.log?.(
-      `slack:interaction drop modal callback=${callbackId} user=${userId} reason=missing-expected-user`,
-    );
-    return;
-  }
-
-  const auth = await authorizeSlackSystemEventSender({
-    ctx: params.ctx,
-    senderId: userId,
-    channelId: sessionRouting.channelId,
-    channelType: sessionRouting.channelType,
-    expectedSenderId: expectedUserId,
-  });
-  if (!auth.allowed) {
-    params.ctx.runtime.log?.(
-      `slack:interaction drop modal callback=${callbackId} user=${userId} reason=${auth.reason ?? "unauthorized"}`,
-    );
-    return;
-  }
-
-  enqueueSystemEvent(params.formatSystemEvent(eventPayload), {
-    sessionKey: sessionRouting.sessionKey,
-    contextKey: [params.contextPrefix, callbackId, viewId, userId].filter(Boolean).join(":"),
-  });
+  return Object.keys(output).length > 0 ? output : undefined;
 }
 
 export function registerModalLifecycleHandler(params: {
-  register: RegisterSlackModalHandler;
-  matcher: RegExp;
   ctx: SlackMonitorContext;
+  trackEvent?: () => void;
   interactionType: SlackModalInteractionKind;
-  contextPrefix: SlackInteractionContextPrefix;
-  summarizeViewState: (values: unknown) => ModalInputSummary[];
-  formatSystemEvent: (payload: Record<string, unknown>) => string;
 }) {
-  params.register(params.matcher, async ({ ack, body }: SlackModalEventHandlerArgs) => {
-    await ack();
-    if (params.ctx.shouldDropMismatchedSlackEvent?.(body)) {
-      params.ctx.runtime.log?.(
-        `slack:interaction drop ${params.interactionType} payload (mismatched app/team)`,
+  params.ctx.app.view(
+    { callback_id: /.*/, type: params.interactionType },
+    async (args: SlackModalEventHandlerArgs) => {
+      const { ack, body } = args;
+      const typedBody = body as SlackModalBody;
+      const metadata = parseSlackModalPrivateMetadata(typedBody.view?.private_metadata);
+      if (
+        !typedBody.view?.callback_id?.startsWith(OPENCLAW_MODAL_CALLBACK_PREFIX) &&
+        !metadata.pluginInteractiveData
+      ) {
+        return;
+      }
+      await ack();
+      const eventScope = resolveSlackInteractionEventScope(
+        params.ctx,
+        args,
+        params.interactionType,
       );
-      return;
-    }
-    await emitSlackModalLifecycleEvent({
-      ctx: params.ctx,
-      body: body as SlackModalBody,
-      interactionType: params.interactionType,
-      contextPrefix: params.contextPrefix,
-      summarizeViewState: params.summarizeViewState,
-      formatSystemEvent: params.formatSystemEvent,
-    });
-  });
+      if (eventScope === null) {
+        return;
+      }
+      params.trackEvent?.();
+      const runtimeCtx = await params.ctx.readRuntimeContext();
+      const teamId = args.context.teamId;
+      const interactionType = params.interactionType;
+      const callbackId = typedBody.view?.callback_id ?? "unknown";
+      const userId = typedBody.user?.id ?? "unknown";
+      const viewId = typedBody.view?.id;
+      const inputs = summarizeSlackViewState(typedBody.view?.state?.values);
+      const resolveModalSessionRouting = async (): Promise<{
+        agentId: string;
+        sessionKey: string;
+        channelId?: string;
+        channelType?: string;
+      }> => {
+        const metadataAgentId = metadata.sessionKey
+          ? resolveAgentIdFromSessionKey(metadata.sessionKey)
+          : undefined;
+        if (metadata.sessionKey && metadataAgentId && !eventScope) {
+          return {
+            agentId: metadataAgentId,
+            sessionKey: metadata.sessionKey,
+            channelId: metadata.channelId,
+            channelType: metadata.channelType,
+          };
+        }
+        const routing = {
+          ...(await runtimeCtx.resolveSlackSystemEventRoute({
+            ...(metadata.channelId
+              ? { channelId: metadata.channelId, channelType: metadata.channelType }
+              : { channelType: "im" }),
+            senderId: userId,
+            eventScope,
+          })),
+          ...(metadata.channelId
+            ? { channelId: metadata.channelId, channelType: metadata.channelType }
+            : { channelType: eventScope ? "im" : undefined }),
+        };
+        if (
+          metadata.sessionKey &&
+          (metadata.sessionKey === routing.sessionKey ||
+            metadata.sessionKey.startsWith(`${routing.sessionKey}:thread:`))
+        ) {
+          // Preserve an exact thread only after its base is bound to this Enterprise workspace.
+          return { ...routing, sessionKey: metadata.sessionKey };
+        }
+        return routing;
+      };
+
+      const sessionRouting = await resolveModalSessionRouting();
+      const route = await captureSlackInteractionEventRoute(sessionRouting, runtimeCtx.runtime.log);
+      if (!runtimeCtx.isRuntimePolicyCurrent()) {
+        return;
+      }
+      const stateValues = typedBody.view?.state?.values;
+      const payload = {
+        actionId: `view:${callbackId}`,
+        callbackId,
+        viewId,
+        userId,
+        teamId,
+        rootViewId: typedBody.view?.root_view_id,
+        previousViewId: typedBody.view?.previous_view_id,
+        externalId: typedBody.view?.external_id,
+        viewHash: typedBody.view?.hash,
+        isStackedView: Boolean(typedBody.view?.previous_view_id),
+        privateMetadata: typedBody.view?.private_metadata,
+        routedChannelId: sessionRouting.channelId,
+        routedChannelType: sessionRouting.channelType,
+        inputs,
+      };
+      const pluginInteractiveData =
+        metadata.pluginInteractiveData ||
+        (callbackId.startsWith(OPENCLAW_MODAL_CALLBACK_PREFIX)
+          ? callbackId.slice(OPENCLAW_MODAL_CALLBACK_PREFIX.length).trim() || undefined
+          : undefined);
+      const isViewClosed = interactionType === "view_closed";
+      const isCleared = typedBody.is_cleared === true;
+      const eventPayload = {
+        interactionType,
+        ...payload,
+        ...(isViewClosed ? { isCleared } : {}),
+      };
+
+      if (isViewClosed) {
+        runtimeCtx.runtime.log?.(
+          `slack:interaction view_closed callback=${callbackId} user=${userId} cleared=${isCleared}`,
+        );
+      } else {
+        runtimeCtx.runtime.log?.(
+          `slack:interaction view_submission callback=${callbackId} user=${userId} inputs=${payload.inputs.length}`,
+        );
+      }
+
+      const dispatchPlugin = async (
+        isAuthorizedSender: boolean,
+        channelType?: NonNullable<SlackMessageEvent["channel_type"]>,
+      ) => {
+        try {
+          if (!pluginInteractiveData) {
+            return undefined;
+          }
+          if (!runtimeCtx.isRuntimePolicyCurrent()) {
+            return undefined;
+          }
+
+          const interactionId = [
+            interactionType,
+            payload.callbackId,
+            payload.viewId,
+            payload.userId,
+          ]
+            .filter(Boolean)
+            .join(":");
+          const result = await dispatchSlackPluginInteractiveHandler({
+            data: pluginInteractiveData,
+            interactionId,
+            teamId: eventScope?.teamId,
+            channelType,
+            ctx: {
+              accountId: runtimeCtx.accountId,
+              interactionId,
+              conversationId: sessionRouting.channelId ?? "",
+              parentConversationId: undefined,
+              threadId: undefined,
+              senderId: payload.userId,
+              senderUsername: undefined,
+              auth: { isAuthorizedSender },
+              interaction: {
+                kind: interactionType,
+                callbackId: payload.callbackId,
+                viewId: payload.viewId,
+                rootViewId: payload.rootViewId,
+                previousViewId: payload.previousViewId,
+                externalId: payload.externalId,
+                isStackedView: payload.isStackedView,
+                isCleared: isViewClosed ? typedBody.is_cleared === true : undefined,
+                inputs: payload.inputs,
+                stateValues,
+                triggerId: typedBody.trigger_id,
+              },
+            },
+            respond: {
+              acknowledge: async () => {},
+              reply: async () => {},
+              followUp: async () => {},
+              editMessage: async () => {},
+            },
+          });
+          return {
+            ...result,
+            namespace: result.matched ? pluginInteractiveData.split(":", 1)[0] : undefined,
+            systemEvent: result.matched
+              ? resolveSlackPluginSystemEventPayload(result.result)
+              : undefined,
+          };
+        } catch (error) {
+          runtimeCtx.runtime.log?.(
+            `slack:interaction modal plugin dispatch failed callback=${callbackId} error=${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      };
+
+      if (!metadata.userId) {
+        if (pluginInteractiveData) {
+          await dispatchPlugin(false);
+        }
+        runtimeCtx.runtime.log?.(
+          `slack:interaction drop modal callback=${callbackId} user=${userId} reason=missing-expected-user`,
+        );
+        return;
+      }
+
+      const auth = await authorizeSlackSystemEventSender({
+        ctx: runtimeCtx,
+        eventScope,
+        senderId: userId,
+        channelId: sessionRouting.channelId,
+        channelType: sessionRouting.channelType,
+        expectedSenderId: metadata.userId,
+        interactiveEvent: true,
+      });
+      if (!auth.allowed) {
+        runtimeCtx.runtime.log?.(
+          `slack:interaction drop modal callback=${callbackId} user=${userId} reason=${auth.reason ?? "unauthorized"}`,
+        );
+        return;
+      }
+
+      const pluginDispatch = await dispatchPlugin(auth.allowed, auth.channelType);
+
+      const pluginEventFields =
+        pluginDispatch?.matched === true
+          ? {
+              pluginHandled: pluginDispatch.handled,
+              pluginNamespace: pluginDispatch.namespace,
+              pluginDuplicate: pluginDispatch.duplicate || undefined,
+              pluginSystemEvent: pluginDispatch.systemEvent,
+            }
+          : {};
+
+      const targetKind = auth.channelType === "im" ? "user" : "channel";
+      const targetId = targetKind === "user" ? userId : sessionRouting.channelId;
+      const deferredTarget = targetId
+        ? resolveSlackDeferredActionTarget({
+            eventScope,
+            kind: targetKind,
+            id: targetId,
+          })
+        : undefined;
+
+      if (!route || !runtimeCtx.isRuntimePolicyCurrent()) {
+        return;
+      }
+      await enqueueSlackInteractionEvent(
+        { ...eventPayload, ...pluginEventFields },
+        route,
+        {
+          contextKey: [
+            isViewClosed ? "slack:interaction:view-closed" : "slack:interaction:view",
+            teamId,
+            callbackId,
+            viewId,
+            userId,
+          ]
+            .filter(Boolean)
+            .join(":"),
+          deliveryContext: {
+            channel: "slack",
+            ...(deferredTarget ? { to: deferredTarget.target } : {}),
+            accountId: runtimeCtx.accountId,
+          },
+        },
+        runtimeCtx.runtime.log,
+      );
+    },
+  );
 }

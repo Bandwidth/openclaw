@@ -1,308 +1,113 @@
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { PACKAGE_DIST_INVENTORY_RELATIVE_PATH } from "../scripts/lib/package-dist-inventory.ts";
 import {
-  compareReleaseVersions,
-  collectControlUiPackErrors,
-  collectReleasePackageMetadataErrors,
-  collectReleaseTagErrors,
-  parseNpmPackJsonOutput,
-  parseReleaseTagVersion,
-  parseReleaseVersion,
-  resolveNpmPublishPlan,
+  collectForbiddenPackedContentErrors as contentErrors,
+  collectForbiddenPackedPathErrors as pathErrors,
+  collectPackedTestCargoErrors,
   resolveNpmCommandInvocation,
-  utcCalendarDayDistance,
+  runNpmReleaseCheckCommand,
 } from "../scripts/openclaw-npm-release-check.ts";
+import { useAutoCleanupTempDirTracker } from "./helpers/temp-dir.js";
 
-describe("parseReleaseVersion", () => {
-  it("parses stable CalVer releases", () => {
-    expect(parseReleaseVersion("2026.3.10")).toMatchObject({
-      version: "2026.3.10",
-      baseVersion: "2026.3.10",
-      channel: "stable",
-      year: 2026,
-      month: 3,
-      day: 10,
-    });
-  });
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+const npmArgs = ["view", "openclaw@beta", "version"];
+const npmInvocation = (npmExecPath = "", comSpec = process.env.ComSpec ?? "cmd.exe") =>
+  resolveNpmCommandInvocation({ npmExecPath, comSpec, npmArgs, platform: "win32" });
 
-  it("parses beta CalVer releases", () => {
-    expect(parseReleaseVersion("2026.3.10-beta.2")).toMatchObject({
-      version: "2026.3.10-beta.2",
-      baseVersion: "2026.3.10",
-      channel: "beta",
-      year: 2026,
-      month: 3,
-      day: 10,
-      betaNumber: 2,
-    });
-  });
-
-  it("parses stable correction releases", () => {
-    expect(parseReleaseVersion("2026.3.10-1")).toMatchObject({
-      version: "2026.3.10-1",
-      baseVersion: "2026.3.10",
-      channel: "stable",
-      year: 2026,
-      month: 3,
-      day: 10,
-      correctionNumber: 1,
-    });
-  });
-
-  it("rejects legacy and malformed release formats", () => {
-    expect(parseReleaseVersion("2026.03.09")).toBeNull();
-    expect(parseReleaseVersion("v2026.3.10")).toBeNull();
-    expect(parseReleaseVersion("2026.2.30")).toBeNull();
-    expect(parseReleaseVersion("2026.3.10-0")).toBeNull();
-    expect(parseReleaseVersion("2.0.0-beta2")).toBeNull();
+it("wraps bare Windows npm_execpath through npm.cmd", () => {
+  expect(npmInvocation("npm", "C:\\Windows\\System32\\cmd.exe")).toEqual({
+    command: "C:\\Windows\\System32\\cmd.exe",
+    args: ["/d", "/s", "/c", "npm.cmd view openclaw@beta version"],
+    windowsVerbatimArguments: true,
   });
 });
 
-describe("parseReleaseTagVersion", () => {
-  it("accepts correction release tags", () => {
-    expect(parseReleaseTagVersion("2026.3.10-2")).toMatchObject({
-      version: "2026.3.10-2",
-      packageVersion: "2026.3.10-2",
-      baseVersion: "2026.3.10",
-      channel: "stable",
-      correctionNumber: 2,
-    });
-  });
-
-  it("rejects beta correction tags and malformed correction tags", () => {
-    expect(parseReleaseTagVersion("2026.3.10-beta.1-1")).toBeNull();
-    expect(parseReleaseTagVersion("2026.3.10-0")).toBeNull();
-  });
-});
-
-describe("resolveNpmPublishPlan", () => {
-  it("publishes beta prereleases to beta only", () => {
-    expect(resolveNpmPublishPlan("2026.3.29-beta.2")).toEqual({
-      channel: "beta",
-      publishTag: "beta",
-      mirrorDistTags: [],
-    });
-  });
-
-  it("publishes stable releases to latest and mirrors beta", () => {
-    expect(resolveNpmPublishPlan("2026.3.29")).toEqual({
-      channel: "stable",
-      publishTag: "latest",
-      mirrorDistTags: ["beta"],
-    });
-  });
-
-  it("mirrors beta for stable correction releases too", () => {
-    expect(resolveNpmPublishPlan("2026.3.29-2")).toEqual({
-      channel: "stable",
-      publishTag: "latest",
-      mirrorDistTags: ["beta"],
-    });
-  });
-
-  it("does not mirror beta when beta already points at a newer prerelease", () => {
-    expect(resolveNpmPublishPlan("2026.3.29", "2026.3.30-beta.1")).toEqual({
-      channel: "stable",
-      publishTag: "latest",
-      mirrorDistTags: [],
-    });
-  });
-
-  it("still mirrors beta when beta points at the same release line", () => {
-    expect(resolveNpmPublishPlan("2026.3.29", "2026.3.29-beta.2")).toEqual({
-      channel: "stable",
-      publishTag: "latest",
-      mirrorDistTags: ["beta"],
-    });
-  });
-});
-
-describe("compareReleaseVersions", () => {
-  it("treats stable as newer than same-day beta", () => {
-    expect(compareReleaseVersions("2026.3.29", "2026.3.29-beta.2")).toBe(1);
-  });
-
-  it("treats a newer beta day as newer than an older stable day", () => {
-    expect(compareReleaseVersions("2026.3.30-beta.1", "2026.3.29")).toBe(1);
-  });
-
-  it("orders stable correction releases after the base stable release", () => {
-    expect(compareReleaseVersions("2026.3.29-2", "2026.3.29")).toBe(1);
-  });
-
-  it("returns null when either version is not release-shaped", () => {
-    expect(compareReleaseVersions("latest", "2026.3.29")).toBeNull();
-  });
-});
-
-describe("utcCalendarDayDistance", () => {
-  it("compares UTC calendar days rather than wall-clock hours", () => {
-    const left = new Date("2026-03-09T23:59:59Z");
-    const right = new Date("2026-03-11T00:00:01Z");
-    expect(utcCalendarDayDistance(left, right)).toBe(2);
-  });
-});
-
-describe("resolveNpmCommandInvocation", () => {
-  it("uses npm_execpath when it points to npm", () => {
-    expect(
-      resolveNpmCommandInvocation({
-        npmExecPath: "/usr/local/lib/node_modules/npm/bin/npm-cli.js",
-        nodeExecPath: "/usr/local/bin/node",
-        platform: "linux",
-      }),
-    ).toEqual({
-      command: "/usr/local/bin/node",
-      args: ["/usr/local/lib/node_modules/npm/bin/npm-cli.js"],
-    });
-  });
-
-  it("falls back to the npm command when npm_execpath points to pnpm", () => {
-    expect(
-      resolveNpmCommandInvocation({
-        npmExecPath: "/home/test/.cache/node/corepack/v1/pnpm/10.23.0/bin/pnpm.cjs",
-        nodeExecPath: "/usr/local/bin/node",
-        platform: "linux",
-      }),
-    ).toEqual({
-      command: "npm",
-      args: [],
-    });
-  });
-
-  it("uses the platform npm command when npm_execpath is missing", () => {
-    expect(resolveNpmCommandInvocation({ platform: "win32" })).toEqual({
-      command: "npm.cmd",
-      args: [],
-    });
-  });
-});
-
-describe("parseNpmPackJsonOutput", () => {
-  it("parses a plain npm pack JSON array", () => {
-    expect(parseNpmPackJsonOutput('[{"filename":"openclaw.tgz","files":[]}]')).toEqual([
-      { filename: "openclaw.tgz", files: [] },
-    ]);
-  });
-
-  it("parses the trailing JSON payload after npm lifecycle logs", () => {
-    const stdout = [
-      'npm warn Unknown project config "node-linker".',
-      "",
-      "> openclaw@2026.3.23 prepack",
-      "> pnpm build && pnpm ui:build",
-      "",
-      "[copy-hook-metadata] Copied 4 hook metadata files.",
-      '[{"filename":"openclaw.tgz","files":[{"path":"dist/control-ui/index.html"}]}]',
-    ].join("\n");
-
-    expect(parseNpmPackJsonOutput(stdout)).toEqual([
-      {
-        filename: "openclaw.tgz",
-        files: [{ path: "dist/control-ui/index.html" }],
+if (process.platform === "win32") {
+  it("executes fallback npm.cmd through cmd.exe on Windows", () => {
+    const dir = tempDirs.make("openclaw-fake-npm-cmd-");
+    const outputPath = join(dir, "args.json");
+    writeFileSync(
+      join(dir, "fake-npm.js"),
+      "require('node:fs').writeFileSync(process.env.OPENCLAW_FAKE_NPM_OUT, JSON.stringify(process.argv.slice(2)));",
+    );
+    writeFileSync(
+      join(dir, "npm.cmd"),
+      `@echo off\r\n"${process.execPath}" "%~dp0fake-npm.js" %*\r\n`,
+    );
+    const invocation = npmInvocation();
+    execFileSync(invocation.command, invocation.args, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        OPENCLAW_FAKE_NPM_OUT: outputPath,
+        PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
       },
-    ]);
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    } as { cwd: string; env: NodeJS.ProcessEnv });
+    expect(JSON.parse(readFileSync(outputPath, "utf8"))).toEqual(npmArgs);
   });
+}
 
-  it("returns null when no JSON payload is present", () => {
-    expect(parseNpmPackJsonOutput("> openclaw@2026.3.23 prepack")).toBeNull();
-  });
+it("bounds commands that ignore termination", () => {
+  const command = {
+    command: process.execPath,
+    args: ["--eval", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+  };
+  const startedAt = Date.now();
+  expect(() =>
+    runNpmReleaseCheckCommand(command, { stdio: ["ignore", "pipe", "pipe"], timeoutMs: 100 }),
+  ).toThrow();
+  expect(Date.now() - startedAt).toBeLessThan(2500);
 });
 
-describe("collectControlUiPackErrors", () => {
-  it("rejects packs that ship the dashboard HTML without the asset payload", () => {
-    expect(collectControlUiPackErrors(["dist/control-ui/index.html"])).toEqual([
-      'npm package is missing Control UI asset payload under "dist/control-ui/assets/". Refuse release when the dashboard tarball would be empty.',
-    ]);
-  });
-
-  it("accepts packs that ship dashboard HTML and bundled assets", () => {
-    expect(
-      collectControlUiPackErrors([
-        "dist/control-ui/index.html",
-        "dist/control-ui/assets/index-Bu8rSoJV.js",
-        "dist/control-ui/assets/index-BK0yXA_h.css",
-      ]),
-    ).toEqual([]);
-  });
+it("rejects private QA and local build artifacts while allowing runtime files", () => {
+  const forbidden: Array<[string, string]> = [
+    ["generated docs artifact", "docs/.generated/config-baseline.json"],
+    ["generated docs artifact", "docs/.generated/config-baseline.plugin.json"],
+    ["local application build output", "dist/OpenClaw.app/Contents/MacOS/OpenClaw"],
+    ["local runtime build output", "dist-runtime/extensions/example/runtime.js"],
+    ["private QA channel artifact", "dist/extensions/qa-channel/runtime-api.js"],
+    ["private QA channel docs", "docs/channels/qa-channel.md"],
+    ["private QA channel SDK artifact", "dist/plugin-sdk/qa-channel-protocol.d.ts"],
+    ["private QA channel SDK artifact", "dist/plugin-sdk/qa-channel.js"],
+    ["private QA channel type artifact", "dist/plugin-sdk/extensions/qa-channel/api.d.ts"],
+    ["private QA lab artifact", "dist/extensions/qa-lab/runtime-api.js"],
+    ["private QA lab SDK artifact", "dist/plugin-sdk/qa-lab.js"],
+    ["private QA lab type artifact", "dist/plugin-sdk/extensions/qa-lab/cli.d.ts"],
+    ["private QA runtime chunk", "dist/qa-runtime-B9LDtssJ.js"],
+    ["private QA runtime SDK artifact", "dist/plugin-sdk/qa-runtime.d.ts"],
+    ["private QA suite artifact", "qa/scenarios/index.yaml"],
+  ];
+  const paths = ["dist/index.js", ...forbidden.toReversed().map(([, file]) => file)];
+  expect(pathErrors(paths)).toEqual(
+    forbidden.map(([kind, file]) => `npm package must not include ${kind} "${file}".`),
+  );
 });
 
-describe("collectReleaseTagErrors", () => {
-  it("accepts versions within the two-day CalVer window", () => {
-    expect(
-      collectReleaseTagErrors({
-        packageVersion: "2026.3.10",
-        releaseTag: "v2026.3.10",
-        now: new Date("2026-03-11T12:00:00Z"),
-      }),
-    ).toEqual([]);
-  });
-
-  it("rejects versions outside the two-day CalVer window", () => {
-    expect(
-      collectReleaseTagErrors({
-        packageVersion: "2026.3.10",
-        releaseTag: "v2026.3.10",
-        now: new Date("2026-03-13T00:00:00Z"),
-      }),
-    ).toContainEqual(expect.stringContaining("must be within 2 days"));
-  });
-
-  it("accepts fallback correction tags for stable package versions", () => {
-    expect(
-      collectReleaseTagErrors({
-        packageVersion: "2026.3.10",
-        releaseTag: "v2026.3.10-1",
-        now: new Date("2026-03-10T00:00:00Z"),
-      }),
-    ).toEqual([]);
-  });
-
-  it("accepts correction package versions paired with matching correction tags", () => {
-    expect(
-      collectReleaseTagErrors({
-        packageVersion: "2026.3.10-1",
-        releaseTag: "v2026.3.10-1",
-        now: new Date("2026-03-10T00:00:00Z"),
-      }),
-    ).toEqual([]);
-  });
-
-  it("rejects beta package versions paired with fallback correction tags", () => {
-    expect(
-      collectReleaseTagErrors({
-        packageVersion: "2026.3.10-beta.1",
-        releaseTag: "v2026.3.10-1",
-        now: new Date("2026-03-10T00:00:00Z"),
-      }),
-    ).toContainEqual(expect.stringContaining("does not match package.json version"));
-  });
+it.each([
+  ["dist/entry.js", "//#region extensions/qa-lab/src/cli.ts\n", "//#region extensions/qa-lab/"],
+  ["dist/entry.js", "// extensions/qa-lab/src/cli.ts\n", "// extensions/qa-lab/src/cli.ts"],
+  ["dist/entry.js", "//!extensions/qa-lab/src/cli.ts\n", "//!extensions/qa-lab/src/cli.ts"],
+  [
+    PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
+    JSON.stringify(["dist/extensions/qa-lab/runtime-api.js"]),
+    "qa-lab/runtime-api.js",
+  ],
+])("rejects private QA content in %s", (file, content, marker) => {
+  const rootDir = tempDirs.make("openclaw-pack-private-qa-");
+  mkdirSync(join(rootDir, "dist"));
+  writeFileSync(join(rootDir, file), content);
+  writeFileSync(join(rootDir, "README.md"), "developer docs mention extensions/qa-lab/\n");
+  expect(contentErrors([file, "README.md"], rootDir)).toEqual([
+    `npm package must not include private QA lab marker "${marker}" in "${file}".`,
+  ]);
 });
 
-describe("collectReleasePackageMetadataErrors", () => {
-  it("validates the expected npm package metadata", () => {
-    expect(
-      collectReleasePackageMetadataErrors({
-        name: "openclaw",
-        description: "Multi-channel AI gateway with extensible messaging integrations",
-        license: "MIT",
-        repository: { url: "git+https://github.com/openclaw/openclaw.git" },
-        bin: { openclaw: "openclaw.mjs" },
-        peerDependencies: { "node-llama-cpp": "3.18.1" },
-        peerDependenciesMeta: { "node-llama-cpp": { optional: true } },
-      }),
-    ).toEqual([]);
-  });
-
-  it("requires node-llama-cpp to stay an optional peer", () => {
-    expect(
-      collectReleasePackageMetadataErrors({
-        name: "openclaw",
-        description: "Multi-channel AI gateway with extensible messaging integrations",
-        license: "MIT",
-        repository: { url: "git+https://github.com/openclaw/openclaw.git" },
-        bin: { openclaw: "openclaw.mjs" },
-        peerDependencies: { "node-llama-cpp": "3.18.1" },
-      }),
-    ).toContain('package.json peerDependenciesMeta["node-llama-cpp"].optional must be true.');
-  });
+it("allows shipped Markdown reference guides", () => {
+  const paths = ["test/local.md", "tests/guide.md"].map((file) => `docs/reference/${file}`);
+  paths.push(String.raw`docs\reference\test\docker.md`);
+  expect(collectPackedTestCargoErrors(paths)).toStrictEqual([]);
 });

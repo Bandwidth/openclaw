@@ -1,37 +1,25 @@
-import {
-  resolveGatewayDiscoveryEndpoint,
-  type GatewayBonjourBeacon,
-  type GatewayDiscoveryResolvedEndpoint,
-} from "./bonjour-discovery.js";
+import { asPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveGatewayDiscoveryEndpoint, type GatewayBonjourBeacon } from "./bonjour-discovery.js";
+import { formatHostForUrl } from "./net/hostname.js";
 
-export type GatewayDiscoveryTarget = {
-  title: string;
-  domain: string;
-  endpoint: GatewayDiscoveryResolvedEndpoint | null;
-  wsUrl: string | null;
-  sshPort: number | null;
-  sshTarget: string | null;
-};
-
-function pickSshPort(beacon: GatewayBonjourBeacon): number | null {
-  return typeof beacon.sshPort === "number" && Number.isFinite(beacon.sshPort) && beacon.sshPort > 0
-    ? beacon.sshPort
-    : null;
-}
-
+// Gateway discovery targets turn Bonjour beacons into display, websocket, and
+// SSH connection hints without assuming every beacon has all fields.
 export function buildGatewayDiscoveryTarget(
   beacon: GatewayBonjourBeacon,
   opts?: { sshUser?: string | null },
-): GatewayDiscoveryTarget {
+) {
   const endpoint = resolveGatewayDiscoveryEndpoint(beacon);
-  const sshPort = pickSshPort(beacon);
-  const sshUser = opts?.sshUser?.trim() ?? "";
-  const baseSshTarget = endpoint ? (sshUser ? `${sshUser}@${endpoint.host}` : endpoint.host) : null;
+  const sshPort = asPositiveFiniteNumber(beacon.sshPort) ?? null;
+  const sshUser = normalizeOptionalString(opts?.sshUser) ?? "";
+  const sshHost = endpoint ? formatHostForUrl(endpoint.host) : null;
+  const baseSshTarget = sshHost ? (sshUser ? `${sshUser}@${sshHost}` : sshHost) : null;
   const sshTarget =
     baseSshTarget && sshPort && sshPort !== 22 ? `${baseSshTarget}:${sshPort}` : baseSshTarget;
   return {
-    title: (beacon.displayName || beacon.instanceName || "Gateway").trim(),
-    domain: (beacon.domain || "local.").trim(),
+    title:
+      normalizeOptionalString(beacon.displayName || beacon.instanceName || "Gateway") ?? "Gateway",
+    domain: normalizeOptionalString(beacon.domain || "local.") ?? "local.",
     endpoint,
     wsUrl: endpoint?.wsUrl ?? null,
     sshPort,
@@ -41,7 +29,9 @@ export function buildGatewayDiscoveryTarget(
 
 export function buildGatewayDiscoveryLabel(beacon: GatewayBonjourBeacon): string {
   const target = buildGatewayDiscoveryTarget(beacon);
-  const hint = target.endpoint ? `${target.endpoint.host}:${target.endpoint.port}` : "host unknown";
+  const hint = target.endpoint
+    ? `${formatHostForUrl(target.endpoint.host)}:${target.endpoint.port}`
+    : "host unknown";
   return `${target.title} (${hint})`;
 }
 

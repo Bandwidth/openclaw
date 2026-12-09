@@ -1,304 +1,258 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import {
-  clearBundledPluginMetadataCache,
-  listBundledPluginMetadata,
-  resolveBundledPluginGeneratedPath,
-} from "./bundled-plugin-metadata.js";
+import { assert, beforeEach, describe, expect, it } from "vitest";
+import { writeJsonFile } from "../../test/helpers/temp-repo.js";
+import { collectBundledChannelConfigsCore } from "./bundled-channel-config-metadata.js";
+import { listBundledPluginMetadata } from "./bundled-plugin-metadata.js";
+import { resolveBundledPluginGeneratedPath } from "./bundled-plugin-scan.js";
+import { isPluginEnabledByDefaultForPlatform } from "./default-enablement.js";
+import { resolveGatewayStartupPluginPlanFromRegistry } from "./gateway-startup-plugin-ids.js";
+import { createInstalledPluginIndexFixture } from "./gateway-startup.test-helpers.js";
 import {
   createGeneratedPluginTempRoot,
   installGeneratedPluginTempRootCleanup,
   pluginTestRepoRoot as repoRoot,
-  writeJson,
 } from "./generated-plugin-test-helpers.js";
+import { loadBundledPluginManifestRegistry } from "./manifest-registry-build.js";
+import type { PluginManifestRegistry } from "./manifest-registry.js";
+import { clearPluginMetadataLifecycleCaches } from "./plugin-metadata-lifecycle.js";
+import { writeBundledRuntimeSidecarPathBaseline } from "./runtime-sidecar-paths-baseline.js";
 
-const BUNDLED_PLUGIN_METADATA_TEST_TIMEOUT_MS = 300_000;
+// llama-cpp starts for its enabled local_image tool factory, not a startup sidecar.
+const EXPECTED_EMPTY_CONFIG_GATEWAY_STARTUP_EXTRAS = ["llama-cpp", "memory-core", "xai"] as const;
 
 installGeneratedPluginTempRootCleanup();
 
-function expectTestOnlyArtifactsExcluded(artifacts: readonly string[]) {
-  artifacts.forEach((artifact) => {
-    expect(artifact).not.toMatch(/^test-/);
-    expect(artifact).not.toContain(".test-");
-    expect(artifact).not.toMatch(/\.test\.js$/);
-  });
-}
+beforeEach(clearPluginMetadataLifecycleCaches);
 
 function expectGeneratedPathResolution(tempRoot: string, expectedRelativePath: string) {
   expect(
     resolveBundledPluginGeneratedPath(tempRoot, {
-      source: "plugin/index.ts",
+      source: "./plugin/index.ts",
       built: "plugin/index.js",
     }),
   ).toBe(path.join(tempRoot, expectedRelativePath));
 }
 
-function expectArtifactPresence(
-  artifacts: readonly string[] | undefined,
-  params: { contains?: readonly string[]; excludes?: readonly string[] },
-) {
-  if (params.contains) {
-    for (const artifact of params.contains) {
-      expect(artifacts).toContain(artifact);
-    }
-  }
-  if (params.excludes) {
-    for (const artifact of params.excludes) {
-      expect(artifacts).not.toContain(artifact);
-    }
-  }
+function writeAlphaPlugin(pluginRoot: string, manifest: Record<string, unknown>) {
+  writeJsonFile(path.join(pluginRoot, "package.json"), {
+    name: "@openclaw/alpha",
+    version: "0.0.1",
+    openclaw: { extensions: ["./index.ts"] },
+  });
+  writeJsonFile(path.join(pluginRoot, "openclaw.plugin.json"), {
+    id: "alpha",
+    configSchema: { type: "object" },
+    ...manifest,
+  });
+  writeEntry(pluginRoot, "index.ts");
+}
+
+function writeEntry(root: string, relative: string) {
+  const file = path.join(root, relative);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "export {};\n", "utf8");
+  return file;
+}
+
+function collectRepoBundledChannelConfigsForTest(dirName: string) {
+  const metadata = listBundledPluginMetadata({
+    rootDir: repoRoot,
+    includeChannelConfigs: false,
+  }).find((entry) => entry.dirName === dirName);
+  assert(metadata, `missing bundled plugin ${dirName}`);
+  return collectBundledChannelConfigsCore({
+    pluginDir: path.join(repoRoot, "extensions", dirName),
+    manifest: metadata.manifest,
+    packageManifest: metadata.packageManifest,
+  });
+}
+
+function createRepoBundledManifestRegistry(): PluginManifestRegistry {
+  return loadBundledPluginManifestRegistry({
+    env: {},
+    bundledRoot: path.join(repoRoot, "extensions"),
+  });
+}
+
+function createInstalledPluginIndexForManifests(manifestRegistry: PluginManifestRegistry) {
+  const index = createInstalledPluginIndexFixture(manifestRegistry);
+  index.plugins = index.plugins.map((plugin, i) => ({
+    ...plugin,
+    packageBuild: undefined,
+    enabledByDefaultOnPlatforms: manifestRegistry.plugins[i]!.enabledByDefaultOnPlatforms,
+    enabled: plugin.enabledByDefault === true,
+  }));
+  return index;
 }
 
 describe("bundled plugin metadata", () => {
-  it(
-    "matches the runtime metadata snapshot",
-    { timeout: BUNDLED_PLUGIN_METADATA_TEST_TIMEOUT_MS },
-    () => {
-      expect(listBundledPluginMetadata({ rootDir: repoRoot })).toEqual(listBundledPluginMetadata());
-    },
+  it("matches the checked-in runtime sidecar path baseline", { timeout: 300_000 }, () =>
+    expect(
+      writeBundledRuntimeSidecarPathBaseline({ repoRoot, check: true }),
+    ).resolves.toMatchObject({ changed: false }),
   );
 
   it("captures setup-entry metadata for bundled channel plugins", () => {
-    const discord = listBundledPluginMetadata().find((entry) => entry.dirName === "discord");
-    expect(discord?.source).toEqual({ source: "./index.ts", built: "index.js" });
-    expect(discord?.setupSource).toEqual({ source: "./setup-entry.ts", built: "setup-entry.js" });
-    expectArtifactPresence(discord?.publicSurfaceArtifacts, {
-      contains: ["api.js", "runtime-api.js", "session-key-api.js"],
-      excludes: ["test-api.js"],
+    const discord = listBundledPluginMetadata({
+      rootDir: repoRoot,
+      includeSyntheticChannelConfigs: false,
+    }).find((entry) => entry.dirName === "discord");
+    expect(discord).toMatchObject({
+      source: { source: "./index.ts", built: "index.js" },
+      setupSource: { source: "./setup-entry.ts", built: "setup-entry.js" },
+      publicSurfaceArtifacts: expect.arrayContaining([
+        "api.js",
+        "runtime-api.js",
+        "session-key-api.js",
+      ]),
+      runtimeSidecarArtifacts: expect.arrayContaining(["runtime-api.js"]),
+      manifest: { id: "discord" },
     });
-    expectArtifactPresence(discord?.runtimeSidecarArtifacts, {
-      contains: ["runtime-api.js"],
+    expect(discord?.publicSurfaceArtifacts).not.toContain("test-api.js");
+    expect(collectRepoBundledChannelConfigsForTest("discord")?.discord).toMatchObject({
+      schema: { type: "object" },
     });
-    expect(discord?.manifest.id).toBe("discord");
-    expect(discord?.manifest.channelConfigs?.discord).toEqual(
-      expect.objectContaining({
-        schema: expect.objectContaining({ type: "object" }),
-      }),
-    );
   });
 
   it("loads tlon channel config metadata from the lightweight schema surface", () => {
-    const tlon = listBundledPluginMetadata().find((entry) => entry.dirName === "tlon");
-    expect(tlon?.manifest.channelConfigs?.tlon).toEqual(
-      expect.objectContaining({
-        schema: expect.objectContaining({ type: "object" }),
-      }),
-    );
+    expect(collectRepoBundledChannelConfigsForTest("tlon")?.tlon).toMatchObject({
+      schema: { type: "object" },
+    });
   });
 
-  it("excludes test-only public surface artifacts", () => {
-    listBundledPluginMetadata().forEach((entry) =>
-      expectTestOnlyArtifactsExcluded(entry.publicSurfaceArtifacts ?? []),
-    );
+  it("keeps empty-config Gateway startup narrower than declared startup sidecars", () => {
+    const manifestRegistry = createRepoBundledManifestRegistry();
+    const linuxOnlyPlugin = manifestRegistry.plugins[0];
+    assert(linuxOnlyPlugin, "expected bundled plugin manifest fixture");
+    manifestRegistry.plugins.push({
+      ...linuxOnlyPlugin,
+      id: "zz-linux-only-default-test",
+      enabledByDefault: undefined,
+      enabledByDefaultOnPlatforms: ["linux"],
+      activation: { ...linuxOnlyPlugin.activation, onStartup: true },
+    });
+    const index = createInstalledPluginIndexForManifests(manifestRegistry);
+    const expectedPluginIds = [
+      ...manifestRegistry.plugins
+        .filter(
+          (plugin) =>
+            isPluginEnabledByDefaultForPlatform(plugin, "linux") && plugin.activation?.onStartup,
+        )
+        .map((plugin) => plugin.id),
+      ...EXPECTED_EMPTY_CONFIG_GATEWAY_STARTUP_EXTRAS,
+    ].toSorted((left, right) => left.localeCompare(right));
+
+    for (const id of ["google-meet", "teams-meetings", "zoom-meetings", "slack-huddles"]) {
+      expect(expectedPluginIds).not.toContain(id);
+    }
+    expect(
+      resolveGatewayStartupPluginPlanFromRegistry({
+        config: {},
+        env: {},
+        index,
+        manifestRegistry,
+        platform: "linux",
+      }).pluginIds,
+    ).toEqual(expectedPluginIds);
+  });
+
+  it.each([
+    { name: "before login", config: {} },
+    {
+      name: "with only an OpenAI login and chat model",
+      config: {
+        auth: { profiles: { "openai:default": { provider: "openai", mode: "oauth" as const } } },
+        agents: {
+          defaults: {
+            model: { primary: "openai/gpt-5.6-sol" },
+            models: { "openai/gpt-5.6-sol": {} },
+          },
+        },
+      },
+    },
+  ])("starts the OpenAI browser broker $name without Talk configuration", ({ config }) => {
+    const manifestRegistry = createRepoBundledManifestRegistry();
+
+    expect(
+      resolveGatewayStartupPluginPlanFromRegistry({
+        config,
+        env: {},
+        index: createInstalledPluginIndexForManifests(manifestRegistry),
+        manifestRegistry,
+      }).pluginIds,
+    ).toContain("openai");
   });
 
   it("prefers built generated paths when present and falls back to source paths", () => {
     const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-metadata-");
+    const pluginRoot = path.join(tempRoot, "extensions", "plugin");
+    const distPluginRoot = path.join(tempRoot, "dist", "extensions", "plugin");
 
-    fs.mkdirSync(path.join(tempRoot, "plugin"), { recursive: true });
-    fs.writeFileSync(path.join(tempRoot, "plugin", "index.ts"), "export {};\n", "utf8");
-    expectGeneratedPathResolution(tempRoot, path.join("plugin", "index.ts"));
+    writeEntry(pluginRoot, "index.ts");
+    expectGeneratedPathResolution(tempRoot, path.join("extensions", "plugin", "index.ts"));
 
-    fs.writeFileSync(path.join(tempRoot, "plugin", "index.js"), "export {};\n", "utf8");
-    expectGeneratedPathResolution(tempRoot, path.join("plugin", "index.js"));
+    writeEntry(distPluginRoot, "index.js");
+    expectGeneratedPathResolution(tempRoot, path.join("dist", "extensions", "plugin", "index.js"));
   });
 
-  it("merges runtime channel schema metadata with manifest-owned channel config fields", () => {
-    const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-channel-configs-");
+  it("keeps generated entry path resolution inside bundled plugin roots", () => {
+    const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-path-contained-");
+    const sourcePluginRoot = path.join(tempRoot, "extensions", "alpha");
+    const absoluteEscape = writeEntry(tempRoot, "absolute.js");
+    const absolutePluginEntry = writeEntry(sourcePluginRoot, "index.ts");
+    fs.mkdirSync(path.join(tempRoot, "dist", "extensions", "alpha"), { recursive: true });
+    writeEntry(tempRoot, "extensions/escape.ts");
+    writeEntry(tempRoot, "dist/extensions/escape.js");
 
-    writeJson(path.join(tempRoot, "extensions", "alpha", "package.json"), {
-      name: "@openclaw/alpha",
-      version: "0.0.1",
-      openclaw: {
-        extensions: ["./index.ts"],
-        channel: {
-          id: "alpha",
-          label: "Alpha Root Label",
-          blurb: "Alpha Root Description",
-          preferOver: ["alpha-legacy"],
-        },
-      },
-    });
-    writeJson(path.join(tempRoot, "extensions", "alpha", "openclaw.plugin.json"), {
-      id: "alpha",
-      channels: ["alpha"],
-      configSchema: { type: "object" },
-      channelConfigs: {
-        alpha: {
-          schema: { type: "object", properties: { stale: { type: "boolean" } } },
-          label: "Manifest Label",
-          uiHints: {
-            "channels.alpha.explicitOnly": {
-              help: "manifest hint",
-            },
-          },
-        },
-      },
-    });
-    fs.writeFileSync(
-      path.join(tempRoot, "extensions", "alpha", "index.ts"),
-      "export {};\n",
-      "utf8",
-    );
-    fs.mkdirSync(path.join(tempRoot, "extensions", "alpha", "src"), { recursive: true });
-    fs.writeFileSync(
-      path.join(tempRoot, "extensions", "alpha", "src", "config-schema.js"),
-      [
-        "export const AlphaChannelConfigSchema = {",
-        "  schema: {",
-        "    type: 'object',",
-        "    properties: { generated: { type: 'string' } },",
-        "  },",
-        "  uiHints: {",
-        "    'channels.alpha.generatedOnly': { help: 'generated hint' },",
-        "  },",
-        "};",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
-    clearBundledPluginMetadataCache();
-    const entries = listBundledPluginMetadata({ rootDir: tempRoot });
-    const channelConfigs = entries[0]?.manifest.channelConfigs as
-      | Record<string, unknown>
-      | undefined;
-    expect(channelConfigs?.alpha).toEqual({
-      schema: {
-        type: "object",
-        properties: {
-          generated: { type: "string" },
-        },
-      },
-      label: "Manifest Label",
-      description: "Alpha Root Description",
-      preferOver: ["alpha-legacy"],
-      uiHints: {
-        "channels.alpha.generatedOnly": { help: "generated hint" },
-        "channels.alpha.explicitOnly": { help: "manifest hint" },
-      },
-    });
+    const resolve = (source: string, built = source) =>
+      resolveBundledPluginGeneratedPath(tempRoot, { source, built }, "alpha");
+    expect(resolve(absolutePluginEntry)).toBe(absolutePluginEntry);
+    expect(resolve("../escape.ts", "../escape.js")).toBeNull();
+    expect(resolve(absoluteEscape)).toBeNull();
   });
 
-  it("captures top-level public surface artifacts without duplicating the primary entrypoints", () => {
-    const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-public-artifacts-");
+  it("scans direct plugin-tree overrides and resolves generated paths from that scan dir", () => {
+    const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-direct-tree-");
+    const pluginsDir = path.join(tempRoot, "bundled-plugins");
+    const pluginRoot = path.join(pluginsDir, "alpha");
 
-    writeJson(path.join(tempRoot, "extensions", "alpha", "package.json"), {
-      name: "@openclaw/alpha",
-      version: "0.0.1",
-      openclaw: {
-        extensions: ["./index.ts"],
-        setupEntry: "./setup-entry.ts",
-      },
-    });
-    writeJson(path.join(tempRoot, "extensions", "alpha", "openclaw.plugin.json"), {
+    writeAlphaPlugin(pluginRoot, { channels: ["alpha"] });
+    writeEntry(tempRoot, "dist/extensions/alpha/index.js");
+    expect(
+      listBundledPluginMetadata({
+        rootDir: tempRoot,
+        scanDir: pluginsDir,
+      }).map((entry) => entry.manifest.id),
+    ).toEqual(["alpha"]);
+    expect(
+      resolveBundledPluginGeneratedPath(
+        tempRoot,
+        {
+          source: "./index.ts",
+          built: "index.js",
+        },
+        "alpha",
+        pluginsDir,
+      ),
+    ).toBe(path.join(pluginRoot, "index.ts"));
+  });
+
+  it("reflects bundled manifest edits in the next lifecycle generation", () => {
+    const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-fresh-");
+    const pluginRoot = path.join(tempRoot, "extensions", "alpha");
+
+    writeAlphaPlugin(pluginRoot, { name: "Before" });
+
+    expect(listBundledPluginMetadata({ rootDir: tempRoot })[0]?.manifest.name).toBe("Before");
+
+    writeJsonFile(path.join(pluginRoot, "openclaw.plugin.json"), {
       id: "alpha",
+      name: "After",
       configSchema: { type: "object" },
     });
-    fs.writeFileSync(
-      path.join(tempRoot, "extensions", "alpha", "index.ts"),
-      "export {};\n",
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(tempRoot, "extensions", "alpha", "setup-entry.ts"),
-      "export {};\n",
-      "utf8",
-    );
-    fs.writeFileSync(path.join(tempRoot, "extensions", "alpha", "api.ts"), "export {};\n", "utf8");
-    fs.writeFileSync(
-      path.join(tempRoot, "extensions", "alpha", "runtime-api.ts"),
-      "export {};\n",
-      "utf8",
-    );
+    clearPluginMetadataLifecycleCaches();
 
-    clearBundledPluginMetadataCache();
-    const entries = listBundledPluginMetadata({ rootDir: tempRoot });
-    const firstEntry = entries[0] as
-      | {
-          publicSurfaceArtifacts?: string[];
-          runtimeSidecarArtifacts?: string[];
-        }
-      | undefined;
-    expect(firstEntry?.publicSurfaceArtifacts).toEqual(["api.js", "runtime-api.js"]);
-    expect(firstEntry?.runtimeSidecarArtifacts).toEqual(["runtime-api.js"]);
-  });
-
-  it("loads channel config metadata from built public surfaces in dist-only roots", () => {
-    const tempRoot = createGeneratedPluginTempRoot("openclaw-bundled-plugin-dist-config-");
-    const distRoot = path.join(tempRoot, "dist");
-
-    writeJson(path.join(distRoot, "extensions", "alpha", "package.json"), {
-      name: "@openclaw/alpha",
-      version: "0.0.1",
-      openclaw: {
-        extensions: ["./index.ts"],
-        channel: {
-          id: "alpha",
-          label: "Alpha Root Label",
-          blurb: "Alpha Root Description",
-        },
-      },
-    });
-    writeJson(path.join(distRoot, "extensions", "alpha", "openclaw.plugin.json"), {
-      id: "alpha",
-      configSchema: {
-        type: "object",
-        properties: {},
-      },
-      channels: ["alpha"],
-      channelConfigs: {
-        alpha: {
-          schema: { type: "object", properties: { stale: { type: "boolean" } } },
-          uiHints: {
-            "channels.alpha.explicitOnly": {
-              help: "manifest hint",
-            },
-          },
-        },
-      },
-    });
-    fs.writeFileSync(
-      path.join(distRoot, "extensions", "alpha", "index.js"),
-      "export {};\n",
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(distRoot, "extensions", "alpha", "channel-config-api.js"),
-      [
-        "export const AlphaChannelConfigSchema = {",
-        "  schema: {",
-        "    type: 'object',",
-        "    properties: { built: { type: 'string' } },",
-        "  },",
-        "  uiHints: {",
-        "    'channels.alpha.generatedOnly': { help: 'built hint' },",
-        "  },",
-        "};",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
-    clearBundledPluginMetadataCache();
-    const entries = listBundledPluginMetadata({ rootDir: distRoot });
-    const channelConfigs = entries[0]?.manifest.channelConfigs as
-      | Record<string, unknown>
-      | undefined;
-    expect(channelConfigs?.alpha).toEqual({
-      schema: {
-        type: "object",
-        properties: {
-          built: { type: "string" },
-        },
-      },
-      label: "Alpha Root Label",
-      description: "Alpha Root Description",
-      uiHints: {
-        "channels.alpha.generatedOnly": { help: "built hint" },
-        "channels.alpha.explicitOnly": { help: "manifest hint" },
-      },
-    });
+    expect(listBundledPluginMetadata({ rootDir: tempRoot })[0]?.manifest.name).toBe("After");
   });
 });

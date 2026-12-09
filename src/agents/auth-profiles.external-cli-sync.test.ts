@@ -1,223 +1,93 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MINIMAX_CLI_PROFILE_ID } from "./auth-profiles/constants.js";
+import {
+  readExternalCliBootstrapCredential,
+  resolveExternalCliAuthProfiles,
+} from "./auth-profiles/external-cli-sync.js";
 import type { AuthProfileStore, OAuthCredential } from "./auth-profiles/types.js";
 
 const mocks = vi.hoisted(() => ({
   readCodexCliCredentialsCached: vi.fn<() => OAuthCredential | null>(() => null),
   readMiniMaxCliCredentialsCached: vi.fn<() => OAuthCredential | null>(() => null),
 }));
+vi.mock("./cli-credentials.js", () => mocks);
 
-let syncExternalCliCredentials: typeof import("./auth-profiles/external-cli-sync.js").syncExternalCliCredentials;
-let shouldReplaceStoredOAuthCredential: typeof import("./auth-profiles/external-cli-sync.js").shouldReplaceStoredOAuthCredential;
-let CODEX_CLI_PROFILE_ID: typeof import("./auth-profiles/constants.js").CODEX_CLI_PROFILE_ID;
-let OPENAI_CODEX_DEFAULT_PROFILE_ID: typeof import("./auth-profiles/constants.js").OPENAI_CODEX_DEFAULT_PROFILE_ID;
-let MINIMAX_CLI_PROFILE_ID: typeof import("./auth-profiles/constants.js").MINIMAX_CLI_PROFILE_ID;
+const oauth = (overrides: Partial<OAuthCredential> = {}): OAuthCredential => ({
+  type: "oauth",
+  provider: "minimax-portal",
+  access: "cli-access",
+  refresh: "cli-refresh",
+  expires: Date.now() + 86_400_000,
+  ...overrides,
+});
+const store = (credential?: OAuthCredential): AuthProfileStore => ({
+  version: 1,
+  profiles: credential ? { [MINIMAX_CLI_PROFILE_ID]: credential } : {},
+});
 
-function makeOAuthCredential(
-  overrides: Partial<OAuthCredential> & Pick<OAuthCredential, "provider">,
-) {
-  return {
-    type: "oauth" as const,
-    provider: overrides.provider,
-    access: overrides.access ?? `${overrides.provider}-access`,
-    refresh: overrides.refresh ?? `${overrides.provider}-refresh`,
-    expires: overrides.expires ?? Date.now() + 60_000,
-    accountId: overrides.accountId,
-    email: overrides.email,
-    enterpriseUrl: overrides.enterpriseUrl,
-    projectId: overrides.projectId,
-  };
-}
+beforeEach(() => {
+  mocks.readCodexCliCredentialsCached.mockReset().mockReturnValue(oauth({ provider: "openai" }));
+  mocks.readMiniMaxCliCredentialsCached.mockReset().mockReturnValue(null);
+});
 
-function makeStore(profileId?: string, credential?: OAuthCredential): AuthProfileStore {
-  return {
-    version: 1,
-    profiles: profileId && credential ? { [profileId]: credential } : {},
-  };
-}
-
-function getProviderCases() {
-  return [
-    {
-      label: "Codex",
-      profileId: OPENAI_CODEX_DEFAULT_PROFILE_ID,
-      provider: "openai-codex" as const,
-      readMock: mocks.readCodexCliCredentialsCached,
-      legacyProfileId: CODEX_CLI_PROFILE_ID,
-    },
-    {
-      label: "MiniMax",
-      profileId: MINIMAX_CLI_PROFILE_ID,
-      provider: "minimax-portal" as const,
-      readMock: mocks.readMiniMaxCliCredentialsCached,
-    },
-  ];
-}
-
-describe("syncExternalCliCredentials", () => {
-  beforeEach(async () => {
-    vi.resetModules();
-    mocks.readCodexCliCredentialsCached.mockReset().mockReturnValue(null);
-    mocks.readMiniMaxCliCredentialsCached.mockReset().mockReturnValue(null);
-    vi.doMock("./cli-credentials.js", () => ({
-      readCodexCliCredentialsCached: mocks.readCodexCliCredentialsCached,
-      readMiniMaxCliCredentialsCached: mocks.readMiniMaxCliCredentialsCached,
-    }));
-    ({ syncExternalCliCredentials, shouldReplaceStoredOAuthCredential } =
-      await import("./auth-profiles/external-cli-sync.js"));
-    ({ CODEX_CLI_PROFILE_ID, OPENAI_CODEX_DEFAULT_PROFILE_ID, MINIMAX_CLI_PROFILE_ID } =
-      await import("./auth-profiles/constants.js"));
-  });
-
-  describe("shouldReplaceStoredOAuthCredential", () => {
-    it("keeps equivalent stored credentials", () => {
-      const stored = makeOAuthCredential({ provider: "openai-codex", access: "a", refresh: "r" });
-      const incoming = makeOAuthCredential({ provider: "openai-codex", access: "a", refresh: "r" });
-
-      expect(shouldReplaceStoredOAuthCredential(stored, incoming)).toBe(false);
-    });
-
-    it("keeps the newer stored credential", () => {
-      const incoming = makeOAuthCredential({
-        provider: "openai-codex",
-        expires: Date.now() + 60_000,
-      });
-      const stored = makeOAuthCredential({
-        provider: "openai-codex",
-        access: "fresh-access",
-        refresh: "fresh-refresh",
-        expires: Date.now() + 5 * 24 * 60 * 60_000,
-      });
-
-      expect(shouldReplaceStoredOAuthCredential(stored, incoming)).toBe(false);
-    });
-
-    it("replaces when incoming credentials are fresher", () => {
-      const stored = makeOAuthCredential({
-        provider: "openai-codex",
-        expires: Date.now() + 60_000,
-      });
-      const incoming = makeOAuthCredential({
-        provider: "openai-codex",
-        access: "new-access",
-        refresh: "new-refresh",
-        expires: Date.now() + 5 * 24 * 60 * 60_000,
-      });
-
-      expect(shouldReplaceStoredOAuthCredential(stored, incoming)).toBe(true);
-      expect(shouldReplaceStoredOAuthCredential(undefined, incoming)).toBe(true);
-    });
-  });
-
-  it.each([{ providerLabel: "Codex" }, { providerLabel: "MiniMax" }])(
-    "syncs $providerLabel CLI credentials into the target auth profile",
-    ({ providerLabel }) => {
-      const providerCase = getProviderCases().find((entry) => entry.label === providerLabel);
-      expect(providerCase).toBeDefined();
-      const current = providerCase!;
-      const expires = Date.now() + 60_000;
-      current.readMock.mockReturnValue(
-        makeOAuthCredential({
-          provider: current.provider,
-          access: `${current.provider}-access-token`,
-          refresh: `${current.provider}-refresh-token`,
-          expires,
-          accountId: "acct_123",
-        }),
-      );
-
-      const store = makeStore();
-
-      const mutated = syncExternalCliCredentials(store);
-
-      expect(mutated).toBe(true);
-      expect(current.readMock).toHaveBeenCalledWith(
-        expect.objectContaining({ ttlMs: expect.any(Number) }),
-      );
-      expect(store.profiles[current.profileId]).toMatchObject({
-        type: "oauth",
-        provider: current.provider,
-        access: `${current.provider}-access-token`,
-        refresh: `${current.provider}-refresh-token`,
-        expires,
-        accountId: "acct_123",
-      });
-      if (current.legacyProfileId) {
-        expect(store.profiles[current.legacyProfileId]).toBeUndefined();
-      }
-    },
-  );
-
-  it("refreshes stored Codex expiry from external CLI even when the cached profile looks fresh", () => {
-    const staleExpiry = Date.now() + 30 * 60_000;
-    const freshExpiry = Date.now() + 5 * 24 * 60 * 60_000;
-    mocks.readCodexCliCredentialsCached.mockReturnValue(
-      makeOAuthCredential({
-        provider: "openai-codex",
-        access: "new-access-token",
-        refresh: "new-refresh-token",
-        expires: freshExpiry,
-        accountId: "acct_456",
+describe("external CLI OAuth resolution", () => {
+  it("does not bootstrap an OpenAI profile from retired Codex storage", () => {
+    expect(
+      readExternalCliBootstrapCredential({
+        profileId: "openai:default",
+        credential: oauth({ provider: "openai" }),
       }),
-    );
-
-    const store = makeStore(
-      OPENAI_CODEX_DEFAULT_PROFILE_ID,
-      makeOAuthCredential({
-        provider: "openai-codex",
-        access: "old-access-token",
-        refresh: "old-refresh-token",
-        expires: staleExpiry,
-        accountId: "acct_456",
-      }),
-    );
-
-    const mutated = syncExternalCliCredentials(store);
-
-    expect(mutated).toBe(true);
-    expect(store.profiles[OPENAI_CODEX_DEFAULT_PROFILE_ID]).toMatchObject({
-      access: "new-access-token",
-      refresh: "new-refresh-token",
-      expires: freshExpiry,
-    });
+    ).toBeNull();
+    expect(mocks.readCodexCliCredentialsCached).not.toHaveBeenCalled();
   });
 
-  it.each([{ providerLabel: "Codex" }, { providerLabel: "MiniMax" }])(
-    "does not overwrite newer stored $providerLabel credentials",
-    ({ providerLabel }) => {
-      const providerCase = getProviderCases().find((entry) => entry.label === providerLabel);
-      expect(providerCase).toBeDefined();
-      const current = providerCase!;
-      const staleExpiry = Date.now() + 30 * 60_000;
-      const freshExpiry = Date.now() + 5 * 24 * 60 * 60_000;
-      current.readMock.mockReturnValue(
-        makeOAuthCredential({
-          provider: current.provider,
-          access: `stale-${current.provider}-access-token`,
-          refresh: `stale-${current.provider}-refresh-token`,
-          expires: staleExpiry,
-          accountId: "acct_789",
-        }),
-      );
+  it("does not probe CLI stores outside the requested provider scope", () => {
+    expect(
+      resolveExternalCliAuthProfiles(store(), {
+        providerIds: ["openai", "codex-app-server"],
+        profileIds: ["openai:default"],
+        allowKeychainPrompt: false,
+      }),
+    ).toEqual([]);
+    expect(mocks.readCodexCliCredentialsCached).not.toHaveBeenCalled();
+    expect(mocks.readMiniMaxCliCredentialsCached).not.toHaveBeenCalled();
+  });
 
-      const store = makeStore(
-        current.profileId,
-        makeOAuthCredential({
-          provider: current.provider,
-          access: `fresh-${current.provider}-access-token`,
-          refresh: `fresh-${current.provider}-refresh-token`,
-          expires: freshExpiry,
-          accountId: "acct_789",
-        }),
-      );
+  it("replaces unusable MiniMax credentials with fresher CLI credentials", () => {
+    const imported = oauth({ email: "user@example.test" });
+    mocks.readMiniMaxCliCredentialsCached.mockReturnValue(imported);
+    expect(
+      resolveExternalCliAuthProfiles(
+        store(
+          oauth({
+            access: "old-access",
+            refresh: "old-refresh",
+            expires: Date.now() - 5_000,
+            email: "user@example.test",
+          }),
+        ),
+      ),
+    ).toEqual([
+      {
+        profileId: MINIMAX_CLI_PROFILE_ID,
+        credential: { ...imported, authFlow: "external-cli" },
+        persistence: "persisted",
+      },
+    ]);
+  });
 
-      const mutated = syncExternalCliCredentials(store);
-
-      expect(mutated).toBe(false);
-      expect(store.profiles[current.profileId]).toMatchObject({
-        access: `fresh-${current.provider}-access-token`,
-        refresh: `fresh-${current.provider}-refresh-token`,
-        expires: freshExpiry,
-      });
-    },
-  );
+  it("keeps a usable local MiniMax credential even when the CLI token expires later", () => {
+    mocks.readMiniMaxCliCredentialsCached.mockReturnValue(oauth());
+    expect(
+      resolveExternalCliAuthProfiles(
+        store(
+          oauth({
+            access: "local-access",
+            refresh: "local-refresh",
+            expires: Date.now() + 600_000,
+          }),
+        ),
+      ),
+    ).toEqual([]);
+  });
 });

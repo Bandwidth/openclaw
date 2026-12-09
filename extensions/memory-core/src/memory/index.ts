@@ -1,11 +1,2 @@
-export { MemoryIndexManager } from "./manager.js";
-export type {
-  MemoryEmbeddingProbeResult,
-  MemorySearchManager,
-  MemorySearchResult,
-} from "openclaw/plugin-sdk/memory-core-host-engine-storage";
-export {
-  closeAllMemorySearchManagers,
-  getMemorySearchManager,
-  type MemorySearchManagerResult,
-} from "./search-manager.js";
+export { closeAllMemorySearchManagers } from "./manager-runtime-loader.js";
+export { closeMemorySearchManager, getMemorySearchManager } from "./search-manager.js";

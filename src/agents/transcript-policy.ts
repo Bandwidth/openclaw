@@ -1,129 +1,178 @@
-import { normalizeProviderId } from "./model-selection.js";
-import { isGoogleModelApi } from "./pi-embedded-helpers/google.js";
+/**
+ * Combines provider plugin replay hooks with core transport fallbacks so chat
+ * history sanitization, tool IDs, thinking blocks, and turn validation align.
+ */
+import { isDirectAnthropicModel } from "@openclaw/ai/internal/anthropic";
+import { requiresReasoningContentReplay } from "@openclaw/ai/internal/openai-completions-compat";
 import {
-  isAnthropicProviderFamily,
-  isOpenAiProviderFamily,
-  preservesAnthropicThinkingSignatures,
-  resolveTranscriptToolCallIdMode,
-  shouldDropThinkingBlocksForModel,
-  shouldSanitizeGeminiThoughtSignaturesForModel,
-  supportsOpenAiCompatTurnValidation,
-} from "./provider-capabilities.js";
-import type { ToolCallIdMode } from "./tool-call-id.js";
+  isOpenAIResponsesApi,
+  supportsNativeOpenAIResponsesEndpoint,
+} from "@openclaw/ai/internal/openai-responses-payload-policy";
+import { supportsClaudeInHistorySystemMessages } from "@openclaw/llm-core";
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ProviderRuntimePluginHandle } from "../plugins/provider-hook-runtime.js";
+import { resolveProviderRuntimePlugin } from "../plugins/provider-hook-runtime.js";
+import { buildAnthropicReplayPolicyForModel } from "../plugins/provider-replay-helpers.js";
+import type { ProviderRuntimeModel } from "../plugins/provider-runtime-model.types.js";
+import type { ProviderReplayPolicy } from "../plugins/types.js";
+import { isAnthropicApi } from "./embedded-agent-helpers/anthropic-api.js";
+import { isGoogleModelApi } from "./embedded-agent-helpers/google.js";
+import type { TranscriptPolicy } from "./transcript-policy.types.js";
 
-export type TranscriptSanitizeMode = "full" | "images-only";
-
-export type TranscriptPolicy = {
-  sanitizeMode: TranscriptSanitizeMode;
-  sanitizeToolCallIds: boolean;
-  toolCallIdMode?: ToolCallIdMode;
-  repairToolUseResultPairing: boolean;
-  preserveSignatures: boolean;
-  sanitizeThoughtSignatures?: {
-    allowBase64Only?: boolean;
-    includeCamelCase?: boolean;
-  };
-  sanitizeThinkingSignatures: boolean;
-  dropThinkingBlocks: boolean;
-  applyGoogleTurnOrdering: boolean;
-  validateGeminiTurns: boolean;
-  validateAnthropicTurns: boolean;
-  allowSyntheticToolResults: boolean;
+const DEFAULT_TRANSCRIPT_POLICY: TranscriptPolicy = {
+  sanitizeMode: "images-only",
+  sanitizeToolCallIds: false,
+  toolCallIdMode: undefined,
+  duplicateToolCallIdStyle: undefined,
+  preserveNativeAnthropicToolUseIds: false,
+  repairToolUseResultPairing: true,
+  preserveSignatures: false,
+  // Earlier runtime-context carriers stay in history on every route, so each request extends
+  // the previous one byte for byte. An owning provider plugin may opt out explicitly.
+  appendOnlyRuntimeContext: true,
+  inHistorySystemUpdates: false,
+  sanitizeThoughtSignatures: undefined,
+  dropThinkingBlocks: false,
+  dropReasoningFromHistory: false,
+  applyGoogleTurnOrdering: false,
+  validateGeminiTurns: false,
+  validateAnthropicTurns: false,
+  allowSyntheticToolResults: false,
 };
 
-const OPENAI_MODEL_APIS = new Set([
-  "openai",
-  "openai-completions",
-  "openai-responses",
-  "openai-codex-responses",
-]);
+function modelDisablesReasoningEffort(model?: ProviderRuntimeModel): boolean {
+  const compat = model?.compat as { supportsReasoningEffort?: boolean } | undefined;
+  return compat?.supportsReasoningEffort === false;
+}
 
-function isOpenAiApi(modelApi?: string | null): boolean {
-  if (!modelApi) {
-    return false;
+/**
+ * Provides a narrow replay-policy fallback for providers that do not have an
+ * owning runtime plugin.
+ *
+ * This exists to preserve generic custom-provider behavior. Bundled providers
+ * should express replay ownership through `buildReplayPolicy` instead.
+ */
+function buildUnownedProviderTransportReplayFallback(params: {
+  modelApi?: string | null;
+  modelId?: string | null;
+  model?: ProviderRuntimeModel;
+  inHistorySystemUpdates: boolean;
+}): ProviderReplayPolicy | undefined {
+  const isGoogle = isGoogleModelApi(params.modelApi);
+  if (isAnthropicApi(params.modelApi)) {
+    return {
+      ...buildAnthropicReplayPolicyForModel(
+        params.modelId ?? undefined,
+        params.model,
+        params.inHistorySystemUpdates,
+      ),
+      ...(modelDisablesReasoningEffort(params.model) ? { dropThinkingBlocks: true } : {}),
+    };
   }
-  return OPENAI_MODEL_APIS.has(modelApi);
-}
+  const isStrictOpenAiCompatible = params.modelApi === "openai-completions";
+  const isOpenAiResponses = isOpenAIResponsesApi(params.modelApi);
+  const requiresOpenAiCompatibleToolIdSanitization = isStrictOpenAiCompatible || isOpenAiResponses;
 
-function isOpenAiProvider(provider?: string | null): boolean {
-  return isOpenAiProviderFamily(provider);
-}
-
-function isAnthropicApi(modelApi?: string | null, provider?: string | null): boolean {
-  if (modelApi === "anthropic-messages" || modelApi === "bedrock-converse-stream") {
-    return true;
+  if (!isGoogle && !requiresOpenAiCompatibleToolIdSanitization) {
+    return undefined;
   }
-  // MiniMax now uses openai-completions API, not anthropic-messages
-  return isAnthropicProviderFamily(provider);
+
+  const modelId = normalizeLowercaseStringOrEmpty(params.modelId);
+  const isClaudeOpenAiResponses =
+    isOpenAiResponses && /(?:^|[./:_-])claude(?:$|[./:_-])/.test(modelId);
+  return {
+    sanitizeMode: isGoogle ? "full" : undefined,
+    sanitizeToolCallIds: true,
+    toolCallIdMode: "strict",
+    sanitizeThoughtSignatures: isGoogle
+      ? {
+          allowBase64Only: true,
+          includeCamelCase: true,
+        }
+      : undefined,
+    dropReasoningFromHistory: isStrictOpenAiCompatible
+      ? params.model?.reasoning !== true && !requiresReasoningContentReplay(params.modelId)
+      : undefined,
+    applyAssistantFirstOrderingFix: isGoogle || isStrictOpenAiCompatible ? true : undefined,
+    validateGeminiTurns: isGoogle || isStrictOpenAiCompatible ? true : undefined,
+    validateAnthropicTurns: isStrictOpenAiCompatible || isClaudeOpenAiResponses ? true : undefined,
+    allowSyntheticToolResults: isGoogle || isOpenAiResponses ? true : undefined,
+  };
 }
 
+/** Resolve the effective replay policy from the prepared provider and model context. */
 export function resolveTranscriptPolicy(params: {
   modelApi?: string | null;
   provider?: string | null;
   modelId?: string | null;
+  config?: OpenClawConfig;
+  workspaceDir?: string;
+  env?: NodeJS.ProcessEnv;
+  model?: ProviderRuntimeModel;
+  runtimeHandle?: ProviderRuntimePluginHandle;
+  directApiKey?: boolean;
 }): TranscriptPolicy {
   const provider = normalizeProviderId(params.provider ?? "");
-  const modelId = params.modelId ?? "";
-  const isGoogle = isGoogleModelApi(params.modelApi);
-  const isAnthropic = isAnthropicApi(params.modelApi, provider);
-  const isOpenAi = isOpenAiProvider(provider) || (!provider && isOpenAiApi(params.modelApi));
-  const isStrictOpenAiCompatible =
-    params.modelApi === "openai-completions" &&
-    !isOpenAi &&
-    supportsOpenAiCompatTurnValidation(provider);
-  const providerToolCallIdMode = resolveTranscriptToolCallIdMode(provider, modelId);
-  const isMistral = providerToolCallIdMode === "strict9";
-  const shouldSanitizeGeminiThoughtSignaturesForProvider =
-    shouldSanitizeGeminiThoughtSignaturesForModel({
-      provider,
-      modelId,
-    });
-  const requiresOpenAiCompatibleToolIdSanitization =
-    params.modelApi === "openai-completions" ||
-    (!isOpenAi &&
-      (params.modelApi === "openai-responses" ||
-        params.modelApi === "openai-codex-responses" ||
-        params.modelApi === "azure-openai-responses"));
-
-  // Anthropic Claude endpoints can reject replayed `thinking` blocks unless the
-  // original signatures are preserved byte-for-byte. Drop them at send-time to
-  // keep persisted sessions usable across follow-up turns.
-  const dropThinkingBlocks = shouldDropThinkingBlocksForModel({ provider, modelId });
-
-  const needsNonImageSanitize =
-    isGoogle || isAnthropic || isMistral || shouldSanitizeGeminiThoughtSignaturesForProvider;
-
-  const sanitizeToolCallIds =
-    isGoogle || isMistral || isAnthropic || requiresOpenAiCompatibleToolIdSanitization;
-  const toolCallIdMode: ToolCallIdMode | undefined = providerToolCallIdMode
-    ? providerToolCallIdMode
-    : isMistral
-      ? "strict9"
-      : sanitizeToolCallIds
-        ? "strict"
-        : undefined;
-  // All providers need orphaned tool_result repair after history truncation.
-  // OpenAI rejects function_call_output items whose call_id has no matching
-  // function_call in the conversation, so the repair must run universally.
-  const repairToolUseResultPairing = true;
-  const sanitizeThoughtSignatures =
-    shouldSanitizeGeminiThoughtSignaturesForProvider || isGoogle
-      ? { allowBase64Only: true, includeCamelCase: true }
-      : undefined;
-
-  return {
-    sanitizeMode: isOpenAi ? "images-only" : needsNonImageSanitize ? "full" : "images-only",
-    sanitizeToolCallIds:
-      (!isOpenAi && sanitizeToolCallIds) || requiresOpenAiCompatibleToolIdSanitization,
-    toolCallIdMode,
-    repairToolUseResultPairing,
-    preserveSignatures: isAnthropic && preservesAnthropicThinkingSignatures(provider),
-    sanitizeThoughtSignatures: isOpenAi ? undefined : sanitizeThoughtSignatures,
-    sanitizeThinkingSignatures: false,
-    dropThinkingBlocks,
-    applyGoogleTurnOrdering: !isOpenAi && (isGoogle || isStrictOpenAiCompatible),
-    validateGeminiTurns: !isOpenAi && (isGoogle || isStrictOpenAiCompatible),
-    validateAnthropicTurns: !isOpenAi && (isAnthropic || isStrictOpenAiCompatible),
-    allowSyntheticToolResults: !isOpenAi && (isGoogle || isAnthropic),
+  const runtimePlugin =
+    params.runtimeHandle?.plugin ??
+    (provider
+      ? resolveProviderRuntimePlugin({
+          provider,
+          modelId: params.modelId,
+          config: params.config,
+          workspaceDir: params.workspaceDir,
+          env: params.env,
+        })
+      : undefined);
+  const context = {
+    config: params.config,
+    workspaceDir: params.workspaceDir,
+    env: params.env,
+    provider,
+    modelId: params.modelId ?? "",
+    modelApi: params.modelApi,
+    model: params.model,
+    inHistorySystemUpdates:
+      supportsNativeOpenAIResponsesEndpoint({
+        provider,
+        api: params.modelApi ?? "",
+        baseUrl: params.model?.baseUrl,
+      }) ||
+      (params.directApiKey === true &&
+        params.modelApi === "anthropic-messages" &&
+        isDirectAnthropicModel({ provider, baseUrl: params.model?.baseUrl }, params.env) &&
+        supportsClaudeInHistorySystemMessages({
+          id: params.modelId ?? undefined,
+          params: params.model?.params,
+        })),
   };
+
+  // Provider hooks replace the fallback and can override the shared retention default.
+  const buildReplayPolicy = runtimePlugin?.buildReplayPolicy;
+  const replayPolicy = buildReplayPolicy
+    ? (buildReplayPolicy(context) ?? undefined)
+    : buildUnownedProviderTransportReplayFallback(context);
+  const policy = { ...DEFAULT_TRANSCRIPT_POLICY };
+  for (const [key, value] of Object.entries(replayPolicy ?? {})) {
+    if (value != null) {
+      Object.assign(policy, {
+        [key === "applyAssistantFirstOrderingFix" ? "applyGoogleTurnOrdering" : key]: value,
+      });
+    }
+  }
+  if (policy.inHistorySystemUpdates) {
+    policy.inHistorySystemUpdates = context.inHistorySystemUpdates;
+    policy.appendOnlyRuntimeContext ||= context.inHistorySystemUpdates;
+  }
+  return policy;
+}
+
+/** The Anthropic transport sends turn-scoped system updates with `clear_at: "next_user_message"`. */
+export function clearsTurnScopedSystemUpdates(
+  policy: Pick<TranscriptPolicy, "inHistorySystemUpdates">,
+  modelApi: string | undefined,
+): boolean {
+  return policy.inHistorySystemUpdates === true && modelApi === "anthropic-messages";
 }

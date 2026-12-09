@@ -3,23 +3,7 @@ import OpenClawKit
 import Testing
 
 private struct TalkConfigContractFixture: Decodable {
-    let selectionCases: [SelectionCase]
     let timeoutCases: [TimeoutCase]
-
-    struct SelectionCase: Decodable {
-        let id: String
-        let defaultProvider: String
-        let payloadValid: Bool
-        let expectedSelection: ExpectedSelection?
-        let talk: [String: AnyCodable]
-    }
-
-    struct ExpectedSelection: Decodable {
-        let provider: String
-        let normalizedPayload: Bool
-        let voiceId: String?
-        let apiKey: String?
-    }
 
     struct TimeoutCase: Decodable {
         let id: String
@@ -39,7 +23,7 @@ private enum TalkConfigContractFixtureLoader {
     private static func findFixtureURL(startingAt fileURL: URL) throws -> URL {
         var directory = fileURL.deletingLastPathComponent()
         while directory.path != "/" {
-            let candidate = directory.appendingPathComponent("test-fixtures/talk-config-contract.json")
+            let candidate = directory.appendingPathComponent("test/fixtures/talk-config-contract.json")
             if FileManager.default.fileExists(atPath: candidate.path) {
                 return candidate
             }
@@ -50,25 +34,7 @@ private enum TalkConfigContractFixtureLoader {
 }
 
 struct TalkConfigContractTests {
-    @Test func selectionFixtures() throws {
-        for fixture in try TalkConfigContractFixtureLoader.load().selectionCases {
-            let selection = TalkConfigParsing.selectProviderConfig(
-                fixture.talk,
-                defaultProvider: fixture.defaultProvider)
-            if let expected = fixture.expectedSelection {
-                #expect(selection != nil)
-                #expect(selection?.provider == expected.provider)
-                #expect(selection?.normalizedPayload == expected.normalizedPayload)
-                #expect(selection?.config["voiceId"]?.stringValue == expected.voiceId)
-                #expect(selection?.config["apiKey"]?.stringValue == expected.apiKey)
-            } else {
-                #expect(selection == nil)
-            }
-            #expect(fixture.payloadValid == (selection != nil))
-        }
-    }
-
-    @Test func timeoutFixtures() throws {
+    @Test func `timeout fixtures`() throws {
         for fixture in try TalkConfigContractFixtureLoader.load().timeoutCases {
             #expect(
                 TalkConfigParsing.resolvedSilenceTimeoutMs(

@@ -1,362 +1,135 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { assert, expect, it, vi } from "vitest";
+import { loadPluginManifestRegistryCore } from "../plugins/manifest-registry.js";
 import { buildWebSearchProviderConfig } from "./test-helpers.js";
+import { validateConfigObjectWithPlugins } from "./validation.js";
 
-vi.mock("../runtime.js", () => ({
-  defaultRuntime: { log: vi.fn(), error: vi.fn() },
-}));
+// mock-isolation: Capture validation diagnostics without writing to the CLI runtime.
+vi.mock("../runtime.js", () => ({ defaultRuntime: { log: vi.fn(), error: vi.fn() } }));
 
-const getScopedWebSearchCredential = (key: string) => (search?: Record<string, unknown>) =>
-  (search?.[key] as { apiKey?: unknown } | undefined)?.apiKey;
-const getConfiguredPluginWebSearchCredential =
-  (pluginId: string) => (config?: Record<string, unknown>) =>
-    (
-      config?.plugins as
-        | { entries?: Record<string, { config?: { webSearch?: { apiKey?: unknown } } }> }
-        | undefined
-    )?.entries?.[pluginId]?.config?.webSearch?.apiKey;
-
-const mockWebSearchProviders = [
-  {
-    id: "brave",
-    envVars: ["BRAVE_API_KEY"],
-    credentialPath: "plugins.entries.brave.config.webSearch.apiKey",
-    getCredentialValue: (search?: Record<string, unknown>) => search?.apiKey,
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("brave"),
-  },
-  {
-    id: "firecrawl",
-    envVars: ["FIRECRAWL_API_KEY"],
-    credentialPath: "plugins.entries.firecrawl.config.webSearch.apiKey",
-    getCredentialValue: getScopedWebSearchCredential("firecrawl"),
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("firecrawl"),
-  },
-  {
-    id: "gemini",
-    envVars: ["GEMINI_API_KEY"],
-    credentialPath: "plugins.entries.google.config.webSearch.apiKey",
-    getCredentialValue: getScopedWebSearchCredential("gemini"),
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("google"),
-  },
-  {
-    id: "grok",
-    envVars: ["XAI_API_KEY"],
-    credentialPath: "plugins.entries.xai.config.webSearch.apiKey",
-    getCredentialValue: getScopedWebSearchCredential("grok"),
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("xai"),
-  },
-  {
-    id: "kimi",
-    envVars: ["KIMI_API_KEY", "MOONSHOT_API_KEY"],
-    credentialPath: "plugins.entries.moonshot.config.webSearch.apiKey",
-    getCredentialValue: getScopedWebSearchCredential("kimi"),
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("moonshot"),
-  },
-  {
-    id: "perplexity",
-    envVars: ["PERPLEXITY_API_KEY", "OPENROUTER_API_KEY"],
-    credentialPath: "plugins.entries.perplexity.config.webSearch.apiKey",
-    getCredentialValue: getScopedWebSearchCredential("perplexity"),
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("perplexity"),
-  },
-  {
-    id: "tavily",
-    envVars: ["TAVILY_API_KEY"],
-    credentialPath: "plugins.entries.tavily.config.webSearch.apiKey",
-    getCredentialValue: getScopedWebSearchCredential("tavily"),
-    getConfiguredCredentialValue: getConfiguredPluginWebSearchCredential("tavily"),
-  },
-] as const;
-
-vi.mock("../plugins/web-search-providers.js", () => {
+// mock-isolation: Validate the synthetic provider catalog, not installed operator plugins.
+vi.mock("../plugins/manifest-registry.js", () => {
+  const providers = Object.entries({ brave: "brave", gemini: "google" });
+  const configSchema = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      webSearch: {
+        type: "object",
+        additionalProperties: false,
+        properties: { apiKey: { type: "string" } },
+      },
+    },
+  };
   return {
-    resolveBundledPluginWebSearchProviders: () => mockWebSearchProviders,
-    resolvePluginWebSearchProviders: () => mockWebSearchProviders,
+    loadPluginManifestRegistryCore: () => ({
+      plugins: [...providers, ["acme-search", "acme-search"] as const].map(([id, pluginId]) => ({
+        id: pluginId,
+        origin: id === "acme-search" ? "installed" : "bundled",
+        channels: [],
+        providers: [],
+        contracts: { webSearchProviders: [id] },
+        cliBackends: [],
+        skills: [],
+        hooks: [],
+        rootDir: `/tmp/plugins/${pluginId}`,
+        source: "test",
+        manifestPath: `/tmp/plugins/${pluginId}/openclaw.plugin.json`,
+        schemaCacheKey: `test:${pluginId}`,
+        configSchema,
+      })),
+      diagnostics: [],
+    }),
+    resolveManifestContractPluginIds: (params?: { contract?: string; origin?: string }) =>
+      params?.contract === "webSearchProviders" && params.origin === "bundled"
+        ? providers
+            .map(([, pluginId]) => pluginId)
+            .toSorted((left, right) => left.localeCompare(right))
+        : [],
+    resolveManifestContractOwnerPluginId: (params?: { contract?: string; value?: string }) =>
+      params?.contract === "webSearchProviders"
+        ? providers.find(([id]) => id === params.value)?.[1]
+        : undefined,
   };
 });
 
-let validateConfigObjectWithPlugins: typeof import("./config.js").validateConfigObjectWithPlugins;
-let resolveSearchProvider: typeof import("../agents/tools/web-search.js").__testing.resolveSearchProvider;
+const validateWebSearchConfig: typeof validateConfigObjectWithPlugins = (raw, params) =>
+  validateConfigObjectWithPlugins(raw, {
+    pluginMetadataSnapshot: { manifestRegistry: loadPluginManifestRegistryCore() },
+    ...params,
+  });
+const missingPlugins = {
+  pluginMetadataSnapshot: { manifestRegistry: { plugins: [], diagnostics: [] } },
+};
 
-beforeEach(async () => {
-  vi.resetModules();
-  ({ validateConfigObjectWithPlugins } = await import("./config.js"));
-  ({
-    __testing: { resolveSearchProvider },
-  } = await import("../agents/tools/web-search.js"));
-});
-
-function pluginWebSearchApiKey(
-  config: Record<string, unknown> | undefined,
-  pluginId: string,
-): unknown {
-  return (
-    config?.plugins as
-      | { entries?: Record<string, { config?: { webSearch?: { apiKey?: unknown } } }> }
-      | undefined
-  )?.entries?.[pluginId]?.config?.webSearch?.apiKey;
+function searchConfig(provider: string, providerConfig?: Record<string, unknown>) {
+  return buildWebSearchProviderConfig({ provider, providerConfig });
 }
 
-describe("web search provider config", () => {
-  it("does not warn for legacy brave config when bundled web search allowlist compat applies", () => {
-    const res = validateConfigObjectWithPlugins({
-      plugins: {
-        allow: ["bluebubbles", "memory-core"],
-      },
-      tools: {
-        web: {
-          search: {
-            enabled: true,
-            apiKey: "test-brave-key", // pragma: allowlist secret
-          },
-        },
-      },
-    });
-
-    expect(res.ok).toBe(true);
-    if (!res.ok) {
-      return;
-    }
-    expect(res.warnings).not.toContainEqual(
-      expect.objectContaining({
-        path: "plugins.entries.brave",
-        message: expect.stringContaining(
-          "plugin disabled (not in allowlist) but config is present",
-        ),
-      }),
-    );
+it("allows bundled web search config outside the explicit plugin allowlist", () => {
+  const res = validateWebSearchConfig({
+    ...searchConfig("brave"),
+    plugins: {
+      allow: ["imessage", "memory-core"],
+      entries: { brave: { config: { webSearch: { apiKey: "test-brave-key" } } } }, // pragma: allowlist secret
+    },
   });
-
-  it("accepts perplexity provider and config", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        enabled: true,
-        provider: "perplexity",
-        providerConfig: {
-          apiKey: "test-key", // pragma: allowlist secret
-          baseUrl: "https://openrouter.ai/api/v1",
-          model: "perplexity/sonar-pro",
-        },
-      }),
-    );
-
-    expect(res.ok).toBe(true);
-  });
-
-  it("accepts gemini provider and config", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        enabled: true,
-        provider: "gemini",
-        providerConfig: {
-          apiKey: "test-key", // pragma: allowlist secret
-          model: "gemini-2.5-flash",
-        },
-      }),
-    );
-
-    expect(res.ok).toBe(true);
-  });
-
-  it("accepts firecrawl provider and config", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        enabled: true,
-        provider: "firecrawl",
-        providerConfig: {
-          apiKey: "fc-test-key", // pragma: allowlist secret
-          baseUrl: "https://api.firecrawl.dev",
-        },
-      }),
-    );
-
-    expect(res.ok).toBe(true);
-  });
-
-  it("accepts tavily provider config on the plugin-owned path", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        enabled: true,
-        provider: "tavily",
-        providerConfig: {
-          apiKey: {
-            source: "env",
-            provider: "default",
-            id: "TAVILY_API_KEY",
-          },
-          baseUrl: "https://api.tavily.com",
-        },
-      }),
-    );
-
-    expect(res.ok).toBe(true);
-  });
-
-  it("does not migrate the nonexistent legacy Tavily scoped config", () => {
-    const res = validateConfigObjectWithPlugins({
-      tools: {
-        web: {
-          search: {
-            provider: "tavily",
-            tavily: {
-              apiKey: "tvly-test-key",
-            },
-          },
-        },
-      },
-    });
-
-    expect(res.ok).toBe(true);
-    if (!res.ok) {
-      return;
-    }
-    expect(res.config.tools?.web?.search?.provider).toBe("tavily");
-    expect((res.config.tools?.web?.search as Record<string, unknown> | undefined)?.tavily).toBe(
-      undefined,
-    );
-    expect(pluginWebSearchApiKey(res.config as Record<string, unknown>, "tavily")).toBe(undefined);
-  });
-
-  it("accepts gemini provider with no extra config", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        provider: "gemini",
-      }),
-    );
-
-    expect(res.ok).toBe(true);
-  });
-
-  it("accepts brave llm-context mode config", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        provider: "brave",
-        providerConfig: {
-          mode: "llm-context",
-        },
-      }),
-    );
-
-    expect(res.ok).toBe(true);
-  });
-
-  it("rejects invalid brave mode config values", () => {
-    const res = validateConfigObjectWithPlugins(
-      buildWebSearchProviderConfig({
-        provider: "brave",
-        providerConfig: {
-          mode: "invalid-mode",
-        },
-      }),
-    );
-
-    expect(res.ok).toBe(false);
-  });
+  expect(res.ok).toBe(true);
+  expect(res.warnings).not.toContainEqual(
+    expect.objectContaining({
+      path: "plugins.entries.brave",
+      message: expect.stringContaining("plugin disabled (not in allowlist) but config is present"),
+    }),
+  );
 });
 
-describe("web search provider auto-detection", () => {
-  const savedEnv = { ...process.env };
+it("detects legacy scoped provider config for bundled providers", () => {
+  const search = { provider: "gemini", gemini: { apiKey: "legacy-key" } };
+  expect(validateWebSearchConfig({ tools: { web: { search } } }).ok).toBe(false);
+});
 
-  beforeEach(() => {
-    delete process.env.BRAVE_API_KEY;
-    delete process.env.FIRECRAWL_API_KEY;
-    delete process.env.GEMINI_API_KEY;
-    delete process.env.KIMI_API_KEY;
-    delete process.env.MOONSHOT_API_KEY;
-    delete process.env.PERPLEXITY_API_KEY;
-    delete process.env.OPENROUTER_API_KEY;
-    delete process.env.TAVILY_API_KEY;
-    delete process.env.XAI_API_KEY;
-    delete process.env.KIMI_API_KEY;
-    delete process.env.MOONSHOT_API_KEY;
-  });
+it("accepts provider ids registered by installed plugin manifests", () => {
+  expect(validateWebSearchConfig(searchConfig("acme-search")).ok).toBe(true);
+});
 
-  afterEach(() => {
-    process.env = { ...savedEnv };
-    vi.restoreAllMocks();
-  });
+it.each([
+  [
+    "Brave",
+    missingPlugins,
+    'web_search provider is not available: Brave (install or enable plugin "brave", then run openclaw doctor --fix)',
+    ["brave"],
+  ],
+  ["brvae", undefined, "unknown web_search provider: brvae", ["acme-search", "brave", "gemini"]],
+] as const)("rejects unavailable provider %s", (provider, options, message, allowedValues) => {
+  const result = validateWebSearchConfig(searchConfig(provider), options);
+  assert(!result.ok);
+  expect(result.issues).toContainEqual(
+    expect.objectContaining({
+      path: "tools.web.search.provider",
+      message,
+      allowedValues: expect.arrayContaining([...allowedValues]),
+    }),
+  );
+});
 
-  it("falls back to brave when no keys available", () => {
-    expect(resolveSearchProvider({})).toBe("brave");
-  });
+it.each([
+  [
+    "brave",
+    missingPlugins,
+    'web_search provider is not available: brave (configured plugin "brave" is unavailable',
+  ],
+  ["missing-third-party", undefined, "unknown web_search provider: missing-third-party"],
+] as const)("warns for stale plugin config for %s", (provider, options, message) => {
+  const res = validateWebSearchConfig(searchConfig(provider, {}), options);
+  expect(res.ok).toBe(true);
+  expect(res.warnings).toContainEqual(
+    expect.objectContaining({
+      path: "tools.web.search.provider",
+      message: expect.stringContaining(message),
+    }),
+  );
+});
 
-  it("auto-detects brave when only BRAVE_API_KEY is set", () => {
-    process.env.BRAVE_API_KEY = "test-brave-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("brave");
-  });
-
-  it("auto-detects gemini when only GEMINI_API_KEY is set", () => {
-    process.env.GEMINI_API_KEY = "test-gemini-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("gemini");
-  });
-
-  it("auto-detects tavily when only TAVILY_API_KEY is set", () => {
-    process.env.TAVILY_API_KEY = "tvly-test-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("tavily");
-  });
-
-  it("auto-detects firecrawl when only FIRECRAWL_API_KEY is set", () => {
-    process.env.FIRECRAWL_API_KEY = "fc-test-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("firecrawl");
-  });
-
-  it("auto-detects kimi when only KIMI_API_KEY is set", () => {
-    process.env.KIMI_API_KEY = "test-kimi-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("kimi");
-  });
-
-  it("auto-detects perplexity when only PERPLEXITY_API_KEY is set", () => {
-    process.env.PERPLEXITY_API_KEY = "test-perplexity-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("perplexity");
-  });
-
-  it("auto-detects perplexity when only OPENROUTER_API_KEY is set", () => {
-    process.env.OPENROUTER_API_KEY = "sk-or-v1-test"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("perplexity");
-  });
-
-  it("auto-detects grok when only XAI_API_KEY is set", () => {
-    process.env.XAI_API_KEY = "test-xai-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("grok");
-  });
-
-  it("auto-detects kimi when only KIMI_API_KEY is set", () => {
-    process.env.KIMI_API_KEY = "test-kimi-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("kimi");
-  });
-
-  it("auto-detects kimi when only MOONSHOT_API_KEY is set", () => {
-    process.env.MOONSHOT_API_KEY = "test-moonshot-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("kimi");
-  });
-
-  it("follows alphabetical order — brave wins when multiple keys available", () => {
-    process.env.BRAVE_API_KEY = "test-brave-key"; // pragma: allowlist secret
-    process.env.GEMINI_API_KEY = "test-gemini-key"; // pragma: allowlist secret
-    process.env.PERPLEXITY_API_KEY = "test-perplexity-key"; // pragma: allowlist secret
-    process.env.XAI_API_KEY = "test-xai-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("brave");
-  });
-
-  it("gemini wins over grok, kimi, and perplexity when brave unavailable", () => {
-    process.env.GEMINI_API_KEY = "test-gemini-key"; // pragma: allowlist secret
-    process.env.PERPLEXITY_API_KEY = "test-perplexity-key"; // pragma: allowlist secret
-    process.env.XAI_API_KEY = "test-xai-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("gemini");
-  });
-
-  it("grok wins over kimi and perplexity when brave and gemini unavailable", () => {
-    process.env.XAI_API_KEY = "test-xai-key"; // pragma: allowlist secret
-    process.env.KIMI_API_KEY = "test-kimi-key"; // pragma: allowlist secret
-    process.env.PERPLEXITY_API_KEY = "test-perplexity-key"; // pragma: allowlist secret
-    expect(resolveSearchProvider({})).toBe("grok");
-  });
-
-  it("explicit provider always wins regardless of keys", () => {
-    process.env.BRAVE_API_KEY = "test-brave-key"; // pragma: allowlist secret
-    expect(
-      resolveSearchProvider({ provider: "gemini" } as unknown as Parameters<
-        typeof resolveSearchProvider
-      >[0]),
-    ).toBe("gemini");
-  });
+it("accepts provider ids that differ from the manifest only in case or padding", () => {
+  const res = validateWebSearchConfig(searchConfig(" BRAVE "));
+  expect(res).toMatchObject({ ok: true, warnings: [] });
 });

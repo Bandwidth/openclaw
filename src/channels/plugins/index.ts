@@ -1,19 +1,10 @@
-export { getChannelPlugin, listChannelPlugins, normalizeChannelId } from "./registry.js";
+// Runtime channel-plugin entrypoint for registry and approval helpers.
+// Keep the channel identity type export narrow; broader SDK barrels live elsewhere.
 export {
-  applyChannelMatchMeta,
-  buildChannelKeyCandidates,
-  normalizeChannelSlug,
-  resolveChannelEntryMatch,
-  resolveChannelEntryMatchWithFallback,
-  resolveChannelMatchConfig,
-  resolveNestedAllowlistDecision,
-  type ChannelEntryMatch,
-  type ChannelMatchSource,
-} from "./channel-config.js";
-export {
-  formatAllowlistMatchMeta,
-  type AllowlistMatch,
-  type AllowlistMatchSource,
-} from "./allowlist-match.js";
-export type { ChannelId, ChannelPlugin } from "./types.js";
-export { resolveChannelApprovalAdapter } from "./approvals.js";
+  getChannelPlugin,
+  getLoadedChannelPlugin,
+  listChannelPlugins,
+  normalizeChannelId,
+} from "./registry.js";
+export type { ChannelId } from "./types.public.js";
+export { resolveChannelApprovalAdapter, resolveChannelApprovalCapability } from "./approvals.js";

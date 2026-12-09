@@ -1,103 +1,136 @@
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
 import { vi } from "vitest";
+import { setDiscordRuntime } from "../runtime.js";
 
+type UnknownFn = (...args: unknown[]) => unknown;
+type AsyncUnknownFn = (...args: unknown[]) => Promise<unknown>;
+type DispatchReplyWithBufferedBlockDispatcherFn =
+  typeof import("openclaw/plugin-sdk/reply-dispatch-runtime").dispatchReplyWithBufferedBlockDispatcher;
 const runtimeMocks = vi.hoisted(() => ({
-  readAllowFromStoreMock: vi.fn(),
-  upsertPairingRequestMock: vi.fn(),
-  recordInboundSessionMock: vi.fn(),
-  resolvePluginConversationBindingApprovalMock: vi.fn(),
-  buildPluginBindingResolvedTextMock: vi.fn(),
+  dispatchPluginInteractiveHandlerMock: vi.fn<AsyncUnknownFn>(),
+  dispatchReplyMock: vi.fn<DispatchReplyWithBufferedBlockDispatcherFn>(),
+  enqueueSystemEventMock: vi.fn<UnknownFn>(),
+  readAllowFromStoreMock: vi.fn<(...args: string[]) => Promise<string[]>>(),
+  readSessionUpdatedAtMock: vi.fn<UnknownFn>(),
+  recordInboundSessionMock: vi.fn<(...args: unknown[]) => Promise<void>>(),
+  resolveStorePathMock: vi.fn<(...args: unknown[]) => string>(),
+  resolvePluginConversationBindingApprovalMock:
+    vi.fn<
+      typeof import("openclaw/plugin-sdk/conversation-runtime").resolvePluginConversationBindingApproval
+    >(),
+  upsertPairingRequestMock: vi.fn<AsyncUnknownFn>(),
 }));
 
-export const readAllowFromStoreMock = runtimeMocks.readAllowFromStoreMock;
-export const upsertPairingRequestMock = runtimeMocks.upsertPairingRequestMock;
-export const recordInboundSessionMock = runtimeMocks.recordInboundSessionMock;
-export const resolvePluginConversationBindingApprovalMock =
-  runtimeMocks.resolvePluginConversationBindingApprovalMock;
-export const buildPluginBindingResolvedTextMock = runtimeMocks.buildPluginBindingResolvedTextMock;
+export const {
+  dispatchPluginInteractiveHandlerMock,
+  dispatchReplyMock,
+  enqueueSystemEventMock,
+  recordInboundSessionMock,
+  readSessionUpdatedAtMock,
+  resolveStorePathMock,
+} = runtimeMocks;
+const {
+  readAllowFromStoreMock,
+  resolvePluginConversationBindingApprovalMock,
+  upsertPairingRequestMock,
+} = runtimeMocks;
 
-async function createConversationRuntimeMock(
-  importOriginal: () => Promise<typeof import("openclaw/plugin-sdk/conversation-runtime")>,
-) {
-  const actual = await importOriginal();
+vi.mock("openclaw/plugin-sdk/channel-inbound", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/channel-inbound")>();
+  type RunParams = Parameters<typeof actual.runChannelInboundEvent>[0];
   return {
     ...actual,
-    upsertChannelPairingRequest: (...args: unknown[]) => upsertPairingRequestMock(...args),
-    resolvePluginConversationBindingApproval: (...args: unknown[]) =>
-      resolvePluginConversationBindingApprovalMock(...args),
-    buildPluginBindingResolvedText: (...args: unknown[]) =>
-      buildPluginBindingResolvedTextMock(...args),
-    recordInboundSession: (...args: unknown[]) => recordInboundSessionMock(...args),
-  };
-}
-
-async function createAllowFromRuntimeMock<TModule>(
-  importOriginal: () => Promise<TModule>,
-): Promise<TModule & { readStoreAllowFromForDmPolicy: typeof readStoreAllowFromForDmPolicy }> {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    readStoreAllowFromForDmPolicy,
-  };
-}
-
-async function readStoreAllowFromForDmPolicy(params: {
-  provider: string;
-  accountId: string;
-  dmPolicy?: string | null;
-  shouldRead?: boolean | null;
-}) {
-  if (params.shouldRead === false || params.dmPolicy === "allowlist") {
-    return [];
-  }
-  return await readAllowFromStoreMock(params.provider, params.accountId);
-}
-
-vi.mock("openclaw/plugin-sdk/security-runtime", (importOriginal) =>
-  createAllowFromRuntimeMock(importOriginal),
-);
-
-vi.mock("openclaw/plugin-sdk/conversation-runtime", createConversationRuntimeMock);
-vi.mock("openclaw/plugin-sdk/conversation-runtime.js", createConversationRuntimeMock);
-vi.mock("../../../../src/pairing/pairing-store.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../../../src/pairing/pairing-store.js")>();
-  return {
-    ...actual,
-    upsertChannelPairingRequest: (...args: unknown[]) => upsertPairingRequestMock(...args),
+    runChannelInboundEvent: (params: RunParams) =>
+      createPluginRuntimeMock({
+        channel: {
+          session: {
+            resolveStorePath: resolveStorePathMock,
+            recordInboundSession: recordInboundSessionMock,
+          },
+          reply: { dispatchReplyWithBufferedBlockDispatcher: dispatchReplyMock },
+        },
+      }).channel.inbound.run(params),
   };
 });
-vi.mock("../../../../src/security/dm-policy-shared.js", (importOriginal) =>
-  createAllowFromRuntimeMock(importOriginal),
-);
+vi.mock("openclaw/plugin-sdk/channel-ingress-runtime", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("openclaw/plugin-sdk/channel-ingress-runtime")>();
+  return {
+    ...actual,
+    readChannelIngressStoreAllowFromForDmPolicy: (
+      params: Parameters<typeof actual.readChannelIngressStoreAllowFromForDmPolicy>[0],
+    ) =>
+      actual.readChannelIngressStoreAllowFromForDmPolicy({
+        ...params,
+        readStore: readAllowFromStoreMock,
+      }),
+  };
+});
+
+vi.mock("openclaw/plugin-sdk/conversation-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/conversation-runtime")>()),
+  upsertChannelPairingRequest: runtimeMocks.upsertPairingRequestMock,
+  resolvePluginConversationBindingApproval:
+    runtimeMocks.resolvePluginConversationBindingApprovalMock,
+}));
+
+vi.mock("openclaw/plugin-sdk/system-event-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/system-event-runtime")>()),
+  enqueueRoutedSystemEvent: (
+    text: unknown,
+    route: { sessionKey: unknown },
+    options: Record<string, unknown>,
+  ) => enqueueSystemEventMock(text, { ...options, sessionKey: route.sessionKey }),
+}));
+
+vi.mock("openclaw/plugin-sdk/session-store-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/session-store-runtime")>()),
+  readSessionUpdatedAtAsync: async (...args: unknown[]) => readSessionUpdatedAtMock(...args),
+  resolveStorePath: runtimeMocks.resolveStorePathMock,
+}));
+
+vi.mock("../interactive-dispatch.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../interactive-dispatch.js")>()),
+  dispatchDiscordPluginInteractiveHandler: runtimeMocks.dispatchPluginInteractiveHandlerMock,
+}));
 
 export function resetDiscordComponentRuntimeMocks() {
+  const plugin = {
+    pluginId: "openclaw-codex-app-server",
+    pluginName: "OpenClaw App Server",
+    pluginRoot: "/plugins/codex",
+  };
+  const conversation = {
+    channel: "discord",
+    accountId: "default",
+    conversationId: "user:123456789",
+  };
+  setDiscordRuntime(createPluginRuntimeMock());
+  dispatchPluginInteractiveHandlerMock.mockReset().mockResolvedValue({
+    matched: false,
+    handled: false,
+    duplicate: false,
+  });
+  dispatchReplyMock.mockClear();
+  enqueueSystemEventMock.mockClear();
   readAllowFromStoreMock.mockClear().mockResolvedValue([]);
+  readSessionUpdatedAtMock.mockClear().mockReturnValue(undefined);
   upsertPairingRequestMock.mockClear().mockResolvedValue({ code: "PAIRCODE", created: true });
   recordInboundSessionMock.mockClear().mockResolvedValue(undefined);
+  resolveStorePathMock.mockClear().mockReturnValue("/tmp/openclaw-sessions-test.json");
   resolvePluginConversationBindingApprovalMock.mockReset().mockResolvedValue({
     status: "approved",
     binding: {
       bindingId: "binding-1",
-      pluginId: "openclaw-codex-app-server",
-      pluginName: "OpenClaw App Server",
-      pluginRoot: "/plugins/codex",
-      channel: "discord",
-      accountId: "default",
-      conversationId: "user:123456789",
+      ...plugin,
+      ...conversation,
       boundAt: Date.now(),
     },
     request: {
       id: "approval-1",
-      pluginId: "openclaw-codex-app-server",
-      pluginName: "OpenClaw App Server",
-      pluginRoot: "/plugins/codex",
-      requestedAt: Date.now(),
-      conversation: {
-        channel: "discord",
-        accountId: "default",
-        conversationId: "user:123456789",
-      },
+      ...plugin,
+      conversation,
     },
     decision: "allow-once",
   });
-  buildPluginBindingResolvedTextMock.mockReset().mockReturnValue("Binding approved.");
 }

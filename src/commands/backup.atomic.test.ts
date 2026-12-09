@@ -1,147 +1,140 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTempHomeEnv, type TempHomeEnv } from "../test-utils/temp-home.js";
+import { describe, expect, it, vi } from "vitest";
+import * as directoryDurability from "../infra/directory-durability.js";
+import {
+  createMockTarStream,
+  mockStateOnlyBackupPlan,
+  backupWalkMock,
+} from "./backup.test-support.js";
+import { createTestRuntime } from "./test-runtime-config-helpers.js";
 
-const tarCreateMock = vi.hoisted(() => vi.fn());
-const backupVerifyCommandMock = vi.hoisted(() => vi.fn());
+const sleepMock = vi.hoisted(() => vi.fn(async (_ms: number) => {}));
 
-vi.mock("tar", () => ({
-  c: tarCreateMock,
+vi.mock("../utils/sleep.js", () => ({
+  sleep: (ms: number) => sleepMock(ms),
 }));
 
-vi.mock("./backup-verify.js", () => ({
-  backupVerifyCommand: backupVerifyCommandMock,
-}));
-
+// The fixture helper imports backup commands; install the tar mock before loading it.
+const { isolatedBackupCase } = await import("../infra/backup-create.test-support.js");
 const { backupCreateCommand } = await import("./backup.js");
 
 describe("backupCreateCommand atomic archive write", () => {
-  let tempHome: TempHomeEnv;
+  let home: string;
+  let archiveDir: string;
+  let outputPath: string;
+  let runtime: ReturnType<typeof createTestRuntime>;
 
-  async function resetTempHome() {
-    await fs.rm(tempHome.home, { recursive: true, force: true });
-    await fs.mkdir(path.join(tempHome.home, ".openclaw"), { recursive: true });
-    delete process.env.OPENCLAW_CONFIG_PATH;
+  function archiveCase(run: () => Promise<void>) {
+    return isolatedBackupCase({
+      layout: "home",
+      scenario: "empty",
+      prefix: "openclaw-backup-atomic-test-",
+      env: { OPENCLAW_CONFIG_PATH: undefined },
+    })(async (state) => {
+      state.envVars.OPENCLAW_HOME = undefined;
+      state.applyEnv();
+      home = state.home;
+      archiveDir = state.path("archives");
+      outputPath = path.join(archiveDir, "backup.tar.gz");
+      runtime = createTestRuntime();
+      try {
+        backupWalkMock.mockReset();
+        sleepMock.mockClear();
+        await fs.mkdir(archiveDir);
+        await fs.writeFile(state.statePath("state.txt"), "state\n", "utf8");
+        await mockStateOnlyBackupPlan(state.stateDir);
+        await run();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
   }
 
-  beforeAll(async () => {
-    tempHome = await createTempHomeEnv("openclaw-backup-atomic-test-");
-  });
+  it(
+    "does not leave a partial final archive behind when tar creation fails",
+    archiveCase(async () => {
+      backupWalkMock.mockReturnValueOnce(createMockTarStream({ error: new Error("disk full") }));
 
-  beforeEach(async () => {
-    await resetTempHome();
-    tarCreateMock.mockReset();
-    backupVerifyCommandMock.mockReset();
-  });
-
-  afterEach(async () => {
-    vi.restoreAllMocks();
-  });
-
-  afterAll(async () => {
-    await tempHome.restore();
-  });
-
-  it("does not leave a partial final archive behind when tar creation fails", async () => {
-    const stateDir = path.join(tempHome.home, ".openclaw");
-    const archiveDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-backup-failure-"));
-    try {
-      await fs.writeFile(path.join(stateDir, "openclaw.json"), JSON.stringify({}), "utf8");
-      await fs.writeFile(path.join(stateDir, "state.txt"), "state\n", "utf8");
-
-      tarCreateMock.mockRejectedValueOnce(new Error("disk full"));
-
-      const runtime = {
-        log: vi.fn(),
-        error: vi.fn(),
-        exit: vi.fn(),
-      };
-      const outputPath = path.join(archiveDir, "backup.tar.gz");
-
-      await expect(
-        backupCreateCommand(runtime, {
-          output: outputPath,
-        }),
-      ).rejects.toThrow(/disk full/i);
-
-      await expect(fs.access(outputPath)).rejects.toThrow();
-      const remaining = await fs.readdir(archiveDir);
-      expect(remaining).toEqual([]);
-    } finally {
-      await fs.rm(archiveDir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not overwrite an archive created after readiness checks complete", async () => {
-    const stateDir = path.join(tempHome.home, ".openclaw");
-    const archiveDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-backup-race-"));
-    const realLink = fs.link.bind(fs);
-    const linkSpy = vi.spyOn(fs, "link");
-    try {
-      await fs.writeFile(path.join(stateDir, "openclaw.json"), JSON.stringify({}), "utf8");
-      await fs.writeFile(path.join(stateDir, "state.txt"), "state\n", "utf8");
-
-      tarCreateMock.mockImplementationOnce(async ({ file }: { file: string }) => {
-        await fs.writeFile(file, "archive-bytes", "utf8");
-      });
-      linkSpy.mockImplementationOnce(async (existingPath, newPath) => {
-        await fs.writeFile(newPath, "concurrent-archive", "utf8");
-        return await realLink(existingPath, newPath);
-      });
-
-      const runtime = {
-        log: vi.fn(),
-        error: vi.fn(),
-        exit: vi.fn(),
-      };
-      const outputPath = path.join(archiveDir, "backup.tar.gz");
-
-      await expect(
-        backupCreateCommand(runtime, {
-          output: outputPath,
-        }),
-      ).rejects.toThrow(/refusing to overwrite existing backup archive/i);
-
-      expect(await fs.readFile(outputPath, "utf8")).toBe("concurrent-archive");
-    } finally {
-      linkSpy.mockRestore();
-      await fs.rm(archiveDir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to exclusive copy when hard-link publication is unsupported", async () => {
-    const stateDir = path.join(tempHome.home, ".openclaw");
-    const archiveDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-backup-copy-fallback-"));
-    const linkSpy = vi.spyOn(fs, "link");
-    try {
-      await fs.writeFile(path.join(stateDir, "openclaw.json"), JSON.stringify({}), "utf8");
-      await fs.writeFile(path.join(stateDir, "state.txt"), "state\n", "utf8");
-
-      tarCreateMock.mockImplementationOnce(async ({ file }: { file: string }) => {
-        await fs.writeFile(file, "archive-bytes", "utf8");
-      });
-      linkSpy.mockRejectedValueOnce(
-        Object.assign(new Error("hard links not supported"), { code: "EOPNOTSUPP" }),
+      await expect(backupCreateCommand(runtime, { output: outputPath })).rejects.toThrow(
+        /disk full/i,
       );
 
-      const runtime = {
-        log: vi.fn(),
-        error: vi.fn(),
-        exit: vi.fn(),
-      };
-      const outputPath = path.join(archiveDir, "backup.tar.gz");
+      await expect(fs.access(outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.readdir(archiveDir)).resolves.toStrictEqual([]);
+    }),
+  );
 
-      const result = await backupCreateCommand(runtime, {
-        output: outputPath,
+  it(
+    "cleans intermediate retry archives after a later attempt succeeds",
+    archiveCase(async () => {
+      const volatilePath = path.join(home, ".openclaw", "logs", "gateway.log");
+      await fs.mkdir(path.dirname(volatilePath), { recursive: true });
+      await fs.writeFile(volatilePath, "volatile log\n", "utf8");
+      const originalUnlinkSync = fsSync.unlinkSync.bind(fsSync);
+      let blockedPartialPath: string | undefined;
+      let blockedPartialCleanupAttempts = 0;
+      vi.spyOn(fsSync, "unlinkSync").mockImplementation((target) => {
+        const targetPath = path.resolve(String(target));
+        if (!blockedPartialPath && targetPath.endsWith("archive.tar.gz.tmp")) {
+          blockedPartialPath = targetPath;
+        }
+        if (targetPath === blockedPartialPath) {
+          blockedPartialCleanupAttempts += 1;
+          if (blockedPartialCleanupAttempts === 1) {
+            throw Object.assign(new Error("busy"), { code: "EBUSY" });
+          }
+        }
+        return originalUnlinkSync(target);
+      });
+      let tarAttempt = 0;
+      backupWalkMock.mockImplementation((options: { skip: (entryPath: string) => boolean }) => {
+        tarAttempt += 1;
+        return createMockTarStream({
+          beforeRead: () => {
+            expect(options.skip(volatilePath)).toBe(true);
+          },
+          contents: `archive-attempt-${tarAttempt}`,
+          ...(tarAttempt < 3
+            ? {
+                error: Object.assign(new Error("encountered unexpected EOF"), {
+                  code: "EOF",
+                  path: path.join(home, ".openclaw", "state.txt"),
+                }),
+              }
+            : {}),
+        });
       });
 
-      expect(result.archivePath).toBe(outputPath);
-      expect(await fs.readFile(outputPath, "utf8")).toBe("archive-bytes");
-    } finally {
-      linkSpy.mockRestore();
-      await fs.rm(archiveDir, { recursive: true, force: true });
-    }
-  });
+      const result = await backupCreateCommand(runtime, { output: outputPath });
+
+      expect(result).toMatchObject({ archivePath: outputPath, skippedVolatileCount: 1 });
+      expect(sleepMock.mock.calls).toStrictEqual([[10_000], [20_000]]);
+      expect(blockedPartialCleanupAttempts).toBeGreaterThanOrEqual(2);
+      expect((await fs.readdir(archiveDir)).toSorted()).toStrictEqual([path.basename(outputPath)]);
+    }),
+  );
+
+  it(
+    "does not overwrite an archive created after readiness checks complete",
+    archiveCase(async () => {
+      const publish = directoryDurability.publishFileExclusive;
+      const publicationSpy = vi.spyOn(directoryDurability, "publishFileExclusive");
+      backupWalkMock.mockReturnValueOnce(createMockTarStream());
+      publicationSpy.mockImplementationOnce(async (options) => {
+        await fs.writeFile(options.targetPath, "concurrent-archive", {
+          encoding: "utf8",
+          flag: "wx",
+        });
+        return await publish(options);
+      });
+
+      await expect(backupCreateCommand(runtime, { output: outputPath })).rejects.toThrow(
+        /refusing to overwrite existing backup archive/i,
+      );
+
+      expect(await fs.readFile(outputPath, "utf8")).toBe("concurrent-archive");
+    }),
+  );
 });

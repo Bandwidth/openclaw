@@ -1,48 +1,122 @@
-import { type IncomingMessage, type ServerResponse } from "node:http";
+// Mattermost tests cover interactions plugin behavior.
+import { createHmac } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createMockIncomingRequest,
+  createMockServerResponse,
+  postRawWebhook,
+} from "openclaw/plugin-sdk/test-env";
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { createPluginRuntimeMock } from "../../../../test/helpers/plugins/plugin-runtime-mock.js";
+import { listenOnLoopback } from "../../../test-support/hanging-loopback-server.js";
+import { buildButtonAttachments } from "../../api.js";
+import type { PluginRuntime } from "../../runtime-api.js";
 import { setMattermostRuntime } from "../runtime.js";
 import { resolveMattermostAccount } from "./accounts.js";
 import type { MattermostClient, MattermostPost } from "./client.js";
 import {
-  buildButtonAttachments,
+  buildButtonProps,
   computeInteractionCallbackUrl,
   createMattermostInteractionHandler,
-  generateInteractionToken,
-  getInteractionCallbackUrl,
-  getInteractionSecret,
-  resolveInteractionCallbackPath,
   resolveInteractionCallbackUrl,
   setInteractionCallbackUrl,
   setInteractionSecret,
-  verifyInteractionToken,
 } from "./interactions.js";
+
+type ButtonAction = {
+  id: string;
+  type: "button";
+  name: string;
+  style?: "default" | "primary" | "danger";
+  integration: { url: string; context: Record<string, unknown> };
+};
+type ButtonAttachment = { text: string; actions?: ButtonAction[] };
+type ButtonAttachments = ButtonAttachment[];
+type ButtonPropsInput = {
+  callbackUrl: string;
+  accountId?: string;
+  buttons: Array<{
+    id: string;
+    name: string;
+    style?: "default" | "primary" | "danger";
+    context?: Record<string, unknown>;
+  }>;
+  text?: string;
+};
+
+function buildButtonAttachmentsForTest(params: ButtonPropsInput): ButtonAttachments {
+  const signedChannelId = params.buttons[0]?.context?.["__openclaw_channel_id"];
+  const props = buildButtonProps({
+    ...params,
+    accountId: params.accountId ?? "default",
+    channelId: typeof signedChannelId === "string" ? signedChannelId : "test-channel",
+  });
+  const attachments = props?.attachments;
+  if (!Array.isArray(attachments)) {
+    throw new Error("Expected button attachments");
+  }
+  return attachments as ButtonAttachments;
+}
+
+function requireFirstAttachment(attachments: ButtonAttachments): ButtonAttachment {
+  const [attachment] = attachments;
+  if (!attachment) {
+    throw new Error("Expected button attachment fixture");
+  }
+  return attachment;
+}
+
+function requireActions(attachments: ButtonAttachments): ButtonAction[] {
+  const attachment = requireFirstAttachment(attachments);
+  if (!attachment.actions) {
+    throw new Error("Expected button attachment fixture actions");
+  }
+  return attachment.actions;
+}
+
+function requireAction(attachments: ButtonAttachments, index = 0): ButtonAction {
+  const action = requireActions(attachments).at(index);
+  if (!action) {
+    throw new Error(`Expected button attachment action at index ${index}`);
+  }
+  return action;
+}
+
+function generateInteractionToken(context: Record<string, unknown>, accountId?: string): string {
+  const actionId = typeof context.action_id === "string" ? context.action_id : "test";
+  const attachments = buildButtonAttachmentsForTest({
+    callbackUrl: "https://gateway.example.com/mattermost/interactions/test",
+    accountId,
+    buttons: [{ id: actionId, name: "Test", context }],
+  });
+  return String(requireAction(attachments).integration.context["_token"]);
+}
+
+function verifyInteractionToken(
+  context: Record<string, unknown>,
+  token: string,
+  accountId?: string,
+): boolean {
+  return generateInteractionToken(context, accountId) === token;
+}
 
 // ── HMAC token management ────────────────────────────────────────────
 
 describe("setInteractionSecret / getInteractionSecret", () => {
   beforeEach(() => {
-    setInteractionSecret("test-bot-token");
+    setInteractionSecret("default", "test-bot-token");
   });
 
-  it("derives a deterministic secret from the bot token", () => {
-    setInteractionSecret("token-a");
-    const secretA = getInteractionSecret();
-    setInteractionSecret("token-a");
-    const secretA2 = getInteractionSecret();
-    expect(secretA).toBe(secretA2);
-  });
-
-  it("produces different secrets for different tokens", () => {
-    setInteractionSecret("token-a");
-    const secretA = getInteractionSecret();
-    setInteractionSecret("token-b");
-    const secretB = getInteractionSecret();
-    expect(secretA).not.toBe(secretB);
-  });
-
-  it("returns a hex string", () => {
-    expect(getInteractionSecret()).toMatch(/^[0-9a-f]+$/);
+  it("signs public account-free attachments with the sole registered account", () => {
+    const attachments = buildButtonAttachments({
+      callbackUrl: "https://gateway.example.com/mattermost/interactions/default",
+      buttons: [{ id: "probe", name: "Probe" }],
+    });
+    const secret = createHmac("sha256", "openclaw-mattermost-interactions")
+      .update("test-bot-token")
+      .digest("hex");
+    expect(attachments[0]?.actions?.[0]?.integration.context["_token"]).toBe(
+      createHmac("sha256", secret).update('{"action_id":"probe"}').digest("hex"),
+    );
   });
 });
 
@@ -50,91 +124,7 @@ describe("setInteractionSecret / getInteractionSecret", () => {
 
 describe("generateInteractionToken / verifyInteractionToken", () => {
   beforeEach(() => {
-    setInteractionSecret("test-bot-token");
-  });
-
-  it("generates a hex token", () => {
-    const token = generateInteractionToken({ action_id: "click" });
-    expect(token).toMatch(/^[0-9a-f]{64}$/);
-  });
-
-  it("verifies a valid token", () => {
-    const context = { action_id: "do_now", item_id: "123" };
-    const token = generateInteractionToken(context);
-    expect(verifyInteractionToken(context, token)).toBe(true);
-  });
-
-  it("rejects a tampered token", () => {
-    const context = { action_id: "do_now" };
-    const token = generateInteractionToken(context);
-    const tampered = token.replace(/.$/, token.endsWith("0") ? "1" : "0");
-    expect(verifyInteractionToken(context, tampered)).toBe(false);
-  });
-
-  it("rejects a token generated with different context", () => {
-    const token = generateInteractionToken({ action_id: "a" });
-    expect(verifyInteractionToken({ action_id: "b" }, token)).toBe(false);
-  });
-
-  it("rejects tokens with wrong length", () => {
-    const context = { action_id: "test" };
-    expect(verifyInteractionToken(context, "short")).toBe(false);
-  });
-
-  it("is deterministic for the same context", () => {
-    const context = { action_id: "test", x: 1 };
-    const t1 = generateInteractionToken(context);
-    const t2 = generateInteractionToken(context);
-    expect(t1).toBe(t2);
-  });
-
-  it("produces the same token regardless of key order", () => {
-    const contextA = { action_id: "do_now", tweet_id: "123", action: "do" };
-    const contextB = { action: "do", action_id: "do_now", tweet_id: "123" };
-    const contextC = { tweet_id: "123", action: "do", action_id: "do_now" };
-    const tokenA = generateInteractionToken(contextA);
-    const tokenB = generateInteractionToken(contextB);
-    const tokenC = generateInteractionToken(contextC);
-    expect(tokenA).toBe(tokenB);
-    expect(tokenB).toBe(tokenC);
-  });
-
-  it("verifies a token when Mattermost reorders context keys", () => {
-    // Simulate: token generated with keys in one order, verified with keys in another
-    // (Mattermost reorders context keys when storing/returning interactive message payloads)
-    const originalContext = { action_id: "bm_do", tweet_id: "999", action: "do" };
-    const token = generateInteractionToken(originalContext);
-
-    // Mattermost returns keys in alphabetical order (or any arbitrary order)
-    const reorderedContext = { action: "do", action_id: "bm_do", tweet_id: "999" };
-    expect(verifyInteractionToken(reorderedContext, token)).toBe(true);
-  });
-
-  it("verifies nested context regardless of nested key order", () => {
-    const originalContext = {
-      action_id: "nested",
-      payload: {
-        model: "gpt-5",
-        meta: {
-          provider: "openai",
-          page: 2,
-        },
-      },
-    };
-    const token = generateInteractionToken(originalContext);
-
-    const reorderedContext = {
-      payload: {
-        meta: {
-          page: 2,
-          provider: "openai",
-        },
-        model: "gpt-5",
-      },
-      action_id: "nested",
-    };
-
-    expect(verifyInteractionToken(reorderedContext, token)).toBe(true);
+    setInteractionSecret("default", "test-bot-token");
   });
 
   it("rejects nested context tampering", () => {
@@ -168,21 +158,6 @@ describe("generateInteractionToken / verifyInteractionToken", () => {
   });
 });
 
-// ── Callback URL registry ────────────────────────────────────────────
-
-describe("callback URL registry", () => {
-  it("stores and retrieves callback URLs", () => {
-    setInteractionCallbackUrl("acct1", "http://localhost:18789/mattermost/interactions/acct1");
-    expect(getInteractionCallbackUrl("acct1")).toBe(
-      "http://localhost:18789/mattermost/interactions/acct1",
-    );
-  });
-
-  it("returns undefined for unknown account", () => {
-    expect(getInteractionCallbackUrl("nonexistent-account-id")).toBeUndefined();
-  });
-});
-
 describe("resolveInteractionCallbackUrl", () => {
   afterEach(() => {
     for (const accountId of ["cached", "default", "acct", "myaccount"]) {
@@ -201,32 +176,6 @@ describe("resolveInteractionCallbackUrl", () => {
       gateway: { port: 9999, customBindHost: "gateway.internal" },
     });
     expect(url).toBe("http://gateway.internal:9999/mattermost/interactions/acct");
-  });
-
-  it("uses interactions.callbackBaseUrl when configured", () => {
-    const url = resolveInteractionCallbackUrl("default", {
-      channels: {
-        mattermost: {
-          interactions: {
-            callbackBaseUrl: "https://gateway.example.com/openclaw",
-          },
-        },
-      },
-    });
-    expect(url).toBe("https://gateway.example.com/openclaw/mattermost/interactions/default");
-  });
-
-  it("trims trailing slashes from callbackBaseUrl", () => {
-    const url = resolveInteractionCallbackUrl("acct", {
-      channels: {
-        mattermost: {
-          interactions: {
-            callbackBaseUrl: "https://gateway.example.com/root///",
-          },
-        },
-      },
-    });
-    expect(url).toBe("https://gateway.example.com/root/mattermost/interactions/acct");
   });
 
   it("uses merged per-account interactions.callbackBaseUrl", () => {
@@ -249,20 +198,12 @@ describe("resolveInteractionCallbackUrl", () => {
     const account = resolveMattermostAccount({
       cfg,
       accountId: "acct",
-      allowUnresolvedSecretRef: true,
     });
     const url = resolveInteractionCallbackUrl(account.accountId, {
       gateway: cfg.gateway,
       interactions: account.config.interactions,
     });
     expect(url).toBe("https://gateway.example.com/root/mattermost/interactions/acct");
-  });
-
-  it("falls back to gateway.customBindHost when configured", () => {
-    const url = resolveInteractionCallbackUrl("default", {
-      gateway: { port: 9999, customBindHost: "gateway.internal" },
-    });
-    expect(url).toBe("http://gateway.internal:9999/mattermost/interactions/default");
   });
 
   it("falls back to localhost when customBindHost is a wildcard bind address", () => {
@@ -278,159 +219,39 @@ describe("resolveInteractionCallbackUrl", () => {
     });
     expect(url).toBe("http://[::1]:9999/mattermost/interactions/acct");
   });
-
-  it("uses default port 18789 when no config provided", () => {
-    const url = resolveInteractionCallbackUrl("myaccount");
-    expect(url).toBe("http://localhost:18789/mattermost/interactions/myaccount");
-  });
 });
 
-describe("resolveInteractionCallbackPath", () => {
-  it("builds the per-account callback path", () => {
-    expect(resolveInteractionCallbackPath("acct")).toBe("/mattermost/interactions/acct");
-  });
-});
+// ── buildButtonProps attachments ────────────────────────────────────
 
-// ── buildButtonAttachments ───────────────────────────────────────────
-
-describe("buildButtonAttachments", () => {
+describe("buildButtonProps attachments", () => {
   beforeEach(() => {
-    setInteractionSecret("test-bot-token");
+    setInteractionSecret("default", "test-bot-token");
   });
 
-  it("returns an array with one attachment containing all buttons", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost:18789/mattermost/interactions/default",
-      buttons: [
-        { id: "btn1", name: "Click Me" },
-        { id: "btn2", name: "Skip", style: "danger" },
-      ],
-    });
+  it("keeps alphanumeric ids, gives other values a unique routable id and signs the original value", () => {
+    const values = [
+      "approve",
+      "::删掉说明和备注两条帖子，只留表",
+      "::Yes, do it!",
+      "::yes?",
+      "::yes!",
+    ];
+    const actions = requireActions(
+      buildButtonAttachmentsForTest({
+        callbackUrl: "http://localhost:18789/cb",
+        buttons: values.map((id) => ({ id, name: id, context: { callback_data: id } })),
+      }),
+    );
 
-    expect(result).toHaveLength(1);
-    expect(result[0].actions).toHaveLength(2);
-  });
-
-  it("sets type to 'button' on every action", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost:18789/cb",
-      buttons: [{ id: "a", name: "A" }],
-    });
-
-    expect(result[0].actions![0].type).toBe("button");
-  });
-
-  it("includes HMAC _token in integration context", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost:18789/cb",
-      buttons: [{ id: "test", name: "Test" }],
-    });
-
-    const action = result[0].actions![0];
-    expect(action.integration.context._token).toMatch(/^[0-9a-f]{64}$/);
-  });
-
-  it("includes sanitized action_id in integration context", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost:18789/cb",
-      buttons: [{ id: "my_action", name: "Do It" }],
-    });
-
-    const action = result[0].actions![0];
-    // sanitizeActionId strips hyphens and underscores (Mattermost routing bug #25747)
-    expect(action.integration.context.action_id).toBe("myaction");
-    expect(action.id).toBe("myaction");
-  });
-
-  it("merges custom context into integration context", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost:18789/cb",
-      buttons: [{ id: "btn", name: "Go", context: { tweet_id: "123", batch: true } }],
-    });
-
-    const ctx = result[0].actions![0].integration.context;
-    expect(ctx.tweet_id).toBe("123");
-    expect(ctx.batch).toBe(true);
-    expect(ctx.action_id).toBe("btn");
-    expect(ctx._token).toBeDefined();
-  });
-
-  it("passes callback URL to each button integration", () => {
-    const url = "http://localhost:18789/mattermost/interactions/default";
-    const result = buildButtonAttachments({
-      callbackUrl: url,
-      buttons: [
-        { id: "a", name: "A" },
-        { id: "b", name: "B" },
-      ],
-    });
-
-    for (const action of result[0].actions!) {
-      expect(action.integration.url).toBe(url);
+    const ids = actions.map((action) => action.id);
+    expect(ids[0]).toBe("approve");
+    for (const action of actions) {
+      expect(action.type).toBe("button");
+      expect(action.id).toMatch(/^[A-Za-z0-9]+$/);
     }
-  });
-
-  it("preserves button style", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost/cb",
-      buttons: [
-        { id: "ok", name: "OK", style: "primary" },
-        { id: "no", name: "No", style: "danger" },
-      ],
-    });
-
-    expect(result[0].actions![0].style).toBe("primary");
-    expect(result[0].actions![1].style).toBe("danger");
-  });
-
-  it("uses provided text for the attachment", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost/cb",
-      buttons: [{ id: "x", name: "X" }],
-      text: "Choose an action:",
-    });
-
-    expect(result[0].text).toBe("Choose an action:");
-  });
-
-  it("defaults to empty string text when not provided", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost/cb",
-      buttons: [{ id: "x", name: "X" }],
-    });
-
-    expect(result[0].text).toBe("");
-  });
-
-  it("generates verifiable tokens", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost/cb",
-      buttons: [{ id: "verify_me", name: "V", context: { extra: "data" } }],
-    });
-
-    const ctx = result[0].actions![0].integration.context;
-    const token = ctx._token as string;
-    const { _token, ...contextWithoutToken } = ctx;
-    expect(verifyInteractionToken(contextWithoutToken, token)).toBe(true);
-  });
-
-  it("generates tokens that verify even when Mattermost reorders context keys", () => {
-    const result = buildButtonAttachments({
-      callbackUrl: "http://localhost/cb",
-      buttons: [{ id: "do_action", name: "Do", context: { tweet_id: "42", category: "ai" } }],
-    });
-
-    const ctx = result[0].actions![0].integration.context;
-    const token = ctx._token as string;
-
-    // Simulate Mattermost returning context with keys in a different order
-    const reordered: Record<string, unknown> = {};
-    const keys = Object.keys(ctx).filter((k) => k !== "_token");
-    // Reverse the key order to simulate reordering
-    for (const key of keys.reverse()) {
-      reordered[key] = ctx[key];
-    }
-    expect(verifyInteractionToken(reordered, token)).toBe(true);
+    expect(new Set(ids).size).toBe(values.length);
+    expect(actions.map((action) => action.integration.context.action_id)).toEqual(ids);
+    expect(actions.map((action) => action.integration.context.callback_data)).toEqual(values);
   });
 });
 
@@ -441,13 +262,11 @@ describe("createMattermostInteractionHandler", () => {
       options: { sessionKey?: string | null; sessionId?: string | null; userId?: string | null },
     ) => boolean = () => true,
   ) {
-    setMattermostRuntime(
-      createPluginRuntimeMock({
-        system: {
-          enqueueSystemEvent,
-        },
-      }),
-    );
+    setMattermostRuntime({
+      system: {
+        enqueueSystemEvent,
+      },
+    } as unknown as PluginRuntime);
   }
 
   function createMattermostClientMock(
@@ -473,62 +292,28 @@ describe("createMattermostInteractionHandler", () => {
     remoteAddress?: string;
     headers?: Record<string, string>;
   }): IncomingMessage {
-    const body = params.body === undefined ? "" : JSON.stringify(params.body);
-    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-
-    const req = {
-      method: params.method ?? "POST",
-      headers: params.headers ?? {},
-      socket: { remoteAddress: params.remoteAddress ?? "203.0.113.10" },
-      on(event: string, handler: (...args: unknown[]) => void) {
-        const existing = listeners.get(event) ?? [];
-        existing.push(handler);
-        listeners.set(event, existing);
-        return this;
-      },
-    } as IncomingMessage & { emitTest: (event: string, ...args: unknown[]) => void };
-
-    req.emitTest = (event: string, ...args: unknown[]) => {
-      const handlers = listeners.get(event) ?? [];
-      for (const handler of handlers) {
-        handler(...args);
-      }
-    };
-
-    queueMicrotask(() => {
-      if (body) {
-        req.emitTest("data", Buffer.from(body));
-      }
-      req.emitTest("end");
+    const body =
+      params.body === undefined
+        ? ""
+        : typeof params.body === "string"
+          ? params.body
+          : JSON.stringify(params.body);
+    const req = createMockIncomingRequest(body ? [body] : []);
+    req.method = params.method ?? "POST";
+    req.headers = params.headers ?? {};
+    Object.defineProperty(req.socket, "remoteAddress", {
+      value: params.remoteAddress ?? "203.0.113.10",
     });
 
     return req;
   }
 
-  function createRes(): ServerResponse & { headers: Record<string, string>; body: string } {
-    const res = {
-      statusCode: 200,
-      headers: {},
-      body: "",
-      setHeader(name: string, value: string | number | readonly string[]) {
-        res.headers[name] = Array.isArray(value) ? value.join(",") : String(value);
-        return res;
-      },
-      end(
-        chunk?: string | Buffer | Uint8Array,
-        _encoding?: BufferEncoding | (() => void),
-        cb?: () => void,
-      ) {
-        res.body = chunk ? String(chunk) : "";
-        cb?.();
-        return res;
-      },
-    } as ServerResponse & { headers: Record<string, string>; body: string };
-    return res;
-  }
-
   function createActionContext(actionId = "approve", channelId = "chan-1") {
-    const context = { action_id: actionId, __openclaw_channel_id: channelId };
+    const context = {
+      action_id: actionId,
+      __openclaw_channel_id: channelId,
+      callback_data: "::approve",
+    };
     return { context, token: generateInteractionToken(context, "acct") };
   }
 
@@ -562,13 +347,13 @@ describe("createMattermostInteractionHandler", () => {
       headers: params.headers,
       body: params.body,
     });
-    const res = createRes();
+    const res = createMockServerResponse();
     await handler(req, res);
     return res;
   }
 
   function expectForbiddenResponse(
-    res: ServerResponse & { body: string },
+    res: ServerResponse & { body?: string },
     expectedMessage: string,
   ) {
     expect(res.statusCode).toBe(403);
@@ -576,7 +361,7 @@ describe("createMattermostInteractionHandler", () => {
   }
 
   function expectSuccessfulApprovalUpdate(
-    res: ServerResponse & { body: string },
+    res: ServerResponse & { body?: string },
     requestLog?: Array<{ path: string; method?: string }>,
   ) {
     expect(res.statusCode).toBe(200);
@@ -584,7 +369,7 @@ describe("createMattermostInteractionHandler", () => {
     if (requestLog) {
       expect(requestLog).toEqual([
         { path: "/posts/post-1", method: undefined },
-        { path: "/posts/post-1", method: "PUT" },
+        { path: "/posts/post-1/patch", method: "PUT" },
       ]);
     }
   }
@@ -618,7 +403,6 @@ describe("createMattermostInteractionHandler", () => {
   function createUnusedInteractionHandler() {
     return createMattermostInteractionHandler({
       client: createMattermostClientMock(async () => ({ message: "unused" })),
-      botUserId: "bot",
       accountId: "acct",
     });
   }
@@ -640,7 +424,6 @@ describe("createMattermostInteractionHandler", () => {
         }
         return createActionPost({ actionName: params?.actionName });
       }),
-      botUserId: "bot",
       accountId: "acct",
       allowedSourceIps: params?.allowedSourceIps,
       trustedProxies: params?.trustedProxies,
@@ -660,7 +443,6 @@ describe("createMattermostInteractionHandler", () => {
       client: createMattermostClientMock(async () =>
         createActionPost({ actionId, actionName: actionId }),
       ),
-      botUserId: "bot",
       accountId: "acct",
     });
 
@@ -669,25 +451,35 @@ describe("createMattermostInteractionHandler", () => {
     });
   }
 
-  it("accepts callback requests from an allowlisted source IP", async () => {
-    const { res, requestLog } = await runApproveInteraction({
-      allowedSourceIps: ["198.51.100.8"],
-      remoteAddress: "198.51.100.8",
+  it("rejects a null callback body with a stable parser error", async () => {
+    const log = vi.fn();
+    const handler = createMattermostInteractionHandler({
+      client: createMattermostClientMock(async () => {
+        throw new Error("unexpected client request");
+      }),
+      accountId: "acct",
+      log,
     });
 
-    expectSuccessfulApprovalUpdate(res, requestLog);
+    const res = await runHandler(handler, { body: "null" });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toBe(JSON.stringify({ error: "Invalid request body" }));
+    expect(log).toHaveBeenCalledWith(
+      "mattermost interaction: failed to parse body: Error: Mattermost interaction body was malformed JSON",
+    );
   });
 
   it("accepts forwarded Mattermost source IPs from a trusted proxy", async () => {
-    const { res } = await runApproveInteraction({
+    const { res, requestLog } = await runApproveInteraction({
+      actionName: "approve",
       allowedSourceIps: ["198.51.100.8"],
       trustedProxies: ["127.0.0.1"],
       remoteAddress: "127.0.0.1",
       headers: { "x-forwarded-for": "198.51.100.8" },
     });
 
-    expect(res.statusCode).toBe(200);
-    expect(res.body).toBe("{}");
+    expectSuccessfulApprovalUpdate(res, requestLog);
   });
 
   it("rejects callback requests from non-allowlisted source IPs", async () => {
@@ -696,7 +488,6 @@ describe("createMattermostInteractionHandler", () => {
       client: createMattermostClientMock(async () => {
         throw new Error("should not fetch post for rejected origins");
       }),
-      botUserId: "bot",
       accountId: "acct",
       allowedSourceIps: ["127.0.0.1"],
     });
@@ -736,7 +527,6 @@ describe("createMattermostInteractionHandler", () => {
     const { context, token } = createActionContext();
     const handler = createMattermostInteractionHandler({
       client: createMattermostClientMock(async () => createActionPost({ channelId: "chan-9" })),
-      botUserId: "bot",
       accountId: "acct",
     });
 
@@ -753,14 +543,6 @@ describe("createMattermostInteractionHandler", () => {
     expect(res.body).toContain("Unknown action");
   });
 
-  it("accepts actions when the button name matches the action id", async () => {
-    const { res, requestLog } = await runApproveInteraction({
-      actionName: "approve",
-    });
-
-    expectSuccessfulApprovalUpdate(res, requestLog);
-  });
-
   it("blocks button dispatch when the sender is not allowed for the action", async () => {
     const { context, token } = createActionContext();
     const dispatchButtonClick = vi.fn();
@@ -769,7 +551,6 @@ describe("createMattermostInteractionHandler", () => {
       client: createMattermostClientMock(async (_path: string, init?: { method?: string }) =>
         init?.method === "PUT" ? { id: "post-1" } : createActionPost(),
       ),
-      botUserId: "bot",
       accountId: "acct",
       authorizeButtonClick: async () => ({
         ok: false,
@@ -791,20 +572,17 @@ describe("createMattermostInteractionHandler", () => {
     expect(dispatchButtonClick).not.toHaveBeenCalled();
   });
 
-  it("forwards fetched post threading metadata to session and button callbacks", async () => {
+  it("delivers a click to the agent exactly once, with the fetched post", async () => {
     const enqueueSystemEvent = vi.fn();
     setInteractionRuntime(enqueueSystemEvent);
     const { context, token } = createActionContext();
-    const resolveSessionKey = vi.fn().mockResolvedValue("session:thread:root-9");
     const dispatchButtonClick = vi.fn();
     const fetchedPost = createActionPost({ rootId: "root-9" });
     const handler = createMattermostInteractionHandler({
       client: createMattermostClientMock(async (_path: string, init?: { method?: string }) =>
         init?.method === "PUT" ? { id: "post-1" } : fetchedPost,
       ),
-      botUserId: "bot",
       accountId: "acct",
-      resolveSessionKey,
       dispatchButtonClick,
     });
 
@@ -812,23 +590,17 @@ describe("createMattermostInteractionHandler", () => {
       body: createInteractionBody({ context, token, userName: "alice" }),
     });
     expect(res.statusCode).toBe(200);
-    expect(resolveSessionKey).toHaveBeenCalledWith({
+    expect(enqueueSystemEvent).not.toHaveBeenCalled();
+    expect(dispatchButtonClick).toHaveBeenCalledExactlyOnceWith({
       channelId: "chan-1",
       userId: "user-1",
+      userName: "alice",
+      actionId: "approve",
+      actionName: "Approve",
+      callbackData: "::approve",
+      postId: "post-1",
       post: fetchedPost,
     });
-    expect(enqueueSystemEvent).toHaveBeenCalledWith(
-      expect.stringContaining('Mattermost button click: action="approve"'),
-      expect.objectContaining({ sessionKey: "session:thread:root-9" }),
-    );
-    expect(dispatchButtonClick).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channelId: "chan-1",
-        userId: "user-1",
-        postId: "post-1",
-        post: fetchedPost,
-      }),
-    );
   });
 
   it("lets a custom interaction handler short-circuit generic completion updates", async () => {
@@ -838,28 +610,27 @@ describe("createMattermostInteractionHandler", () => {
       ephemeral_text: "Only the original requester can use this picker.",
     });
     const dispatchButtonClick = vi.fn();
+    const originalPost = createActionPost({
+      actionId: "mdlprov",
+      actionName: "Browse providers",
+    });
     const handler = createMattermostInteractionHandler({
       client: createMattermostClientMock(async (path: string, init?: { method?: string }) => {
         requestLog.push({ path, method: init?.method });
-        return createActionPost({
-          actionId: "mdlprov",
-          actionName: "Browse providers",
-        });
+        return originalPost;
       }),
-      botUserId: "bot",
       accountId: "acct",
       handleInteraction,
       dispatchButtonClick,
     });
-
-    const res = await runHandler(handler, {
-      body: createInteractionBody({
-        context,
-        token,
-        userId: "user-2",
-        userName: "alice",
-      }),
+    const body = createInteractionBody({
+      context,
+      token,
+      userId: "user-2",
+      userName: "alice",
     });
+
+    const res = await runHandler(handler, { body });
 
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe(
@@ -868,15 +639,51 @@ describe("createMattermostInteractionHandler", () => {
       }),
     );
     expect(requestLog).toEqual([{ path: "/posts/post-1", method: undefined }]);
-    expect(handleInteraction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        actionId: "mdlprov",
-        actionName: "Browse providers",
-        originalMessage: "Choose",
-        post: expect.objectContaining({ id: "post-1" }),
-        userName: "alice",
-      }),
-    );
+    expect(handleInteraction).toHaveBeenCalledWith({
+      payload: body,
+      userName: "alice",
+      actionId: "mdlprov",
+      actionName: "Browse providers",
+      originalMessage: "Choose",
+      context,
+      post: originalPost,
+    });
     expect(dispatchButtonClick).not.toHaveBeenCalled();
+  });
+});
+
+describe("createMattermostInteractionHandler body limits", () => {
+  // The 10s read deadline makes the sibling 408 case too slow to drive here; slash-http
+  // and Synology Chat cover that half of the same branch.
+  it("delivers 413 for an over-limit callback body and then closes the connection", async () => {
+    const handleInteraction = vi.fn();
+    const handler = createMattermostInteractionHandler({
+      client: {} as MattermostClient,
+      accountId: "acct",
+      handleInteraction,
+    });
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    try {
+      const port = await listenOnLoopback(server);
+
+      // Declared and sent in one write: the shape whose rejection used to race the flush.
+      const result = await postRawWebhook({
+        url: `http://127.0.0.1:${port}/mattermost/interactions`,
+        body: "x".repeat(64 * 1024 + 1),
+        headers: { "content-type": "application/json" },
+      });
+
+      expect(result.statusLine).toBe("HTTP/1.1 413 Payload Too Large");
+      expect(JSON.parse(result.body)).toEqual({ error: "Payload too large" });
+      expect(result.closedByServer).toBe(true);
+      expect(handleInteraction).not.toHaveBeenCalled();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
   });
 });

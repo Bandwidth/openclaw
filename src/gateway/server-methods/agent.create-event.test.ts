@@ -1,44 +1,152 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { testState, writeSessionStore } from "../test-helpers.js";
-import { agentHandlers } from "./agent.js";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PreparedModelRuntimePublicationSupersededError } from "../../agents/prepared-model-runtime.errors.js";
+import { acquireAgentRunPreparedModelRuntime } from "../../agents/prepared-model-runtime.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import { rpcSourceTesting } from "../../sessions/session-lifecycle-admission.test-support.js";
+import { trackAsyncWork } from "../../shared/async-work-scope.js";
+import { useSessionStoreTempDirs } from "../../test-utils/session-state-cleanup.js";
+import {
+  forgetActiveSessionForShutdown,
+  listActiveSessionsForShutdown,
+} from "../active-sessions-shutdown-tracker.js";
+import * as agentHandlerHelpers from "../agent-turn/agent-handler-helpers.js";
+import * as sessionProject from "./session-create-project.js";
 
-describe("agent handler session create events", () => {
-  let tempDir: string;
-  let storePath: string;
+const configMocks = vi.hoisted(() => ({
+  storePath: "",
+  workspaceDir: "",
+  getRuntimeConfig: () => ({
+    agents: {
+      defaults: {
+        model: { primary: "anthropic/claude-opus-4-6" },
+        workspace: configMocks.workspaceDir,
+      },
+    },
+    session: { mainKey: "main", store: configMocks.storePath },
+  }),
+}));
 
-  beforeEach(async () => {
-    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-agent-create-event-"));
-    storePath = path.join(tempDir, "sessions.json");
-    testState.sessionStorePath = storePath;
-    await writeSessionStore({ entries: {} });
-  });
+const agentCommandFromIngress = vi.hoisted(() => vi.fn(async () => ({ ok: true })));
+const preparedRuntimeMocks = vi.hoisted(() => ({
+  captured: vi.fn(),
+  acquired: vi.fn(),
+  releaseDispatch: vi.fn(async () => {}),
+  releaseSelected: vi.fn(async () => {}),
+}));
 
-  afterEach(async () => {
-    await fs.rm(tempDir, { recursive: true, force: true });
-    vi.restoreAllMocks();
-  });
+// mock-isolation: Exercise ingress admission without executing agent commands.
+vi.mock("../../commands/agent.js", () => ({
+  agentCommandFromGatewayIngress: agentCommandFromIngress,
+  agentCommandFromIngress,
+}));
 
-  it("emits sessions.changed with reason create for new agent sessions", async () => {
+vi.mock("../../agents/prepared-model-runtime.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../agents/prepared-model-runtime.js")>();
+  const { getPreparedModelRuntimeBorrowedSnapshot } =
+    await import("../../agents/prepared-model-runtime-generation-scope.js");
+  return {
+    ...actual,
+    acquireAgentRunPreparedModelRuntime: vi.fn(async (input, options) => {
+      preparedRuntimeMocks.acquired(
+        getPreparedModelRuntimeBorrowedSnapshot(options.pluginGeneration),
+        preparedRuntimeMocks.releaseDispatch.mock.calls.length,
+      );
+      return {
+        run: <T>(run: () => T): T => run(),
+        [Symbol.asyncDispose]: preparedRuntimeMocks.releaseSelected,
+        snapshot: input,
+        pluginGeneration: options.pluginGeneration,
+      };
+    }),
+    async loadPublishedGatewayReplyDispatchRuntime({
+      agentId,
+      onRuntimeLease,
+    }: {
+      agentId: string;
+      onRuntimeLease?: (lease: unknown) => void;
+    }) {
+      const runtime = {
+        agentId,
+        agentDir: configMocks.workspaceDir,
+        config: configMocks.getRuntimeConfig(),
+        pluginGeneration: { pluginMetadataSnapshot: {}, remoteCatalog: null },
+        workspaceDir: configMocks.workspaceDir,
+      };
+      const snapshot = {
+        ...runtime,
+        metadataSnapshot: runtime.pluginGeneration.pluginMetadataSnapshot,
+      };
+      preparedRuntimeMocks.captured(snapshot);
+      onRuntimeLease?.({
+        snapshot,
+        pluginGeneration: runtime.pluginGeneration,
+        run: <T>(run: () => T): T => run(),
+        [Symbol.asyncDispose]: preparedRuntimeMocks.releaseDispatch,
+      });
+      return runtime;
+    },
+  };
+});
+
+// mock-isolation: The ingress fixture does not need the process runtime singleton.
+vi.mock("../../runtime.js", () => ({ defaultRuntime: {} }));
+
+import { agentRunHandler } from "./agent-run-handler.js";
+
+const sessionDirs = useSessionStoreTempDirs(afterAll, "openclaw-agent-create-event-");
+
+beforeEach(async () => {
+  configMocks.workspaceDir = sessionDirs.make();
+  configMocks.storePath = path.join(configMocks.workspaceDir, "sessions.json");
+  setRuntimeConfigSnapshot(configMocks.getRuntimeConfig());
+  agentCommandFromIngress.mockClear();
+  Object.values(preparedRuntimeMocks).forEach((mock) => mock.mockClear());
+  await fs.writeFile(configMocks.storePath, "{}\n", "utf8");
+});
+
+afterEach(() => {
+  clearRuntimeConfigSnapshot();
+  for (const entry of listActiveSessionsForShutdown()) {
+    forgetActiveSessionForShutdown(entry.sessionId);
+  }
+  vi.restoreAllMocks();
+});
+
+it.each(["immediate", "deferred workspace", "superseded catalog"] as const)(
+  "settles runtime custody with %s preparation",
+  async (preparation) => {
+    const caseId = preparation.replaceAll(" ", "-");
+    const sessionKey = `agent:main:subagent:create-test-${caseId}`;
+    const runId = `idem-agent-create-event-${caseId}`;
+    vi.spyOn(agentHandlerHelpers, "canPrepareAgentSessionWorktree").mockReturnValue(
+      preparation === "deferred workspace",
+    );
+    vi.spyOn(sessionProject, "prepareSessionWorkspaceForRun").mockResolvedValue(undefined);
+    if (preparation === "superseded catalog") {
+      vi.mocked(acquireAgentRunPreparedModelRuntime).mockRejectedValueOnce(
+        new PreparedModelRuntimePublicationSupersededError(),
+      );
+    }
     const broadcastToConnIds = vi.fn();
     const respond = vi.fn();
+    let execution: Promise<unknown> | undefined;
 
-    await agentHandlers.agent({
-      params: {
-        message: "hi",
-        sessionKey: "agent:main:subagent:create-test",
-        idempotencyKey: "idem-agent-create-event",
-      },
+    await agentRunHandler({
+      params: { message: "hi", sessionKey, idempotencyKey: runId },
       respond,
       context: {
+        trackExecution: (work: () => Promise<void>) => (execution = trackAsyncWork(work)),
         dedupe: new Map(),
         deps: {} as never,
         logGateway: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } as never,
-        chatAbortControllers: new Map(),
         addChatRun: vi.fn(),
         registerToolEventRecipient: vi.fn(),
+        getRuntimeConfig: configMocks.getRuntimeConfig,
         getSessionEventSubscriberConnIds: () => new Set(["conn-1"]),
         broadcastToConnIds,
       } as never,
@@ -47,23 +155,45 @@ describe("agent handler session create events", () => {
       req: { id: "req-agent-create-event" } as never,
     });
 
-    expect(respond).toHaveBeenCalledWith(
+    const responseCall = respond.mock.calls[0];
+    await execution;
+    expect(preparedRuntimeMocks.releaseDispatch).toHaveBeenCalledOnce();
+    expect(preparedRuntimeMocks.releaseSelected).toHaveBeenCalledTimes(
+      preparation === "superseded catalog" ? 0 : 1,
+    );
+    if (preparation === "superseded catalog") {
+      expect(responseCall?.[0]).toBe(false);
+      expect(responseCall?.[2]).toMatchObject({
+        code: "UNAVAILABLE",
+        message: "Model runtime changed before this turn started. Retry the request.",
+        retryable: true,
+        retryAfterMs: 0,
+      });
+      expect(execution).toBeUndefined();
+      expect(agentCommandFromIngress).not.toHaveBeenCalled();
+      expect(rpcSourceTesting.has(runId)).toBe(false);
+      return;
+    }
+    expect(responseCall).toEqual([
       true,
-      expect.objectContaining({
-        status: "accepted",
-        runId: "idem-agent-create-event",
-      }),
+      expect.objectContaining({ status: "accepted", runId }),
       undefined,
-      { runId: "idem-agent-create-event" },
+      expect.objectContaining({ runId }),
+    ]);
+    expect(preparedRuntimeMocks.acquired).toHaveBeenCalledExactlyOnceWith(
+      preparedRuntimeMocks.captured.mock.calls[0]?.[0],
+      0,
     );
-    expect(broadcastToConnIds).toHaveBeenCalledWith(
-      "sessions.changed",
-      expect.objectContaining({
-        sessionKey: "agent:main:subagent:create-test",
-        reason: "create",
-      }),
-      new Set(["conn-1"]),
-      { dropIfSlow: true },
+    await vi.waitFor(
+      () => {
+        expect(broadcastToConnIds.mock.calls[0]).toEqual([
+          "sessions.changed",
+          expect.objectContaining({ sessionKey, reason: "create" }),
+          new Set(["conn-1"]),
+          { agentId: "main", dropIfSlow: true, sessionEventSubscriptionKeys: [sessionKey] },
+        ]);
+      },
+      { timeout: 2_000, interval: 5 },
     );
-  });
-});
+  },
+);

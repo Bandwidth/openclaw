@@ -1,37 +1,41 @@
-import { EventEmitter } from "node:events";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { resetLogger, setLoggerOverride } from "openclaw/plugin-sdk/runtime-env";
+import { resetLogger, setLoggerOverride, success } from "openclaw/plugin-sdk/runtime-env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderQrPngBase64 } from "./qr-image.js";
+import { restoreCredsFromBackupIfNeeded } from "./auth-store.js";
+import { loginWeb } from "./login.js";
+import { createWaSocket, type waitForWaConnection } from "./session.js";
 
-vi.mock("./session.js", async () => {
-  const actual = await vi.importActual<typeof import("./session.js")>("./session.js");
-  const ev = new EventEmitter();
-  const sock = {
-    ev,
-    ws: { close: vi.fn() },
-    sendPresenceUpdate: vi.fn(),
-    sendMessage: vi.fn(),
-  };
-  return {
-    ...actual,
-    createWaSocket: vi.fn().mockResolvedValue(sock),
-    waitForWaConnection: vi.fn().mockResolvedValue(undefined),
-  };
-});
+const waiter = vi.fn<typeof waitForWaConnection>();
+vi.mock(import("./session.js"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  createWaSocket: vi.fn().mockResolvedValue({ ws: { close: vi.fn() } }),
+  waitForWaConnection: vi.fn().mockResolvedValue(undefined),
+  readWebAuthExistsForDecision: vi.fn(async () => ({
+    outcome: "stable" as const,
+    exists: true,
+  })),
+}));
 
-import type { waitForWaConnection } from "./session.js";
-let loginWeb: typeof import("./login.js").loginWeb;
-let createWaSocket: typeof import("./session.js").createWaSocket;
+vi.mock(import("./auth-store.js"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  restoreCredsFromBackupIfNeeded: vi.fn(async () => false),
+}));
+
+async function startGuardedLogin() {
+  const pending = loginWeb(false, waiter, undefined, undefined, {
+    beforeCredentialPersistence: async () => {},
+  });
+  for (let index = 0; index < 5; index += 1) {
+    await Promise.resolve();
+  }
+  expect(createWaSocket).toHaveBeenCalled();
+  return { pending, options: vi.mocked(createWaSocket).mock.calls.at(-1)?.[2] };
+}
 
 describe("web login", () => {
-  beforeEach(async () => {
-    vi.resetModules();
+  beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
-    ({ loginWeb } = await import("./login.js"));
-    ({ createWaSocket } = await import("./session.js"));
+    waiter.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -41,11 +45,7 @@ describe("web login", () => {
   });
 
   it("loginWeb waits for connection and closes", async () => {
-    const sock = await (
-      createWaSocket as unknown as () => Promise<{ ws: { close: () => void } }>
-    )();
-    const close = vi.spyOn(sock.ws, "close");
-    const waiter: typeof waitForWaConnection = vi.fn().mockResolvedValue(undefined);
+    const close = vi.spyOn((await createWaSocket(false, false)).ws, "close");
     await loginWeb(false, waiter);
     expect(close).not.toHaveBeenCalled();
 
@@ -55,21 +55,47 @@ describe("web login", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(close).toHaveBeenCalledTimes(1);
   });
-});
 
-describe("renderQrPngBase64", () => {
-  it("renders a PNG data payload", async () => {
-    const b64 = await renderQrPngBase64("openclaw");
-    const buf = Buffer.from(b64, "base64");
-    expect(buf.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+  it("prints a backup recovery success message when creds are restored from backup", async () => {
+    const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.mocked(restoreCredsFromBackupIfNeeded).mockResolvedValueOnce(true);
+
+    await loginWeb(false, waiter);
+
+    expect(consoleLog).toHaveBeenCalledWith(
+      success("✅ Recovered from creds.json.bak; web session ready."),
+    );
+    consoleLog.mockRestore();
   });
 
-  it("avoids dynamic require of qrcode-terminal vendor modules", async () => {
-    const sourcePath = resolve(process.cwd(), "src/media/qr-image.ts");
-    const source = await readFile(sourcePath, "utf-8");
-    expect(source).not.toContain("createRequire(");
-    expect(source).not.toContain('require("qrcode-terminal/vendor/QRCode")');
-    expect(source).toContain("qrcode-terminal/vendor/QRCode/index.js");
-    expect(source).toContain("qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel.js");
+  it("rejects a delayed credential write failure even when old auth is still readable", async () => {
+    const persistenceError = new Error("credential write failed");
+    waiter.mockImplementationOnce(() => new Promise<void>(() => {}));
+    const { pending, options } = await startGuardedLogin();
+    options?.onCredentialPersistenceError?.(persistenceError);
+    await expect(pending).rejects.toBe(persistenceError);
+  });
+
+  it("waits for Baileys post-open key persistence before reporting login success", async () => {
+    const keyRead = Promise.withResolvers<void>();
+    const keyWrite = Promise.withResolvers<void>();
+    const { pending, options } = await startGuardedLogin();
+    options?.onCredentialPersistenceTask?.(keyRead.promise);
+    void keyRead.promise.then(() => options?.onCredentialPersistenceTask?.(keyWrite.promise));
+    await vi.advanceTimersByTimeAsync(0);
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    keyRead.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    keyWrite.resolve();
+    await expect(pending).resolves.toBeUndefined();
   });
 });

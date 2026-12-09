@@ -1,177 +1,226 @@
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-const deliveryMocks = vi.hoisted(() => ({
-  deliverReplies: vi.fn(async () => ({ delivered: true })),
-}));
+import {
+  createTestRegistry,
+  resetPluginRuntimeStateForTest,
+  setActivePluginRegistry,
+} from "openclaw/plugin-sdk/channel-test-helpers";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { clearPluginCommands, registerPluginCommand } from "openclaw/plugin-sdk/plugin-runtime";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 let registerTelegramNativeCommands: typeof import("./bot-native-commands.js").registerTelegramNativeCommands;
-let clearPluginCommands: typeof import("../../../src/plugins/commands.js").clearPluginCommands;
-let registerPluginCommand: typeof import("../../../src/plugins/commands.js").registerPluginCommand;
-let createCommandBot: typeof import("./bot-native-commands.menu-test-support.js").createCommandBot;
-let createNativeCommandTestParams: typeof import("./bot-native-commands.menu-test-support.js").createNativeCommandTestParams;
-let createPrivateCommandContext: typeof import("./bot-native-commands.menu-test-support.js").createPrivateCommandContext;
-let waitForRegisteredCommands: typeof import("./bot-native-commands.menu-test-support.js").waitForRegisteredCommands;
+let menu: typeof import("./bot-native-commands.menu-test-support.js");
 
-function registerPairPluginCommand(params?: {
-  nativeNames?: { telegram?: string; discord?: string };
-}) {
-  expect(
-    registerPluginCommand("demo-plugin", {
-      name: "pair",
-      ...(params?.nativeNames ? { nativeNames: params.nativeNames } : {}),
-      description: "Pair device",
-      acceptsArgs: true,
-      requireAuth: false,
-      handler: async ({ args }) => ({ text: `paired:${args ?? ""}` }),
-    }),
-  ).toEqual({ ok: true });
+function installRegistry() {
+  resetPluginRuntimeStateForTest();
+  setActivePluginRegistry(
+    createTestRegistry([
+      {
+        pluginId: "telegram",
+        source: "test",
+        plugin: {
+          id: "telegram",
+          meta: {},
+          config: {},
+          commands: { nativeCommandsAutoEnabled: true },
+        },
+      },
+    ]),
+  );
 }
 
-async function registerPairMenu(params: {
-  bot: ReturnType<typeof createCommandBot>["bot"];
-  setMyCommands: ReturnType<typeof createCommandBot>["setMyCommands"];
-  nativeNames?: { telegram?: string; discord?: string };
-}) {
-  registerPairPluginCommand({
-    ...(params.nativeNames ? { nativeNames: params.nativeNames } : {}),
-  });
+function registerCommand(pluginId: string, command: Parameters<typeof registerPluginCommand>[1]) {
+  expect(registerPluginCommand(pluginId, { requireAuth: false, ...command })).toEqual({ ok: true });
+}
 
-  registerTelegramNativeCommands({
-    ...createNativeCommandTestParams({}),
-    bot: params.bot,
+async function registerMenu(
+  params: Parameters<typeof menu.createNativeCommandTestParams>[1] = {},
+  cfg: OpenClawConfig = {},
+) {
+  const test = menu.createCommandBot();
+  await registerTelegramNativeCommands({
+    ...menu.createNativeCommandTestParams(cfg, params),
+    bot: test.bot,
   });
+  return test;
+}
 
-  return await waitForRegisteredCommands(params.setMyCommands);
+function registerPairPluginCommand(telegram?: string) {
+  registerCommand("demo-plugin", {
+    name: "pair",
+    ...(telegram ? { nativeNames: { telegram } } : {}),
+    description: "Pair device",
+    acceptsArgs: true,
+    handler: async ({ args }) => ({ text: `paired:${args ?? ""}` }),
+  });
+}
+
+async function expectCommandReply(
+  commandHandlers: ReturnType<typeof menu.createCommandBot>["commandHandlers"],
+  commandName: string,
+  text: string,
+  context?: Parameters<typeof menu.createPrivateCommandContext>[0],
+) {
+  const handler = commandHandlers.get(commandName);
+  if (!handler) {
+    throw new Error(`expected ${commandName} command handler`);
+  }
+  await handler(menu.createPrivateCommandContext(context));
+  const calls = menu.deliverReplies.mock.calls as unknown[][];
+  const payload = calls.at(-1)?.[0] as { replies?: Array<{ text?: string }> } | undefined;
+  expect(payload?.replies?.map((reply) => reply.text)).toEqual([text]);
 }
 
 describe("registerTelegramNativeCommands real plugin registry", () => {
   beforeAll(async () => {
-    vi.resetModules();
-    vi.doMock("./bot/delivery.js", () => ({
-      deliverReplies: deliveryMocks.deliverReplies,
-    }));
-    vi.doMock("./bot/delivery.replies.js", () => ({
-      deliverReplies: deliveryMocks.deliverReplies,
-    }));
-    ({ clearPluginCommands, registerPluginCommand } =
-      await import("../../../src/plugins/commands.js"));
+    installRegistry();
+    menu = await import("./bot-native-commands.menu-test-support.js");
     ({ registerTelegramNativeCommands } = await import("./bot-native-commands.js"));
-    ({
-      createCommandBot,
-      createNativeCommandTestParams,
-      createPrivateCommandContext,
-      waitForRegisteredCommands,
-    } = await import("./bot-native-commands.menu-test-support.js"));
   });
 
   beforeEach(() => {
+    installRegistry();
     clearPluginCommands();
-    deliveryMocks.deliverReplies.mockClear();
-    deliveryMocks.deliverReplies.mockResolvedValue({ delivered: true });
+    menu.resetNativeCommandMenuMocks();
   });
 
-  afterEach(() => {
-    clearPluginCommands();
-  });
+  afterEach(clearPluginCommands);
 
-  it("registers and executes plugin commands through the real plugin registry", async () => {
-    const { bot, commandHandlers, sendMessage, setMyCommands } = createCommandBot();
+  it("normalizes composed menus without letting custom entries replace native or plugin owners", async () => {
+    registerPairPluginCommand("Pair-Device");
+    const longestName = "p".repeat(32);
+    const oversizedName = `${longestName}x`;
+    for (const name of [longestName, oversizedName]) {
+      registerCommand(`plugin-${name}`, {
+        name,
+        description: "Plugin command",
+        handler: async () => ({ text: "Length boundary accepted" }),
+      });
+    }
 
-    const registeredCommands = await registerPairMenu({ bot, setMyCommands });
-    expect(registeredCommands).toEqual(
-      expect.arrayContaining([{ command: "pair", description: "Pair device" }]),
-    );
-
-    const handler = commandHandlers.get("pair");
-    expect(handler).toBeTruthy();
-
-    await handler?.(createPrivateCommandContext({ match: "now" }));
-
-    expect(deliveryMocks.deliverReplies).toHaveBeenCalledWith(
-      expect.objectContaining({
-        replies: [expect.objectContaining({ text: "paired:now" })],
-      }),
-    );
-    expect(sendMessage).not.toHaveBeenCalledWith(123, "Command not found.");
-  });
-
-  it("round-trips Telegram native aliases through the real plugin registry", async () => {
-    const { bot, commandHandlers, sendMessage, setMyCommands } = createCommandBot();
-
-    const registeredCommands = await registerPairMenu({
-      bot,
-      setMyCommands,
-      nativeNames: {
-        telegram: "pair_device",
-        discord: "pairdiscord",
+    const { commandHandlers, setMyCommands } = await registerMenu({
+      telegramCfg: {
+        customCommands: [
+          { command: "/Custom-Backup", description: "Backup" },
+          { command: "/Pair-Device", description: "Configured pair menu" },
+          { command: "/Export-Session", description: "Custom export must lose" },
+          { command: "custom!bad", description: "Invalid punctuation" },
+          { command: "c".repeat(33), description: "Oversized custom command" },
+        ],
       },
     });
-    expect(registeredCommands).toEqual(
-      expect.arrayContaining([{ command: "pair_device", description: "Pair device" }]),
-    );
 
-    const handler = commandHandlers.get("pair_device");
-    expect(handler).toBeTruthy();
+    const registered = await menu.waitForRegisteredCommands(setMyCommands);
+    const names = registered.map(({ command }) => command);
+    expect(registered.filter(({ command }) => command === "pair_device")).toEqual([
+      { command: "pair_device", description: "Configured pair menu" },
+    ]);
+    expect(registered.filter(({ command }) => command === "export_session")).toEqual([
+      expect.objectContaining({ description: expect.not.stringContaining("Custom export") }),
+    ]);
+    expect(names.slice(0, 2)).toEqual(["custom_backup", "pair_device"]);
+    expect(
+      names.filter((name) => ["pair_device", "status", longestName, "side"].includes(name)),
+    ).toEqual(["pair_device", "status", longestName, "side"]);
+    for (const invalid of ["custom!bad", "c".repeat(33), oversizedName]) {
+      expect(names).not.toContain(invalid);
+    }
+    expect(commandHandlers.has("export_session")).toBe(true);
+    expect(commandHandlers.has("export-session")).toBe(false);
+    expect(commandHandlers.has(oversizedName)).toBe(false);
 
-    await handler?.(createPrivateCommandContext({ match: "now", messageId: 2 }));
-
-    expect(deliveryMocks.deliverReplies).toHaveBeenCalledWith(
-      expect.objectContaining({
-        replies: [expect.objectContaining({ text: "paired:now" })],
-      }),
-    );
-    expect(sendMessage).not.toHaveBeenCalledWith(123, "Command not found.");
+    await expectCommandReply(commandHandlers, "pair_device", "paired:now", { match: "now" });
+    await expectCommandReply(commandHandlers, longestName, "Length boundary accepted");
   });
 
-  it("keeps real plugin command handlers available when native menu registration is disabled", () => {
-    const { bot, commandHandlers, setMyCommands } = createCommandBot();
+  it.each([
+    ["same-channel transformed-first", ["foo-bar", "foo_bar"], true],
+    ["cross-channel telegram-first", ["foo-bar", "foo_bar"], false],
+  ] as const)(
+    "executes the normalized owner with %s discovery",
+    async (_label, names, sameChannel) => {
+      const invoked: string[] = [];
+      const owner = sameChannel ? "foo_bar" : "foo-bar";
+      for (const name of names) {
+        registerCommand(`plugin-${name}`, {
+          name,
+          description: name,
+          descriptionLocalizations: sameChannel
+            ? { ko: name === "foo_bar" ? "정확함" : "다른 명령" }
+            : undefined,
+          channels: [sameChannel || name === owner ? "telegram" : "discord"],
+          handler: async () => {
+            invoked.push(name);
+            return { text: name };
+          },
+        });
+      }
+      const { commandHandlers, setMyCommands } = await registerMenu();
+      const registered = await menu.waitForRegisteredCommands(setMyCommands);
+      if (sameChannel) {
+        expect(registered.filter((command) => command.command === "foo_bar")).toEqual([
+          {
+            command: "foo_bar",
+            description: "foo_bar",
+            descriptionLocalizations: { ko: "정확함" },
+          },
+        ]);
+      }
+      await expectCommandReply(commandHandlers, "foo_bar", owner);
+      expect(invoked).toEqual([owner]);
+    },
+  );
 
-    registerPairPluginCommand();
+  it.each([
+    { command: "pair", channels: undefined, retained: true },
+    { command: "discord-only", channels: ["discord"], retained: false },
+  ])(
+    "registers only supported plugin handlers when native menu display is disabled: $command",
+    async ({ command, channels, retained }) => {
+      registerCommand("demo-plugin", {
+        name: command,
+        description: `${command} command`,
+        channels,
+        handler: async () => ({ text: "ok" }),
+      });
 
-    registerTelegramNativeCommands({
-      ...createNativeCommandTestParams({}, { accountId: "default" }),
-      bot,
-      nativeEnabled: false,
-    });
+      const { commandHandlers, setMyCommands } = await registerMenu({
+        accountId: "default",
+        telegramCfg: {
+          customCommands: [
+            { command: "/Custom-Backup", description: "Backup" },
+            { command: "/Login", description: "Custom login must lose" },
+          ],
+        },
+        nativeEnabled: false,
+      });
 
-    expect(setMyCommands).not.toHaveBeenCalled();
-    expect(commandHandlers.has("pair")).toBe(true);
-  });
+      expect(await menu.waitForRegisteredCommands(setMyCommands)).toEqual([
+        { command: "custom_backup", description: "Backup" },
+      ]);
+      expect(commandHandlers.has(command.replaceAll("-", "_"))).toBe(retained);
+      expect(commandHandlers.has("login")).toBe(false);
+      if (retained) {
+        await expectCommandReply(commandHandlers, command, "ok");
+      }
+    },
+  );
 
   it("allows requireAuth:false plugin commands for unauthorized senders through the real registry", async () => {
-    const { bot, commandHandlers, sendMessage, setMyCommands } = createCommandBot();
-
     registerPairPluginCommand();
-
-    registerTelegramNativeCommands({
-      ...createNativeCommandTestParams({
-        commands: { allowFrom: { telegram: ["999"] } } as OpenClawConfig["commands"],
-      }),
-      bot,
-      allowFrom: ["999"],
-      nativeEnabled: false,
-    });
+    const { commandHandlers, sendMessage, setMyCommands } = await registerMenu(
+      {
+        opts: { token: "token", allowFrom: ["999"] },
+        nativeEnabled: false,
+      },
+      { commands: { allowFrom: { telegram: ["999"] } } as OpenClawConfig["commands"] },
+    );
 
     expect(setMyCommands).not.toHaveBeenCalled();
 
-    const handler = commandHandlers.get("pair");
-    expect(handler).toBeTruthy();
-
-    await handler?.(
-      createPrivateCommandContext({
-        match: "now",
-        messageId: 10,
-        date: 123456,
-        userId: 111,
-        username: "nope",
-      }),
-    );
-
-    expect(deliveryMocks.deliverReplies).toHaveBeenCalledWith(
-      expect.objectContaining({
-        replies: [expect.objectContaining({ text: "paired:now" })],
-      }),
-    );
+    await expectCommandReply(commandHandlers, "pair", "paired:now", {
+      match: "now",
+      userId: 111,
+    });
     expect(sendMessage).not.toHaveBeenCalled();
   });
 });

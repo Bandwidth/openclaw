@@ -1,4 +1,4 @@
-import type { OpenClawConfig } from "../../config/config.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveAuthProfileMetadata } from "./identity.js";
 import type { AuthProfileStore } from "./types.js";
 
@@ -8,11 +8,13 @@ export function resolveAuthProfileDisplayLabel(params: {
   profileId: string;
 }): string {
   const { displayName, email } = resolveAuthProfileMetadata(params);
-  if (displayName) {
-    return `${params.profileId} (${displayName})`;
-  }
-  if (email) {
-    return `${params.profileId} (${email})`;
-  }
-  return params.profileId;
+  const label = displayName || email;
+  return label ? `${params.profileId} (${label})` : params.profileId;
+}
+
+export function formatAuthProfileOAuthLabel(
+  params: Parameters<typeof resolveAuthProfileDisplayLabel>[0],
+): string {
+  const { profileId } = params;
+  return `${profileId}=OAuth${resolveAuthProfileDisplayLabel(params).slice(profileId.length)}`;
 }

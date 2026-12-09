@@ -1,183 +1,89 @@
-import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
+import { MAX_IMAGE_BYTES, readRemoteMediaBuffer } from "openclaw/plugin-sdk/media-runtime";
+import { expect, it, vi, beforeEach } from "vitest";
+import { uploadFile } from "../tlon-api.js";
+import { uploadImageFromUrl } from "./upload.js";
 
-// Mock fetchWithSsrFGuard from the local runtime seam.
-vi.mock("../../runtime-api.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../runtime-api.js")>();
-  return {
-    ...actual,
-    fetchWithSsrFGuard: vi.fn(),
-  };
-});
-
-// Mock the local Tlon upload seam.
-vi.mock("../tlon-api.js", () => ({
+vi.mock("openclaw/plugin-sdk/media-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/media-runtime")>()),
+  MAX_IMAGE_BYTES: 6 * 1024 * 1024,
+  readRemoteMediaBuffer: vi.fn(),
+}));
+vi.mock("../tlon-api.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../tlon-api.js")>()),
   uploadFile: vi.fn(),
 }));
+const mockReadRemoteMediaBuffer = vi.mocked(readRemoteMediaBuffer);
+const mockUploadFile = vi.mocked(uploadFile);
+const clientConfig = {
+  shipUrl: "https://zod.tlon.network",
+  shipName: "zod",
+  getCode: async () => "fixture-code",
+};
+const uploadedUrl = "https://memex.tlon.network/uploaded.png";
+const imageUrl = "https://example.com/image.png";
+const buffer = Buffer.from("fake-image");
+const upload = (url = imageUrl, cap?: number) => uploadImageFromUrl(url, clientConfig, cap);
+function setupSuccessfulUpload(contentType = "image/png", fileName?: string) {
+  mockReadRemoteMediaBuffer.mockResolvedValue({ buffer, contentType, fileName });
+  mockUploadFile.mockResolvedValue({ url: uploadedUrl });
+}
+beforeEach(() => vi.clearAllMocks());
+it.each([1024, MAX_IMAGE_BYTES * 2])("caps downloads at %s bytes", async (cap) => {
+  setupSuccessfulUpload("image/jpeg");
+  const url = "https://example.com/path/to/my-image.jpg";
+  await expect(upload(url, cap)).resolves.toBe(uploadedUrl);
+  expect(mockReadRemoteMediaBuffer.mock.lastCall?.[0]).toMatchObject({
+    url,
+    maxBytes: Math.min(cap ?? MAX_IMAGE_BYTES, MAX_IMAGE_BYTES),
+    timeoutMs: 180_000,
+    responseHeaderTimeoutMs: 120_000,
+    readIdleTimeoutMs: 30_000,
+  });
+  expect(mockUploadFile).toHaveBeenCalledTimes(1);
+  const params = mockUploadFile.mock.lastCall?.[0];
+  expect(params).toMatchObject({
+    blob: expect.any(Blob),
+    contentType: "image/jpeg",
+    fileName: "my-image.jpg",
+  });
+  await expect(params?.blob.arrayBuffer()).resolves.toEqual(Uint8Array.from(buffer).buffer);
+});
 
-describe("uploadImageFromUrl", () => {
-  async function loadUploadMocks() {
-    const { fetchWithSsrFGuard } = await import("../../runtime-api.js");
-    const { uploadFile } = await import("../tlon-api.js");
-    const { uploadImageFromUrl } = await import("./upload.js");
-    return {
-      mockFetch: vi.mocked(fetchWithSsrFGuard),
-      mockUploadFile: vi.mocked(uploadFile),
-      uploadImageFromUrl,
-    };
-  }
+it.each([
+  ["https://example.com/download?id=123", "photo#1.png", /^photo#1\.png$/],
+  ["https://example.com/", undefined, /^upload-\d+\.png$/],
+] as const)("selects the upload filename for %s", async (url, fileName, expected) => {
+  setupSuccessfulUpload("image/png", fileName);
+  await upload(url);
+  expect(mockUploadFile.mock.lastCall?.[0].fileName).toMatch(expected);
+});
 
-  type UploadMocks = Awaited<ReturnType<typeof loadUploadMocks>>;
-
-  function mockSuccessfulFetch(params: {
-    mockFetch: UploadMocks["mockFetch"];
-    blob: Blob;
-    finalUrl: string;
-    contentType: string;
-  }) {
-    params.mockFetch.mockResolvedValue({
-      response: {
-        ok: true,
-        headers: new Headers({ "content-type": params.contentType }),
-        blob: () => Promise.resolve(params.blob),
-      } as unknown as Response,
-      finalUrl: params.finalUrl,
-      release: vi.fn().mockResolvedValue(undefined),
-    });
-  }
-
-  async function setupSuccessfulUpload(params?: {
-    sourceUrl?: string;
-    contentType?: string;
-    uploadedUrl?: string;
-  }) {
-    const { mockFetch, mockUploadFile, uploadImageFromUrl } = await loadUploadMocks();
-    const sourceUrl = params?.sourceUrl ?? "https://example.com/image.png";
-    const contentType = params?.contentType ?? "image/png";
-    const mockBlob = new Blob(["fake-image"], { type: contentType });
-    mockSuccessfulFetch({
-      mockFetch,
-      blob: mockBlob,
-      finalUrl: sourceUrl,
-      contentType,
-    });
-    if (params?.uploadedUrl) {
-      mockUploadFile.mockResolvedValue({ url: params.uploadedUrl });
+it("preserves a wrapped authority rejection instead of falling back to the original URL", async () => {
+  const revoked = new Error("delivery revoked");
+  const assertDirectAdapterHandoff = vi.fn().mockImplementationOnce(() => {
+    throw revoked;
+  });
+  mockReadRemoteMediaBuffer.mockImplementationOnce(async ({ beforeRequest }) => {
+    try {
+      beforeRequest?.();
+    } catch (cause) {
+      throw new Error("media fetch failed", { cause });
     }
-    return { mockBlob, mockUploadFile, uploadImageFromUrl };
-  }
-
-  beforeEach(() => {
-    vi.clearAllMocks();
+    throw new Error("expected authority rejection");
   });
+  const config = { ...clientConfig, assertDirectAdapterHandoff };
+  await expect(uploadImageFromUrl(imageUrl, config)).rejects.toBe(revoked);
+  expect(mockUploadFile).not.toHaveBeenCalled();
+});
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+it("does not embed an unchecked URL when a configured cap rejects its bytes", async () => {
+  const error = new Error("payload exceeds maxBytes 1024");
+  mockReadRemoteMediaBuffer.mockRejectedValue(error);
+  await expect(upload(imageUrl, 1024)).rejects.toBe(error);
+  expect(mockUploadFile).not.toHaveBeenCalled();
+});
 
-  it("fetches image and calls uploadFile, returns uploaded URL", async () => {
-    const { mockBlob, mockUploadFile, uploadImageFromUrl } = await setupSuccessfulUpload({
-      uploadedUrl: "https://memex.tlon.network/uploaded.png",
-    });
-
-    const result = await uploadImageFromUrl("https://example.com/image.png");
-
-    expect(result).toBe("https://memex.tlon.network/uploaded.png");
-    expect(mockUploadFile).toHaveBeenCalledTimes(1);
-    expect(mockUploadFile).toHaveBeenCalledWith(
-      expect.objectContaining({
-        blob: mockBlob,
-        contentType: "image/png",
-      }),
-    );
-  });
-
-  it("returns original URL if fetch fails", async () => {
-    const { mockFetch, uploadImageFromUrl } = await loadUploadMocks();
-
-    mockFetch.mockResolvedValue({
-      response: {
-        ok: false,
-        status: 404,
-      } as unknown as Response,
-      finalUrl: "https://example.com/image.png",
-      release: vi.fn().mockResolvedValue(undefined),
-    });
-
-    const result = await uploadImageFromUrl("https://example.com/image.png");
-
-    expect(result).toBe("https://example.com/image.png");
-  });
-
-  it("returns original URL if upload fails", async () => {
-    const { mockUploadFile, uploadImageFromUrl } = await setupSuccessfulUpload();
-    mockUploadFile.mockRejectedValue(new Error("Upload failed"));
-
-    const result = await uploadImageFromUrl("https://example.com/image.png");
-
-    expect(result).toBe("https://example.com/image.png");
-  });
-
-  it("rejects non-http(s) URLs", async () => {
-    const { uploadImageFromUrl } = await import("./upload.js");
-
-    // file:// URL should be rejected
-    const result = await uploadImageFromUrl("file:///etc/passwd");
-    expect(result).toBe("file:///etc/passwd");
-
-    // ftp:// URL should be rejected
-    const result2 = await uploadImageFromUrl("ftp://example.com/image.png");
-    expect(result2).toBe("ftp://example.com/image.png");
-  });
-
-  it("handles invalid URLs gracefully", async () => {
-    const { uploadImageFromUrl } = await import("./upload.js");
-
-    // Invalid URL should return original
-    const result = await uploadImageFromUrl("not-a-valid-url");
-    expect(result).toBe("not-a-valid-url");
-  });
-
-  it("extracts filename from URL path", async () => {
-    const { mockFetch, mockUploadFile, uploadImageFromUrl } = await loadUploadMocks();
-
-    const mockBlob = new Blob(["fake-image"], { type: "image/jpeg" });
-    mockSuccessfulFetch({
-      mockFetch,
-      blob: mockBlob,
-      finalUrl: "https://example.com/path/to/my-image.jpg",
-      contentType: "image/jpeg",
-    });
-
-    mockUploadFile.mockResolvedValue({ url: "https://memex.tlon.network/uploaded.jpg" });
-
-    await uploadImageFromUrl("https://example.com/path/to/my-image.jpg");
-
-    expect(mockUploadFile).toHaveBeenCalledWith(
-      expect.objectContaining({
-        fileName: "my-image.jpg",
-      }),
-    );
-  });
-
-  it("uses default filename when URL has no path", async () => {
-    const { mockFetch, mockUploadFile, uploadImageFromUrl } = await loadUploadMocks();
-
-    const mockBlob = new Blob(["fake-image"], { type: "image/png" });
-    mockSuccessfulFetch({
-      mockFetch,
-      blob: mockBlob,
-      finalUrl: "https://example.com/",
-      contentType: "image/png",
-    });
-
-    mockUploadFile.mockResolvedValue({ url: "https://memex.tlon.network/uploaded.png" });
-
-    await uploadImageFromUrl("https://example.com/");
-
-    expect(mockUploadFile).toHaveBeenCalledWith(
-      expect.objectContaining({
-        fileName: expect.stringMatching(/^upload-\d+\.png$/),
-      }),
-    );
-  });
+it("rejects non-http(s) URLs", async () => {
+  await expect(upload("file:///etc/passwd")).resolves.toBe("file:///etc/passwd");
+  expect(mockReadRemoteMediaBuffer).not.toHaveBeenCalled();
 });

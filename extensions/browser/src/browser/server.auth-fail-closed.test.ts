@@ -1,86 +1,77 @@
+import { withServer } from "openclaw/plugin-sdk/test-env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { startBrowserControlServerFromConfig, stopBrowserControlServer } from "../server.js";
 import { getFreePort } from "./test-port.js";
 
 const mocks = vi.hoisted(() => ({
   controlPort: 0,
-  ensureBrowserControlAuth: vi.fn(async () => {
-    throw new Error("read-only config");
-  }),
+  gatewayAuthMode: undefined as "password" | undefined,
+  gatewayAuthToken: undefined as string | undefined,
+  ensureBrowserControlAuth: vi
+    .fn<() => Promise<{ auth: { token?: string; password?: string } }>>()
+    .mockRejectedValue(new Error("read-only config")),
   resolveBrowserControlAuth: vi.fn(() => ({})),
-  ensureExtensionRelayForProfiles: vi.fn(async () => {}),
+  shouldAutoGenerateBrowserAuth: vi.fn(() => true),
 }));
 
-vi.mock("../config/config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/config.js")>();
-  const browserConfig = {
-    enabled: true,
-  };
+vi.mock("openclaw/plugin-sdk/runtime-config-snapshot", async (importOriginal) => {
+  const loadConfig = () => ({
+    browser: { enabled: true },
+    gateway: { auth: { mode: mocks.gatewayAuthMode, token: mocks.gatewayAuthToken } },
+  });
   return {
-    ...actual,
-    loadConfig: () => ({
-      browser: browserConfig,
-    }),
+    ...(await importOriginal<typeof import("openclaw/plugin-sdk/runtime-config-snapshot")>()),
+    readRuntimeConfig: loadConfig,
+    captureRuntimeConfigAsyncReader: () => async () => loadConfig(),
+    loadConfig,
   };
 });
-
-vi.mock("./config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./config.js")>();
-  return {
-    ...actual,
-    resolveBrowserConfig: vi.fn(() => ({
-      enabled: true,
-      controlPort: mocks.controlPort,
-    })),
-  };
-});
-
+vi.mock("./config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./config.js")>()),
+  resolveBrowserConfig: vi.fn(() => ({ enabled: true, controlPort: mocks.controlPort })),
+}));
 vi.mock("./control-auth.js", () => ({
   ensureBrowserControlAuth: mocks.ensureBrowserControlAuth,
   resolveBrowserControlAuth: mocks.resolveBrowserControlAuth,
+  shouldAutoGenerateBrowserAuth: mocks.shouldAutoGenerateBrowserAuth,
 }));
-
-vi.mock("./routes/index.js", () => ({
-  registerBrowserRoutes: vi.fn(() => {}),
-}));
-
-vi.mock("./server-context.js", () => ({
-  createBrowserRouteContext: vi.fn(() => ({})),
-}));
-
-vi.mock("./server-lifecycle.js", () => ({
-  ensureExtensionRelayForProfiles: mocks.ensureExtensionRelayForProfiles,
-  stopKnownBrowserProfiles: vi.fn(async () => {}),
-}));
-
-vi.mock("./pw-ai-state.js", () => ({
-  isPwAiLoaded: vi.fn(() => false),
-}));
-
-let startBrowserControlServerFromConfig: typeof import("./server.js").startBrowserControlServerFromConfig;
-let stopBrowserControlServer: typeof import("./server.js").stopBrowserControlServer;
+// mock-isolation: Auth bootstrap failures do not need real browser routes.
+vi.mock("./routes/index.js", () => ({ registerBrowserRoutes: vi.fn(() => {}) }));
+// mock-isolation: Keep auth bootstrap independent of browser profile state.
+vi.mock("./server-context.js", () => ({ createBrowserRouteContext: vi.fn(() => ({})) }));
+// mock-isolation: Server cleanup must not stop real browser profiles.
+vi.mock("./server-lifecycle.js", () => ({ stopKnownBrowserProfiles: vi.fn(async () => {}) }));
 
 describe("browser control auth bootstrap failures", () => {
   beforeEach(async () => {
     mocks.controlPort = await getFreePort();
-    mocks.ensureBrowserControlAuth.mockClear();
-    mocks.resolveBrowserControlAuth.mockClear();
-    mocks.ensureExtensionRelayForProfiles.mockClear();
-    vi.resetModules();
-    ({ startBrowserControlServerFromConfig, stopBrowserControlServer } =
-      await import("./server.js"));
+    mocks.gatewayAuthMode = undefined;
+    mocks.gatewayAuthToken = undefined;
+    vi.clearAllMocks();
   });
+  afterEach(stopBrowserControlServer);
 
-  afterEach(async () => {
-    await stopBrowserControlServer();
-    vi.resetModules();
-  });
-
-  it("fails closed when auth bootstrap throws and no auth is configured", async () => {
-    const started = await startBrowserControlServerFromConfig();
-
-    expect(started).toBeNull();
+  it.each([false, true])("fails closed (inactive password token=%s)", async (inactive) => {
+    if (inactive) {
+      mocks.gatewayAuthMode = "password";
+      mocks.gatewayAuthToken = "inactive-token";
+      mocks.ensureBrowserControlAuth.mockResolvedValueOnce({ auth: {} });
+    }
+    await expect(startBrowserControlServerFromConfig()).resolves.toBeNull();
     expect(mocks.ensureBrowserControlAuth).toHaveBeenCalledTimes(1);
     expect(mocks.resolveBrowserControlAuth).toHaveBeenCalledTimes(1);
-    expect(mocks.ensureExtensionRelayForProfiles).not.toHaveBeenCalled();
+  });
+
+  it("returns null when the browser control port is already in use", async () => {
+    await withServer(
+      (_req, res) => res.end(),
+      async (baseUrl) => {
+        mocks.controlPort = Number(new URL(baseUrl).port);
+        mocks.ensureBrowserControlAuth.mockResolvedValueOnce({ auth: { token: "test-token" } });
+        mocks.resolveBrowserControlAuth.mockReturnValueOnce({ token: "test-token" });
+        mocks.shouldAutoGenerateBrowserAuth.mockReturnValueOnce(false);
+        await expect(startBrowserControlServerFromConfig()).resolves.toBeNull();
+      },
+    );
   });
 });

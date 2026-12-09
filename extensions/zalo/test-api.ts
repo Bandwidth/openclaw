@@ -1,1 +1,1 @@
-export { sendMessageZalo } from "./src/send.js";
+export { zaloIngressIdentity } from "./src/group-access.js";

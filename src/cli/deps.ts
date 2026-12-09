@@ -1,73 +1,68 @@
-import type { OutboundSendDeps } from "../infra/outbound/send-deps.js";
-import { createLazyRuntimeSurface } from "../shared/lazy-runtime.js";
-import { createOutboundSendDepsFromCliSource } from "./outbound-send-mapping.js";
+// Default CLI dependency surface with lazy outbound channel send adapters.
+import { normalizeChatChannelId } from "../channels/registry.js";
+import { createLazyPromise } from "../shared/lazy-promise.js";
+import type { CliDeps } from "./deps.types.js";
+import type { RuntimeSendOpts } from "./send-runtime/channel-outbound-send.js";
 
-/**
- * Lazy-loaded per-channel send functions, keyed by channel ID.
- * Values are proxy functions that dynamically import the real module on first use.
- */
-export type CliDeps = { [channelId: string]: unknown };
-type RuntimeSend = {
-  sendMessage: (...args: unknown[]) => Promise<unknown>;
-};
-type RuntimeSendModule = {
-  runtimeSend: RuntimeSend;
-};
+export type { CliDeps } from "./deps.types.js";
+const loadSendRuntime = createLazyPromise(() => import("./send-runtime/channel-outbound-send.js"));
 
-// Per-channel module caches for lazy loading.
-const senderCache = new Map<string, Promise<RuntimeSend>>();
-
-/**
- * Create a lazy-loading send function proxy for a channel.
- * The channel's module is loaded on first call and cached for reuse.
- */
-function createLazySender(
-  channelId: string,
-  loader: () => Promise<RuntimeSendModule>,
-): (...args: unknown[]) => Promise<unknown> {
-  const loadRuntimeSend = createLazyRuntimeSurface(loader, ({ runtimeSend }) => runtimeSend);
-  return async (...args: unknown[]) => {
-    let cached = senderCache.get(channelId);
-    if (!cached) {
-      cached = loadRuntimeSend();
-      senderCache.set(channelId, cached);
-    }
-    const runtimeSend = await cached;
-    return await runtimeSend.sendMessage(...args);
-  };
-}
+const NON_CHANNEL_DEP_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "cron",
+  "cronConfig",
+  "cronEnabled",
+  "captureSessionEventTarget",
+  "defaultAgentId",
+  "deferSessionEvent",
+  "enqueueSessionEvent",
+  "enqueueSystemEvent",
+  "getQueueSize",
+  "hasOwnProperty",
+  "inspect",
+  "isExecutionIdle",
+  "log",
+  "migrateOrphanedSessionKeys",
+  "nowMs",
+  "onEvent",
+  "resolveSessionEventTarget",
+  "resolveSessionStorePath",
+  "resolveUserTimezone",
+  "runIsolatedAgentJob",
+  "runSessionEvent",
+  "runtime",
+  "sendCronFailureAlert",
+  "sessionStorePath",
+  "storePath",
+  "then",
+  "toJSON",
+  "toString",
+  "valueOf",
+]);
 
 export function createDefaultDeps(): CliDeps {
-  // Keep the default dependency barrel limited to lazy senders so callers that
-  // only need outbound deps do not pull channel runtime boundaries on import.
-  return {
-    whatsapp: createLazySender(
-      "whatsapp",
-      () => import("./send-runtime/whatsapp.js") as Promise<RuntimeSendModule>,
-    ),
-    telegram: createLazySender(
-      "telegram",
-      () => import("./send-runtime/telegram.js") as Promise<RuntimeSendModule>,
-    ),
-    discord: createLazySender(
-      "discord",
-      () => import("./send-runtime/discord.js") as Promise<RuntimeSendModule>,
-    ),
-    slack: createLazySender(
-      "slack",
-      () => import("./send-runtime/slack.js") as Promise<RuntimeSendModule>,
-    ),
-    signal: createLazySender(
-      "signal",
-      () => import("./send-runtime/signal.js") as Promise<RuntimeSendModule>,
-    ),
-    imessage: createLazySender(
-      "imessage",
-      () => import("./send-runtime/imessage.js") as Promise<RuntimeSendModule>,
-    ),
-  };
+  // Proxy lookup preserves the historic deps.channelName shape without eagerly importing plugins.
+  const deps: CliDeps = {};
+  return new Proxy(deps, {
+    get(target, property, receiver) {
+      if (typeof property !== "string") {
+        return Reflect.get(target, property, receiver);
+      }
+      const existing = Reflect.get(target, property, receiver);
+      if (existing !== undefined || NON_CHANNEL_DEP_KEYS.has(property)) {
+        return existing;
+      }
+      const channelId = normalizeChatChannelId(property);
+      if (!channelId) {
+        return existing;
+      }
+      // Synthesized senders re-enter the full channel adapter. Keep them off the
+      // enumerable target so transport dependency mapping cannot inject them back into it.
+      return async (to: string, text: string, opts?: RuntimeSendOpts) =>
+        await (await loadSendRuntime()).sendChannelOutboundMessage(channelId, to, text, opts);
+    },
+  });
 }
 
-export function createOutboundSendDeps(deps: CliDeps): OutboundSendDeps {
-  return createOutboundSendDepsFromCliSource(deps);
-}
+export { createOutboundSendDeps } from "./outbound-send-deps.js";

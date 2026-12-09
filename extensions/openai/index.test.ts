@@ -1,161 +1,100 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { getModel } from "@mariozechner/pi-ai";
-import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
-import OpenAI from "openai";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
-import { loadConfig } from "openclaw/plugin-sdk/config-runtime";
-import { encodePngRgba, fillPixel } from "openclaw/plugin-sdk/media-runtime";
-import * as providerAuth from "openclaw/plugin-sdk/provider-auth-runtime";
-import type { ResolvedTtsConfig } from "openclaw/plugin-sdk/speech-runtime";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import type {
+  ProviderRuntimeModel,
+  ProviderResolveTransportTurnStateContext,
+} from "openclaw/plugin-sdk/plugin-entry";
 import {
-  registerProviderPlugin,
+  createCapturedPluginRegistration,
   requireRegisteredProvider,
-} from "../../test/helpers/plugins/provider-registration.js";
+} from "openclaw/plugin-sdk/plugin-test-runtime";
+import * as providerAuth from "openclaw/plugin-sdk/provider-auth-runtime";
+import {
+  GPT5_BEHAVIOR_CONTRACT,
+  GPT5_FRIENDLY_CHAT_PROMPT_OVERLAY,
+  type ProviderPlugin,
+} from "openclaw/plugin-sdk/provider-model-shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildOpenAIImageGenerationProvider } from "./image-generation-provider.js";
+import { openAIImageConfig } from "./image-generation-provider.test-support.js";
 import plugin from "./index.js";
+
+const OPENAI_FRIENDLY_PROMPT_OVERLAY = GPT5_FRIENDLY_CHAT_PROMPT_OVERLAY;
+const OPENAI_GPT5_BEHAVIOR_CONTRACT = GPT5_BEHAVIOR_CONTRACT;
 
 const runtimeMocks = vi.hoisted(() => ({
   ensureGlobalUndiciEnvProxyDispatcher: vi.fn(),
   refreshOpenAICodexToken: vi.fn(),
 }));
 
-vi.mock("openclaw/plugin-sdk/runtime-env", () => ({
-  ensureGlobalUndiciEnvProxyDispatcher: runtimeMocks.ensureGlobalUndiciEnvProxyDispatcher,
-}));
-
-vi.mock("@mariozechner/pi-ai/oauth", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@mariozechner/pi-ai/oauth")>();
+vi.mock("openclaw/plugin-sdk/runtime-env", async () => {
+  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/runtime-env")>(
+    "openclaw/plugin-sdk/runtime-env",
+  );
   return {
     ...actual,
-    refreshOpenAICodexToken: runtimeMocks.refreshOpenAICodexToken,
+    ensureGlobalUndiciEnvProxyDispatcher: runtimeMocks.ensureGlobalUndiciEnvProxyDispatcher,
   };
 });
 
-import { refreshOpenAICodexToken } from "./openai-codex-provider.runtime.js";
+vi.mock("./openai-chatgpt-oauth-flow.runtime.js", () => ({
+  refreshOpenAICodexToken: runtimeMocks.refreshOpenAICodexToken,
+}));
 
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY ?? "";
-const LIVE_MODEL_ID = process.env.OPENCLAW_LIVE_OPENAI_PLUGIN_MODEL?.trim() || "gpt-5.4-nano";
-const LIVE_IMAGE_MODEL = process.env.OPENCLAW_LIVE_OPENAI_IMAGE_MODEL?.trim() || "gpt-image-1";
-const LIVE_VISION_MODEL = process.env.OPENCLAW_LIVE_OPENAI_VISION_MODEL?.trim() || "gpt-4.1-mini";
-const liveEnabled = OPENAI_API_KEY.trim().length > 0 && process.env.OPENCLAW_LIVE_TEST === "1";
-const describeLive = liveEnabled ? describe : describe.skip;
-const EMPTY_AUTH_STORE = { version: 1, profiles: {} } as const;
+const capturedRegistrations: ReturnType<typeof createCapturedPluginRegistration>[] = [];
 
-function resolveTemplateModelId(modelId: string) {
-  switch (modelId) {
-    case "gpt-5.4":
-      return "gpt-5.2";
-    case "gpt-5.4-mini":
-      return "gpt-5-mini";
-    case "gpt-5.4-nano":
-      return "gpt-5-nano";
-    default:
-      throw new Error(`Unsupported live OpenAI plugin model: ${modelId}`);
-  }
-}
-
-function createTemplateModelRegistry(modelId: string): ModelRegistry {
-  const registry = new ModelRegistry(AuthStorage.inMemory());
-  const template = getModel("openai", resolveTemplateModelId(modelId));
-  registry.registerProvider("openai", {
-    apiKey: "test",
-    baseUrl: template.baseUrl,
-    models: [
-      {
-        id: template.id,
-        name: template.name,
-        api: template.api,
-        reasoning: template.reasoning,
-        input: template.input,
-        cost: template.cost,
-        contextWindow: template.contextWindow,
-        maxTokens: template.maxTokens,
-        ...(template.compat ? { compat: template.compat } : {}),
-      },
-    ],
-  });
-  return registry;
-}
-
-const registerOpenAIPlugin = () =>
-  registerProviderPlugin({
-    plugin,
+function registerOpenAIPluginWithHook(pluginConfig?: Record<string, unknown>) {
+  const captured = createCapturedPluginRegistration({
     id: "openai",
     name: "OpenAI Provider",
+    source: "test",
+    config: {},
   });
-
-function createReferencePng(): Buffer {
-  const width = 96;
-  const height = 96;
-  const buf = Buffer.alloc(width * height * 4, 255);
-
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      fillPixel(buf, x, y, width, 225, 242, 255, 255);
-    }
-  }
-
-  for (let y = 24; y < 72; y += 1) {
-    for (let x = 24; x < 72; x += 1) {
-      fillPixel(buf, x, y, width, 255, 153, 51, 255);
-    }
-  }
-
-  return encodePngRgba(buf, width, height);
-}
-
-function createLiveConfig(): OpenClawConfig {
-  const cfg = loadConfig();
+  capturedRegistrations.push(captured);
+  const on = vi.fn(captured.api.on);
+  const registerHttpRoute = vi.fn(captured.api.registerHttpRoute);
+  plugin.register({
+    ...captured.api,
+    runtime: {
+      config: { current: vi.fn(() => ({})) },
+      modelAuth: captured.api.runtime.modelAuth,
+    } as never,
+    pluginConfig,
+    on,
+    registerHttpRoute,
+  });
   return {
-    ...cfg,
-    models: {
-      ...cfg.models,
-      providers: {
-        ...cfg.models?.providers,
-        openai: {
-          ...cfg.models?.providers?.openai,
-          apiKey: OPENAI_API_KEY,
-          baseUrl: "https://api.openai.com/v1",
-        },
-      },
-    },
-  } as OpenClawConfig;
-}
-
-function createLiveTtsConfig(): ResolvedTtsConfig {
-  return {
-    auto: "off",
-    mode: "final",
-    provider: "openai",
-    providerSource: "config",
-    modelOverrides: {
-      enabled: true,
-      allowText: true,
-      allowProvider: true,
-      allowVoice: true,
-      allowModelId: true,
-      allowVoiceSettings: true,
-      allowNormalization: true,
-      allowSeed: true,
-    },
-    providerConfigs: {
-      openai: {
-        apiKey: OPENAI_API_KEY,
-        baseUrl: "https://api.openai.com/v1",
-        model: "gpt-4o-mini-tts",
-        voice: "alloy",
-      },
-    },
-    maxTextLength: 4_000,
-    timeoutMs: 30_000,
+    on,
+    provider: requireRegisteredProvider(captured.providers, "openai"),
+    registerHttpRoute,
+    lifecycle: captured.runtimeLifecycles[0]!,
   };
 }
 
-async function createTempAgentDir(): Promise<string> {
-  return await fs.mkdtemp(path.join(os.tmpdir(), "openai-plugin-live-"));
+type PromptContext = Parameters<NonNullable<ProviderPlugin["resolveSystemPromptContribution"]>>[0];
+function promptContribution(provider: ProviderPlugin, overrides: Partial<PromptContext> = {}) {
+  return provider.resolveSystemPromptContribution?.({
+    config: undefined,
+    agentDir: undefined,
+    workspaceDir: undefined,
+    provider: "openai",
+    modelId: "gpt-5.4",
+    promptMode: "full",
+    runtimeChannel: undefined,
+    runtimeCapabilities: undefined,
+    agentId: undefined,
+    ...overrides,
+  });
+}
+
+function expectOpenAIPromptContribution(
+  provider: ProviderPlugin,
+  sectionOverrides: Record<string, unknown>,
+  contextOverrides: Partial<PromptContext> = {},
+) {
+  expect(promptContribution(provider, contextOverrides)).toEqual({
+    stablePrefix: OPENAI_GPT5_BEHAVIOR_CONTRACT,
+    sectionOverrides,
+  });
 }
 
 describe("openai plugin", () => {
@@ -163,98 +102,84 @@ describe("openai plugin", () => {
     vi.clearAllMocks();
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  afterEach(async () => {
+    try {
+      for (const captured of capturedRegistrations.splice(0)) {
+        for (const lifecycle of captured.runtimeLifecycles) {
+          await lifecycle.cleanup?.({ reason: "disable" });
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 
-  it("registers the expected provider surfaces", () => {
-    const { providers, speechProviders, mediaProviders, imageProviders } = registerOpenAIPlugin();
+  it("shares one GPT-Live broker across full registrations and ignores late old cleanup", async () => {
+    const register = () => {
+      const { registerHttpRoute, lifecycle } = registerOpenAIPluginWithHook();
+      expect(registerHttpRoute).toHaveBeenCalledWith({
+        path: "/plugins/openai/realtime/calls",
+        auth: "plugin",
+        match: "exact",
+        handler: expect.any(Function),
+      });
+      expect(lifecycle).toMatchObject({
+        id: "openai-quicksilver-realtime-browser-session",
+        cleanup: expect.any(Function),
+      });
+      return {
+        handler: registerHttpRoute.mock.calls[0]?.[0].handler,
+        cleanup: lifecycle.cleanup!,
+      };
+    };
 
-    expect(providers).toHaveLength(2);
-    expect(providers.map((provider) => provider.id)).toEqual(["openai", "openai-codex"]);
-    expect(speechProviders).toHaveLength(1);
-    expect(mediaProviders.map((provider) => provider.id)).toEqual(["openai", "openai-codex"]);
-    const codexMediaProvider = requireRegisteredProvider(
-      mediaProviders,
-      "openai-codex",
-      "media provider",
-    );
-    expect(codexMediaProvider.capabilities).toEqual(["image"]);
-    expect(imageProviders).toHaveLength(1);
+    const first = register();
+    const second = register();
+    expect(second.handler).toBe(first.handler);
+
+    await first.cleanup({ reason: "disable" });
+    const replacement = register();
+    expect(replacement.handler).not.toBe(first.handler);
+
+    await second.cleanup({ reason: "disable" });
+    const afterLateCleanup = register();
+    expect(afterLateCleanup.handler).toBe(replacement.handler);
+    await replacement.cleanup({ reason: "disable" });
   });
 
-  it("generates PNG buffers from the OpenAI Images API", async () => {
-    const resolveApiKeySpy = vi.spyOn(providerAuth, "resolveApiKeyForProvider").mockResolvedValue({
+  it("only cleans up the GPT-Live broker on plugin disable, not session reset/delete/restart", async () => {
+    const { lifecycle } = registerOpenAIPluginWithHook();
+    expect(lifecycle).toBeDefined();
+
+    for (const reason of ["reset", "delete", "restart"] as const) {
+      expect(lifecycle.cleanup!({ reason })).toBeUndefined();
+    }
+    await expect(lifecycle.cleanup!({ reason: "disable" })).resolves.toBeUndefined();
+  });
+
+  it("does not allow private-network routing just because a custom base URL is configured", async () => {
+    vi.spyOn(providerAuth, "resolveApiKeyForProvider").mockResolvedValue({
       apiKey: "sk-test",
       source: "env",
       mode: "api-key",
     });
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        data: [
-          {
-            b64_json: Buffer.from("png-data").toString("base64"),
-            revised_prompt: "revised",
-          },
-        ],
-      }),
-    });
+    const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
-    const provider = buildOpenAIImageGenerationProvider();
-    const authStore = { version: 1, profiles: {} };
-    const result = await provider.generateImage({
-      provider: "openai",
-      model: "gpt-image-1",
-      prompt: "draw a cat",
-      cfg: {},
-      authStore,
-    });
-
-    expect(resolveApiKeySpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "openai",
-        store: authStore,
-      }),
+    const provider = buildOpenAIImageGenerationProvider(
+      createCapturedPluginRegistration().api.runtime.modelAuth,
     );
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://api.openai.com/v1/images/generations",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({
-          model: "gpt-image-1",
-          prompt: "draw a cat",
-          n: 1,
-          size: "1024x1024",
-        }),
-      }),
-    );
-    expect(result).toEqual({
-      images: [
-        {
-          buffer: Buffer.from("png-data"),
-          mimeType: "image/png",
-          fileName: "image-1.png",
-          revisedPrompt: "revised",
-        },
-      ],
-      model: "gpt-image-1",
-    });
-  });
-
-  it("rejects reference-image edits for now", async () => {
-    const provider = buildOpenAIImageGenerationProvider();
-
     await expect(
       provider.generateImage({
         provider: "openai",
-        model: "gpt-image-1",
-        prompt: "Edit this image",
-        cfg: {},
-        inputImages: [{ buffer: Buffer.from("x"), mimeType: "image/png" }],
+        model: "gpt-image-2",
+        prompt: "draw a cat",
+        cfg: openAIImageConfig({ baseUrl: "http://127.0.0.1:8080/v1" }),
       }),
-    ).rejects.toThrow("does not support reference-image edits");
+    ).rejects.toThrow("Blocked hostname or private/internal/special-use IP address");
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("bootstraps the env proxy dispatcher before refreshing codex oauth credentials", async () => {
@@ -264,174 +189,206 @@ describe("openai plugin", () => {
       expires: Date.now() + 60_000,
     };
     runtimeMocks.refreshOpenAICodexToken.mockResolvedValue(refreshed);
-
-    await expect(refreshOpenAICodexToken("refresh-token")).resolves.toBe(refreshed);
+    const { provider } = registerOpenAIPluginWithHook();
+    await expect(
+      provider.refreshOAuth!({
+        type: "oauth",
+        provider: "openai",
+        access: "old-access",
+        refresh: "refresh-token",
+        expires: 0,
+      }),
+    ).resolves.toMatchObject(refreshed);
 
     expect(runtimeMocks.ensureGlobalUndiciEnvProxyDispatcher).toHaveBeenCalledOnce();
-    expect(runtimeMocks.refreshOpenAICodexToken).toHaveBeenCalledOnce();
+    expect(runtimeMocks.refreshOpenAICodexToken).toHaveBeenCalledExactlyOnceWith("refresh-token");
     expect(
-      runtimeMocks.ensureGlobalUndiciEnvProxyDispatcher.mock.invocationCallOrder[0],
-    ).toBeLessThan(runtimeMocks.refreshOpenAICodexToken.mock.invocationCallOrder[0]);
+      expectDefined(
+        runtimeMocks.ensureGlobalUndiciEnvProxyDispatcher.mock.invocationCallOrder[0],
+        "OpenAI proxy dispatcher invocation",
+      ),
+    ).toBeLessThan(
+      expectDefined(
+        runtimeMocks.refreshOpenAICodexToken.mock.invocationCallOrder[0],
+        "OpenAI token refresh invocation",
+      ),
+    );
   });
-});
 
-describeLive("openai plugin live", () => {
-  it("registers an OpenAI provider that can complete a live request", async () => {
-    const { providers } = registerOpenAIPlugin();
-    const provider = requireRegisteredProvider(providers, "openai");
+  it("registers provider-owned OpenAI tool compat hooks for API and Codex transports", () => {
+    const { provider } = registerOpenAIPluginWithHook();
+    const noParamsTool = {
+      name: "ping",
+      description: "",
+      parameters: {},
+      execute: vi.fn(),
+    } as never;
 
-    const resolved = provider.resolveDynamicModel?.({
-      provider: "openai",
-      modelId: LIVE_MODEL_ID,
-      modelRegistry: createTemplateModelRegistry(LIVE_MODEL_ID),
-    });
-
-    if (!resolved) {
-      throw new Error("openai provider did not resolve the live model");
-    }
-
-    const normalized = provider.normalizeResolvedModel?.({
-      provider: "openai",
-      modelId: resolved.id,
-      model: resolved,
-    });
-
-    expect(normalized).toMatchObject({
-      provider: "openai",
-      id: LIVE_MODEL_ID,
-      api: "openai-responses",
-      baseUrl: "https://api.openai.com/v1",
-    });
-
-    const client = new OpenAI({
-      apiKey: OPENAI_API_KEY,
-      baseURL: normalized?.baseUrl,
-    });
-    const response = await client.responses.create({
-      model: normalized?.id ?? LIVE_MODEL_ID,
-      input: "Reply with exactly OK.",
-      max_output_tokens: 16,
-    });
-
-    expect(response.output_text.trim()).toMatch(/^OK[.!]?$/);
-  }, 30_000);
-
-  it("lists voices and synthesizes audio through the registered speech provider", async () => {
-    const { speechProviders } = registerOpenAIPlugin();
-    const speechProvider = requireRegisteredProvider(speechProviders, "openai");
-
-    const voices = await speechProvider.listVoices?.({});
-    if (!voices) {
-      throw new Error("openai speech provider did not return voices");
-    }
-    expect(voices).toEqual(expect.arrayContaining([expect.objectContaining({ id: "alloy" })]));
-
-    const cfg = createLiveConfig();
-    const ttsConfig = createLiveTtsConfig();
-
-    const audioFile = await speechProvider.synthesize({
-      text: "OpenClaw integration test OK.",
-      cfg,
-      providerConfig: ttsConfig.providerConfigs.openai ?? {},
-      target: "audio-file",
-      timeoutMs: ttsConfig.timeoutMs,
-    });
-    expect(audioFile.outputFormat).toBe("mp3");
-    expect(audioFile.fileExtension).toBe(".mp3");
-    expect(audioFile.audioBuffer.byteLength).toBeGreaterThan(512);
-
-    const telephony = await speechProvider.synthesizeTelephony?.({
-      text: "Telephony check OK.",
-      cfg,
-      providerConfig: ttsConfig.providerConfigs.openai ?? {},
-      timeoutMs: ttsConfig.timeoutMs,
-    });
-    expect(telephony?.outputFormat).toBe("pcm");
-    expect(telephony?.sampleRate).toBe(24_000);
-    expect(telephony?.audioBuffer.byteLength).toBeGreaterThan(512);
-  }, 45_000);
-
-  it("transcribes synthesized speech through the registered media provider", async () => {
-    const { speechProviders, mediaProviders } = registerOpenAIPlugin();
-    const speechProvider = requireRegisteredProvider(speechProviders, "openai");
-    const mediaProvider = requireRegisteredProvider(mediaProviders, "openai");
-
-    const cfg = createLiveConfig();
-    const ttsConfig = createLiveTtsConfig();
-
-    const synthesized = await speechProvider.synthesize({
-      text: "OpenClaw integration test OK.",
-      cfg,
-      providerConfig: ttsConfig.providerConfigs.openai ?? {},
-      target: "audio-file",
-      timeoutMs: ttsConfig.timeoutMs,
-    });
-
-    const transcription = await mediaProvider.transcribeAudio?.({
-      buffer: synthesized.audioBuffer,
-      fileName: "openai-plugin-live.mp3",
-      mime: "audio/mpeg",
-      apiKey: OPENAI_API_KEY,
-      timeoutMs: 30_000,
-    });
-
-    const text = String(transcription?.text ?? "").toLowerCase();
-    expect(text.length).toBeGreaterThan(0);
-    expect(text).toContain("openclaw");
-    expect(text).toMatch(/\bok\b/);
-  }, 45_000);
-
-  it("generates an image through the registered image provider", async () => {
-    const { imageProviders } = registerOpenAIPlugin();
-    const imageProvider = requireRegisteredProvider(imageProviders, "openai");
-
-    const cfg = createLiveConfig();
-    const agentDir = await createTempAgentDir();
-
-    try {
-      const generated = await imageProvider.generateImage({
+    for (const [modelApi, baseUrl] of [
+      ["openai-responses", "https://api.openai.com/v1"],
+      ["openai-chatgpt-responses", "https://chatgpt.com/backend-api"],
+    ]) {
+      const context = {
         provider: "openai",
-        model: LIVE_IMAGE_MODEL,
-        prompt: "Create a minimal flat orange square centered on a white background.",
-        cfg,
-        agentDir,
-        authStore: EMPTY_AUTH_STORE,
-        timeoutMs: 45_000,
-        size: "1024x1024",
+        modelId: "gpt-5.4",
+        modelApi,
+        model: { provider: "openai", api: modelApi, baseUrl, id: "gpt-5.4" },
+        tools: [noParamsTool],
+      } as never;
+      expect(provider.normalizeToolSchemas?.(context)?.[0]?.parameters).toEqual({
+        type: "object",
+        properties: {},
+        required: [],
+        additionalProperties: false,
       });
-
-      expect(generated.model).toBe(LIVE_IMAGE_MODEL);
-      expect(generated.images.length).toBeGreaterThan(0);
-      expect(generated.images[0]?.mimeType).toBe("image/png");
-      expect(generated.images[0]?.buffer.byteLength).toBeGreaterThan(1_000);
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
+      expect(provider.inspectToolSchemas?.(context)).toStrictEqual([]);
     }
-  }, 60_000);
+  });
 
-  it("describes a deterministic image through the registered media provider", async () => {
-    const { mediaProviders } = registerOpenAIPlugin();
-    const mediaProvider = requireRegisteredProvider(mediaProviders, "openai");
+  it.each([
+    ["Platform", "https://api.openai.com/v1", undefined, true],
+    ["Codex OAuth", "https://chatgpt.com/backend-api/codex", undefined, true],
+    ["normalized official endpoint", " https://API.OPENAI.COM./v1/ ", undefined, true],
+    ["custom proxy", "https://openai-proxy.example/v1", undefined, false],
+    ["opted proxy", "https://openai-proxy.example/v1", true, true],
+    ["opted-out Platform", "https://api.openai.com/v1", false, false],
+    ["lookalike host", "https://api.openai.com.example/v1", undefined, false],
+    ["plaintext official endpoint", "http://api.openai.com/v1", undefined, false],
+    ["invalid official path", "https://api.openai.com/not-api", undefined, false],
+    ["unresolved route", undefined, undefined, false],
+  ] as const)(
+    "registers %s cache-TTL eligibility",
+    (_name, baseUrl, supportsPromptCacheKey, expected) => {
+      const { provider } = registerOpenAIPluginWithHook();
+      expect(
+        provider.isCacheTtlEligible?.({
+          provider: " OPENAI ",
+          modelId: "gpt-4o",
+          modelApi: baseUrl?.includes("chatgpt.com")
+            ? "openai-chatgpt-responses"
+            : "openai-responses",
+          baseUrl,
+          supportsPromptCacheKey,
+        }),
+      ).toBe(expected);
+      expect(
+        provider.isCacheTtlEligible?.({
+          provider: "openrouter",
+          modelId: "openai/gpt-4o",
+          baseUrl,
+          supportsPromptCacheKey: true,
+        }),
+      ).toBe(false);
+    },
+  );
 
-    const cfg = createLiveConfig();
-    const agentDir = await createTempAgentDir();
+  it("registers GPT-5 system prompt contributions when the friendly overlay is enabled", () => {
+    const { on, provider } = registerOpenAIPluginWithHook({ personality: "friendly" });
 
-    try {
-      const description = await mediaProvider.describeImage?.({
-        buffer: createReferencePng(),
-        fileName: "reference.png",
-        mime: "image/png",
-        prompt: "Reply with one lowercase word for the dominant center color.",
-        timeoutMs: 30_000,
-        agentDir,
-        cfg,
-        model: LIVE_VISION_MODEL,
-        provider: "openai",
+    expect(on.mock.calls.some((call) => call[0] === "before_prompt_build")).toBe(false);
+
+    const sectionOverrides = { interaction_style: OPENAI_FRIENDLY_PROMPT_OVERLAY };
+    expectOpenAIPromptContribution(provider, sectionOverrides);
+    expect(OPENAI_FRIENDLY_PROMPT_OVERLAY).toContain("Live chat: short, natural, human.");
+    expect(OPENAI_FRIENDLY_PROMPT_OVERLAY).toContain(
+      "No memo voice, long preamble, wall, repetition.",
+    );
+    expect(OPENAI_FRIENDLY_PROMPT_OVERLAY).toContain("Grounded emotion when fitting:");
+    expect(OPENAI_FRIENDLY_PROMPT_OVERLAY).toContain("Sparse natural emoji ok.");
+    expectOpenAIPromptContribution(provider, sectionOverrides, { trigger: "heartbeat" });
+    expectOpenAIPromptContribution(provider, sectionOverrides, { modelId: "openai/gpt-5.4-mini" });
+    for (const modelId of ["gpt-image-1", "openai/gpt-7-x"]) {
+      expect(promptContribution(provider, { modelId })).toBeUndefined();
+    }
+  });
+
+  it("treats mixed-case off values as disabling the friendly prompt overlay", () => {
+    const { provider } = registerOpenAIPluginWithHook({ personality: "Off" });
+    expectOpenAIPromptContribution(provider, {});
+  });
+
+  it("uses live plugin config for GPT-5 prompt overlay mode", () => {
+    const { provider } = registerOpenAIPluginWithHook({ personality: "off" });
+    expectOpenAIPromptContribution(
+      provider,
+      { interaction_style: OPENAI_FRIENDLY_PROMPT_OVERLAY },
+      {
+        config: { plugins: { entries: { openai: { config: { personality: "friendly" } } } } },
+      },
+    );
+  });
+  const nativeModel = {
+    id: "gpt-5.4",
+    name: "GPT-5.4",
+    api: "openai-responses",
+    provider: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200000,
+    maxTokens: 8192,
+  } satisfies ProviderRuntimeModel;
+
+  function turnState(overrides: Partial<ProviderResolveTransportTurnStateContext>) {
+    const { provider } = registerOpenAIPluginWithHook();
+    return provider.resolveTransportTurnState?.({
+      provider: nativeModel.provider,
+      modelId: nativeModel.id,
+      model: nativeModel,
+      sessionId: "session-123",
+      turnId: "turn-123",
+      attempt: 2,
+      transport: "websocket",
+      ...overrides,
+    });
+  }
+
+  it.each([
+    ["openai", "openai-responses", "https://api.openai.com/v1", "websocket"],
+    ["openai", "openai-chatgpt-responses", "https://chatgpt.com/backend-api/codex", "stream"],
+    [
+      "azure-openai-responses",
+      "openai-responses",
+      "https://demo.openai.azure.com/openai/v1",
+      "websocket",
+    ],
+    ["openai", "openai-chatgpt-responses", "https://chatgpt.com/backend-api/codex", "websocket"],
+  ] as const)(
+    "builds native turn state for %s / %s / %s / %s",
+    (provider, api, baseUrl, transport) => {
+      const state = turnState({
+        provider,
+        model: { ...nativeModel, provider, api, baseUrl },
+        transport,
       });
+      const sessionHeaders = {
+        "x-client-request-id": "session-123",
+        "x-openclaw-session-id": "session-123",
+      };
+      expect(state?.headers).toMatchObject({
+        ...sessionHeaders,
+        "x-openclaw-turn-id": "turn-123",
+        "x-openclaw-turn-attempt": "2",
+      });
+      expect(state?.metadata).toMatchObject({
+        openclaw_session_id: "session-123",
+        openclaw_turn_id: "turn-123",
+        openclaw_turn_attempt: "2",
+        openclaw_transport: transport,
+      });
+      if (transport === "websocket") {
+        expect(state?.websocket).toEqual({ headers: sessionHeaders, degradeCooldownMs: 60_000 });
+      }
+    },
+  );
 
-      expect(String(description?.text ?? "").toLowerCase()).toContain("orange");
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  }, 60_000);
+  it("skips turn state for proxy-like OpenAI routes", () => {
+    expect(
+      turnState({
+        model: { ...nativeModel, baseUrl: "https://proxy.example.com/v1" },
+        transport: "stream",
+      }),
+    ).toBeUndefined();
+  });
 });

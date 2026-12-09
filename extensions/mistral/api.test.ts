@@ -1,51 +1,67 @@
 import { describe, expect, it } from "vitest";
-import { applyMistralModelCompat } from "./api.js";
+import {
+  applyMistralModelCompat,
+  MISTRAL_MEDIUM_3_5_ID,
+  MISTRAL_SMALL_4_ID,
+  MISTRAL_SMALL_LATEST_ID,
+} from "./api.js";
 
-function supportsStore(model: { compat?: unknown }): boolean | undefined {
-  return (model.compat as { supportsStore?: boolean } | undefined)?.supportsStore;
-}
-
-function supportsReasoningEffort(model: { compat?: unknown }): boolean | undefined {
-  return (model.compat as { supportsReasoningEffort?: boolean } | undefined)
-    ?.supportsReasoningEffort;
-}
-
-function maxTokensField(model: {
-  compat?: unknown;
-}): "max_completion_tokens" | "max_tokens" | undefined {
-  return (model.compat as { maxTokensField?: "max_completion_tokens" | "max_tokens" } | undefined)
-    ?.maxTokensField;
-}
+const transportCompat = {
+  supportsStore: false,
+  supportsPromptCacheKey: true,
+  supportsLongCacheRetention: false,
+  maxTokensField: "max_tokens",
+} as const;
 
 describe("applyMistralModelCompat", () => {
   it("applies the Mistral request-shape compat flags", () => {
-    const normalized = applyMistralModelCompat({});
-    expect(supportsStore(normalized)).toBe(false);
-    expect(supportsReasoningEffort(normalized)).toBe(false);
-    expect(maxTokensField(normalized)).toBe("max_tokens");
+    expect(applyMistralModelCompat({})).toEqual({
+      compat: { ...transportCompat, supportsReasoningEffort: false },
+    });
   });
+
+  it.each([MISTRAL_SMALL_LATEST_ID, MISTRAL_SMALL_4_ID, MISTRAL_MEDIUM_3_5_ID])(
+    "applies reasoning compat and overrides unsafe flags for %s",
+    (id) => {
+      const normalized = applyMistralModelCompat({
+        id,
+        compat: {
+          supportsStore: true,
+          supportsReasoningEffort: false,
+          maxTokensField: "max_completion_tokens" as const,
+        },
+      });
+      expect(normalized.compat).toEqual({
+        ...transportCompat,
+        supportsReasoningEffort: true,
+        reasoningEffortMap: {
+          off: "none",
+          minimal: "none",
+          low: "high",
+          medium: "high",
+          high: "high",
+          xhigh: "high",
+          adaptive: "high",
+          max: "high",
+        },
+      });
+    },
+  );
 
   it("overrides explicit compat values that would trigger 422s", () => {
     const normalized = applyMistralModelCompat({
+      id: "mistral-large-latest",
       compat: {
         supportsStore: true,
         supportsReasoningEffort: true,
         maxTokensField: "max_completion_tokens" as const,
       },
     });
-    expect(supportsStore(normalized)).toBe(false);
-    expect(supportsReasoningEffort(normalized)).toBe(false);
-    expect(maxTokensField(normalized)).toBe("max_tokens");
+    expect(normalized.compat).toEqual({ ...transportCompat, supportsReasoningEffort: false });
   });
 
   it("returns the same object when the compat patch is already present", () => {
-    const model = {
-      compat: {
-        supportsStore: false,
-        supportsReasoningEffort: false,
-        maxTokensField: "max_tokens" as const,
-      },
-    };
+    const model = { compat: { ...transportCompat, supportsReasoningEffort: false } };
     expect(applyMistralModelCompat(model)).toBe(model);
   });
 });

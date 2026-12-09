@@ -1,218 +1,240 @@
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bundledPluginFile, bundledPluginRoot } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, expect, it, vi } from "vitest";
 import {
+  collectBundledPluginBuildEntries,
+  collectRootPackageExcludedExtensionDirs,
+} from "../scripts/lib/bundled-plugin-build-entries.mjs";
+import { collectClawHubPublishablePluginPackages } from "../scripts/lib/plugin-clawhub-release.ts";
+import {
+  assertPluginReleaseDependencyFreshness,
   collectChangedExtensionIdsFromPaths,
+  collectPluginReleasePlan,
+  collectPublishablePluginPackages,
   collectPublishablePluginPackageErrors,
-  parsePluginReleaseArgs,
-  parsePluginReleaseSelection,
-  parsePluginReleaseSelectionMode,
-  resolveChangedPublishablePluginPackages,
   resolveSelectedPublishablePluginPackages,
   type PublishablePluginPackage,
 } from "../scripts/lib/plugin-npm-release.ts";
-import { bundledPluginFile, bundledPluginRoot } from "./helpers/bundled-plugin-paths.js";
+import type { PluginPackageJson } from "../scripts/lib/plugin-publication-collector.ts";
+import { isExternallyDistributedPlugin } from "../src/plugins/official-external-plugin-catalog.js";
+import { createDeferred } from "./helpers/promise.js";
+import { writePublishablePluginFixture } from "./helpers/publishable-plugin-fixture.js";
+import { cleanupTempDirs, makeTempDir as makeTempRepoRoot } from "./helpers/temp-dir.js";
 
-describe("parsePluginReleaseSelection", () => {
-  it("returns an empty list for blank input", () => {
-    expect(parsePluginReleaseSelection("")).toEqual([]);
-    expect(parsePluginReleaseSelection("   ")).toEqual([]);
-    expect(parsePluginReleaseSelection(undefined)).toEqual([]);
-  });
-
-  it("dedupes and sorts comma or whitespace separated package names", () => {
-    expect(
-      parsePluginReleaseSelection(" @openclaw/zalo, @openclaw/feishu  @openclaw/zalo "),
-    ).toEqual(["@openclaw/feishu", "@openclaw/zalo"]);
-  });
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
 });
 
-describe("parsePluginReleaseSelectionMode", () => {
-  it("accepts the supported explicit selection modes", () => {
-    expect(parsePluginReleaseSelectionMode("selected")).toBe("selected");
-    expect(parsePluginReleaseSelectionMode("all-publishable")).toBe("all-publishable");
+const tempDirs: string[] = [];
+const version = "2026.4.10";
+const makeRepo = () => makeTempRepoRoot(tempDirs, "openclaw-plugin-npm-release-");
+const makePlugin = (extensionId: string): PublishablePluginPackage => ({
+  extensionId,
+  packageDir: bundledPluginRoot(extensionId),
+  packageName: `@openclaw/${extensionId}`,
+  version: "2026.6.11",
+  channel: "stable",
+  publishTag: "latest",
+});
+const allPublishable = () =>
+  collectPublishablePluginPackages().concat(collectClawHubPublishablePluginPackages());
+const readPackage = (packageDir: string): PluginPackageJson =>
+  JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
+const isExternal = (pluginId: string, packageJson: PluginPackageJson) =>
+  isExternallyDistributedPlugin({
+    pluginId,
+    packageName: packageJson.name,
+    packageBuild: packageJson.openclaw?.build,
   });
 
-  it("rejects unsupported selection modes", () => {
-    expect(() => parsePluginReleaseSelectionMode("all")).toThrowError(
-      'Unknown selection mode: all. Expected "selected" or "all-publishable".',
-    );
-  });
+afterEach(() => {
+  vi.mocked(execFileSync).mockReset();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  cleanupTempDirs(tempDirs);
 });
 
-describe("parsePluginReleaseArgs", () => {
-  it("rejects blank explicit plugin selections", () => {
-    expect(() => parsePluginReleaseArgs(["--plugins", "   "])).toThrowError(
-      "`--plugins` must include at least one package name.",
-    );
+it("requires the external plugin package compatibility contract for npm publish", () => {
+  const { extensionId, packageDir } = writePublishablePluginFixture(makeRepo(), {
+    extensionId: "voice-call",
+    version: "2026.5.1-beta.1",
+    publishTo: "npm",
   });
-
-  it("requires plugin names for selected explicit publish mode", () => {
-    expect(() => parsePluginReleaseArgs(["--selection-mode", "selected"])).toThrowError(
-      "`--selection-mode selected` requires `--plugins`.",
-    );
+  const packageJson = readPackage(packageDir);
+  delete packageJson.openclaw?.compat;
+  delete packageJson.openclaw?.build;
+  const errors = collectPublishablePluginPackageErrors({
+    extensionId,
+    packageDir,
+    readmeText: "# Voice call\n",
+    packageJson,
   });
+  expect(errors).toEqual([
+    "openclaw.compat.pluginApi is required for external code plugin packages.",
+    "openclaw.build.openclawVersion is required for external code plugin packages.",
+  ]);
+});
 
-  it("rejects plugin names when all-publishable mode is selected", () => {
-    expect(() =>
-      parsePluginReleaseArgs([
-        "--selection-mode",
-        "all-publishable",
-        "--plugins",
-        "@openclaw/zalo",
-      ]),
-    ).toThrowError("`--selection-mode all-publishable` must not be combined with `--plugins`.");
+it("warns once per stale dependency without blocking or inspecting Git", () => {
+  const plugin: PublishablePluginPackage = {
+    ...makePlugin("codex"),
+    requiredLatestDependencies: [{ packageName: "@openai/codex", version: "0.139.0" }],
+  };
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const git = vi.mocked(execFileSync).mockImplementation(() => {
+    throw new Error("not a Git checkout");
   });
+  const resolveLatest = vi.fn(() => "0.153.0");
+  const warnings = assertPluginReleaseDependencyFreshness(
+    [plugin, { ...plugin, packageName: "@openclaw/another-harness" }],
+    "release check",
+    resolveLatest,
+  );
 
-  it("parses explicit all-publishable mode", () => {
-    expect(parsePluginReleaseArgs(["--selection-mode", "all-publishable"])).toMatchObject({
-      selectionMode: "all-publishable",
-      selection: [],
-      pluginsFlagProvided: false,
+  expect(warnings).toEqual([
+    '@openclaw/codex@2026.6.11: @openai/codex pinned "0.139.0", npm latest is "0.153.0". Freshness is advisory; retain the release-validated pin.',
+    '@openclaw/another-harness@2026.6.11: @openai/codex pinned "0.139.0", npm latest is "0.153.0". Freshness is advisory; retain the release-validated pin.',
+  ]);
+  expect(warn.mock.calls).toEqual(
+    warnings.map((warning) => [`release check: warning: ${warning}`]),
+  );
+  expect(resolveLatest).toHaveBeenCalledExactlyOnceWith("@openai/codex");
+  expect(git).not.toHaveBeenCalled();
+});
+
+it("fails closed when the registry refuses the published-version lookup", async () => {
+  const repoDir = makeRepo();
+  writePublishablePluginFixture(repoDir, { version, publishTo: "npm" });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+
+  await expect(collectPluginReleasePlan({ rootDir: repoDir })).rejects.toThrow(
+    "npm registry returned HTTP 401",
+  );
+});
+
+it("bounds parallel registry reads and partitions every selected package", async () => {
+  const repoDir = makeRepo();
+  const names = Array.from({ length: 10 }, (_, index) => {
+    const extensionId = `demo-${index}`;
+    return writePublishablePluginFixture(repoDir, { extensionId, version, publishTo: "npm" })
+      .packageName;
+  });
+  const release = createDeferred();
+  let active = 0;
+  let maximumActive = 0;
+  const fetchMock = vi.fn(async (url: string) => {
+    active += 1;
+    maximumActive = Math.max(maximumActive, active);
+    await release.promise;
+    active -= 1;
+    const name = decodeURIComponent(new URL(url).pathname.slice(1));
+    if (name === names[0]) {
+      return new Response(null, { status: 404 });
+    }
+    const versions = names.indexOf(name) % 2 === 0 ? { [version]: { version } } : {};
+    return Response.json({ versions });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const pending = collectPluginReleasePlan({ rootDir: repoDir });
+  try {
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(8));
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  const plan = await pending;
+
+  expect(maximumActive).toBe(8);
+  expect(plan.all.map((plugin) => plugin.packageName)).toEqual(names);
+  expect(plan.candidates.map((plugin) => plugin.packageName)).toEqual(
+    names.filter((_, index) => index === 0 || index % 2 === 1),
+  );
+  expect(plan.skippedPublished.map((plugin) => plugin.packageName)).toEqual(
+    names.filter((_, index) => index !== 0 && index % 2 === 0),
+  );
+  expect(fetchMock).toHaveBeenCalledTimes(names.length);
+});
+
+it("rejects duplicate npm package names from different plugin directories", () => {
+  const repoDir = makeRepo();
+  for (const extensionId of ["demo-one", "demo-two"]) {
+    writePublishablePluginFixture(repoDir, {
+      extensionId,
+      packageName: "@openclaw/shared-plugin",
+      version,
+      publishTo: "npm",
     });
-  });
+  }
+
+  expect(() => collectPublishablePluginPackages(repoDir)).toThrow(
+    "package @openclaw/shared-plugin is declared by multiple plugin sources: demo-one (extensions/demo-one), demo-two (extensions/demo-two).",
+  );
 });
 
-describe("collectPublishablePluginPackageErrors", () => {
-  it("accepts a valid publishable plugin package candidate", () => {
-    expect(
-      collectPublishablePluginPackageErrors({
-        extensionId: "zalo",
-        packageDir: bundledPluginRoot("zalo"),
-        packageJson: {
-          name: "@openclaw/zalo",
-          version: "2026.3.15",
-          openclaw: {
-            extensions: ["./index.ts"],
-            release: {
-              publishToNpm: true,
-            },
-          },
-        },
+it("keeps publishable plugin dist trees out of the core npm package unless bundled", () => {
+  const excludedDirs = collectRootPackageExcludedExtensionDirs();
+  for (const plugin of allPublishable()) {
+    expect(excludedDirs.has(plugin.extensionId), plugin.extensionId).toBe(
+      isExternal(plugin.extensionId, {
+        ...readPackage(plugin.packageDir),
+        name: plugin.packageName,
       }),
-    ).toEqual([]);
-  });
-
-  it("flags invalid publishable plugin metadata", () => {
-    expect(
-      collectPublishablePluginPackageErrors({
-        extensionId: "broken",
-        packageDir: bundledPluginRoot("broken"),
-        packageJson: {
-          name: "broken",
-          version: "latest",
-          private: true,
-          openclaw: {
-            extensions: [""],
-            release: {
-              publishToNpm: true,
-            },
-          },
-        },
-      }),
-    ).toEqual([
-      'package name must start with "@openclaw/"; found "broken".',
-      "package.json private must not be true.",
-      'package.json version must match YYYY.M.D, YYYY.M.D-N, or YYYY.M.D-beta.N; found "latest".',
-      "openclaw.extensions must contain only non-empty strings.",
-    ]);
-  });
+    );
+  }
 });
 
-describe("resolveSelectedPublishablePluginPackages", () => {
-  const publishablePlugins: PublishablePluginPackage[] = [
-    {
-      extensionId: "feishu",
-      packageDir: bundledPluginRoot("feishu"),
-      packageName: "@openclaw/feishu",
-      version: "2026.3.15",
-      channel: "stable",
-      publishTag: "latest",
-    },
-    {
-      extensionId: "zalo",
-      packageDir: bundledPluginRoot("zalo"),
-      packageName: "@openclaw/zalo",
-      version: "2026.3.15-beta.1",
-      channel: "beta",
-      publishTag: "beta",
-    },
+it("keeps deferred publication targets bundled with staged release metadata", () => {
+  const bundledIds = new Set(collectBundledPluginBuildEntries({ env: {} }).map(({ id }) => id));
+  const excludedDirs = collectRootPackageExcludedExtensionDirs();
+  const publicationIds = new Set(allPublishable().map(({ extensionId }) => extensionId));
+  for (const { id, minHostVersion, publishToNpm = true } of [
+    { id: "cua-computer", minHostVersion: ">=2026.9.6", publishToNpm: false },
+    { id: "logbook", minHostVersion: ">=2026.9.5" },
+    { id: "memory-wiki", minHostVersion: ">=2026.9.4" },
+    { id: "onepassword", minHostVersion: ">=2026.9.4" },
+  ]) {
+    const packageJson = readPackage(join("extensions", id));
+    expect(packageJson, id).toMatchObject({
+      name: `@openclaw/${id}`,
+      openclaw: {
+        build: { bundledDist: true },
+        install: { minHostVersion },
+        release: { publishToNpm, publishToClawHub: true },
+      },
+    });
+    expect(
+      {
+        bundled: bundledIds.has(id),
+        excluded: excludedDirs.has(id),
+        published: publicationIds.has(id),
+        external: isExternal(id, packageJson),
+      },
+      id,
+    ).toEqual({ bundled: true, excluded: false, published: false, external: false });
+  }
+});
+
+it("rejects duplicate selected package provenance instead of choosing the last entry", () => {
+  const firstPlugin = makePlugin("feishu");
+  const plugins = [
+    firstPlugin,
+    { ...firstPlugin, extensionId: "feishu-shadow", packageDir: "extensions/feishu-shadow" },
   ];
-
-  it("returns all publishable plugins when no selection is provided", () => {
-    expect(
-      resolveSelectedPublishablePluginPackages({
-        plugins: publishablePlugins,
-        selection: [],
-      }),
-    ).toEqual(publishablePlugins);
-  });
-
-  it("filters by selected publishable package names", () => {
-    expect(
-      resolveSelectedPublishablePluginPackages({
-        plugins: publishablePlugins,
-        selection: ["@openclaw/zalo"],
-      }),
-    ).toEqual([publishablePlugins[1]]);
-  });
-
-  it("throws when the selection contains an unknown package name", () => {
-    expect(() =>
-      resolveSelectedPublishablePluginPackages({
-        plugins: publishablePlugins,
-        selection: ["@openclaw/missing"],
-      }),
-    ).toThrowError("Unknown or non-publishable plugin package selection: @openclaw/missing.");
-  });
+  expect(() =>
+    resolveSelectedPublishablePluginPackages({ plugins, selection: ["@openclaw/feishu"] }),
+  ).toThrow("Plugin selection has conflicting plugin package provenance");
 });
 
-describe("collectChangedExtensionIdsFromPaths", () => {
-  it("extracts unique extension ids from changed extension paths", () => {
-    expect(
-      collectChangedExtensionIdsFromPaths([
-        bundledPluginFile("zalo", "index.ts"),
-        bundledPluginFile("zalo", "package.json"),
-        bundledPluginFile("feishu", "src/client.ts"),
-        "docs/reference/RELEASING.md",
-      ]),
-    ).toEqual(["feishu", "zalo"]);
-  });
-});
-
-describe("resolveChangedPublishablePluginPackages", () => {
-  const publishablePlugins: PublishablePluginPackage[] = [
-    {
-      extensionId: "feishu",
-      packageDir: bundledPluginRoot("feishu"),
-      packageName: "@openclaw/feishu",
-      version: "2026.3.15",
-      channel: "stable",
-      publishTag: "latest",
-    },
-    {
-      extensionId: "zalo",
-      packageDir: bundledPluginRoot("zalo"),
-      packageName: "@openclaw/zalo",
-      version: "2026.3.15-beta.1",
-      channel: "beta",
-      publishTag: "beta",
-    },
+it("extracts unique extension ids from changed extension paths", () => {
+  const paths = [
+    bundledPluginFile("zalo", "index.ts"),
+    bundledPluginFile("zalo", "package.json"),
+    bundledPluginFile("feishu", "src/client.ts"),
+    "docs/reference/RELEASING.md",
   ];
-
-  it("returns only changed publishable plugins", () => {
-    expect(
-      resolveChangedPublishablePluginPackages({
-        plugins: publishablePlugins,
-        changedExtensionIds: ["zalo"],
-      }),
-    ).toEqual([publishablePlugins[1]]);
-  });
-
-  it("returns an empty list when no publishable plugins changed", () => {
-    expect(
-      resolveChangedPublishablePluginPackages({
-        plugins: publishablePlugins,
-        changedExtensionIds: [],
-      }),
-    ).toEqual([]);
-  });
+  expect(collectChangedExtensionIdsFromPaths(paths)).toEqual(["feishu", "zalo"]);
 });

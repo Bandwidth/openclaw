@@ -1,1294 +1,2176 @@
-import { rm } from "node:fs/promises";
-import type { PluginInteractiveTelegramHandlerContext } from "openclaw/plugin-sdk/core";
+import {
+  createEmptyPluginRegistry,
+  withPluginRuntimeRegistryScope,
+} from "openclaw/plugin-sdk/channel-test-helpers";
+import { buildCommandsMessagePaginated } from "openclaw/plugin-sdk/command-status";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
   clearPluginInteractiveHandlers,
   registerPluginInteractiveHandler,
+  registerPluginCommand,
 } from "openclaw/plugin-sdk/plugin-runtime";
-import { expectChannelInboundContextContract as expectInboundContextContract } from "openclaw/plugin-sdk/testing";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { escapeRegExp, formatEnvelopeTimestamp } from "../../../test/helpers/envelope-timestamp.js";
+import {
+  closeOpenClawStateDatabaseForTest,
+  createPluginStateKeyedStoreForTests,
+  resetPluginStateStoreForTests,
+} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import {
+  createNonExitingRuntimeEnv,
+  mockPublishedModelRuntimeForTest,
+} from "openclaw/plugin-sdk/plugin-test-runtime";
+import type { MsgContext } from "openclaw/plugin-sdk/reply-runtime";
+import {
+  getSessionEntryAsync,
+  listSessionEntries,
+  normalizeSessionDeliveryState,
+  upsertSessionEntry,
+} from "openclaw/plugin-sdk/session-store-runtime";
+import { appendSessionTranscriptMessageByIdentity } from "openclaw/plugin-sdk/session-transcript-runtime";
+import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { mockPinnedHostnameResolution } from "openclaw/plugin-sdk/test-env";
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
+import { createOpenClawTestState, type OpenClawTestState } from "openclaw/plugin-sdk/test-state";
+import {
+  registerSessionBindingAdapter,
+  type SessionBindingAdapter,
+  type SessionBindingRecord,
+  unregisterSessionBindingAdapter,
+} from "openclaw/plugin-sdk/thread-bindings-runtime";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from "vitest";
+import { makeUserMessage } from "../../test-support/message-fixtures.test-support.js";
+import { buildTelegramApprovalCallbackData } from "./approval-callback-data.js";
+import type { TelegramBotFixtureMocks } from "./bot-module-mocks.test-support.js";
+import {
+  makeDirectTelegramConfig,
+  makeTelegramConfig,
+  type TelegramChannelConfig,
+} from "./bot.config.test-support.js";
+import { telegramBotInfoForTest } from "./bot.create-telegram-bot.test-support.js";
+import { createDirectDispatchContext } from "./bot.direct-dispatch.test-support.js";
+import { registerTelegramModelPickerCases } from "./bot.model-picker.test-support.js";
+import {
+  ada,
+  botIdentity,
+  groupCallbackConfig,
+  inboundMessage,
+  openDirect,
+  photoReply,
+  questionCallbackConfig,
+  createReplyPhotoMessage,
+  createTelegramCallbackContext,
+  makeTelegramKeyedStoreTestMock,
+  runTelegramChannelInboundEventWithHarness,
+} from "./bot.test-helpers.js";
+import {
+  resolveTelegramTargetSession,
+  resolveTelegramConversationRoute,
+} from "./conversation-route.js";
+import type {
+  TelegramInteractiveHandlerContext,
+  TelegramInteractiveHandlerRegistration,
+} from "./interactive-dispatch.js";
+import { buildTelegramOpaqueCallbackData } from "./native-command-callback-data.js";
+import { recordTelegramPollRegistryEntry } from "./poll-registry.js";
+import {
+  setTelegramPluginStateRuntimeForTests,
+  setTelegramPollRegistryRuntimeForTests,
+} from "./runtime-state.test-support.js";
+import { clearTelegramRuntimeForTest as clearTelegramRuntime } from "./runtime.test-support.js";
+
+const questionGatewayHoisted = vi.hoisted(() => ({
+  resolveQuestionOverGatewaySpy: vi.fn(async () => ({
+    status: "answered" as const,
+    questionId: "target",
+    optionValue: "Production",
+  })),
+}));
+
+vi.mock("openclaw/plugin-sdk/question-gateway-runtime", () => ({
+  questionGatewayRuntime: {
+    resolveOption: questionGatewayHoisted.resolveQuestionOverGatewaySpy,
+  },
+}));
+
+vi.mock("openclaw/plugin-sdk/channel-inbound", async () => {
+  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/channel-inbound")>(
+    "openclaw/plugin-sdk/channel-inbound",
+  );
+  return {
+    ...actual,
+    runChannelInboundEvent: async (params: Parameters<typeof actual.runChannelInboundEvent>[0]) => {
+      const harness = await import("./bot.create-telegram-bot.test-harness.js");
+      return await runTelegramChannelInboundEventWithHarness(
+        actual,
+        params,
+        harness.dispatchReplyWithBufferedBlockDispatcher,
+      );
+    },
+  };
+});
+
 const {
   answerCallbackQuerySpy,
-  commandSpy,
+  deleteBusinessMessagesSpy,
+  deleteMessageSpy,
+  dispatchReplyWithBufferedBlockDispatcher,
   editMessageReplyMarkupSpy,
   editMessageTextSpy,
   enqueueSystemEventSpy,
   getFileSpy,
   getChatSpy,
   getLoadConfigMock,
-  getReadChannelAllowFromStoreMock,
   getOnHandler,
-  listSkillCommandsForAgents,
+  mockTelegramDirectDelivery,
+  prepareSkillCommandsForAgents,
   onSpy,
+  getReadChannelAllowFromStoreMock,
   replySpy,
+  resolveExecApprovalSpy,
   sendMessageSpy,
-  setMyCommandsSpy,
   telegramBotDepsForTest,
-  telegramBotRuntimeForTest,
-  wasSentByBot,
 } = await import("./bot.create-telegram-bot.test-harness.js");
+const { runWithTelegramSpooledReplayUpdate, runWithTelegramUpdateProcessingFrame } =
+  await import("./bot-processing-outcome.js");
 
-let listNativeCommandSpecs: typeof import("../../../src/auto-reply/commands-registry.js").listNativeCommandSpecs;
-let listNativeCommandSpecsForConfig: typeof import("../../../src/auto-reply/commands-registry.js").listNativeCommandSpecsForConfig;
-let loadSessionStore: typeof import("../../../src/config/sessions.js").loadSessionStore;
-let normalizeTelegramCommandName: typeof import("openclaw/plugin-sdk/config-runtime").normalizeTelegramCommandName;
-let createTelegramBotBase: typeof import("./bot.js").createTelegramBot;
-let setTelegramBotRuntimeForTest: typeof import("./bot.js").setTelegramBotRuntimeForTest;
+let createTelegramBotBase: typeof import("./bot-core.js").createTelegramBotCore;
 let createTelegramBot: (
-  opts: Parameters<typeof import("./bot.js").createTelegramBot>[0],
-) => ReturnType<typeof import("./bot.js").createTelegramBot>;
+  opts: import("./bot.types.js").TelegramBotOptions,
+) => ReturnType<typeof import("./bot-core.js").createTelegramBotCore>;
 
 const loadConfig = getLoadConfigMock();
-const readChannelAllowFromStore = getReadChannelAllowFromStoreMock();
+const INFO_EMOJI = "\u{2139}\u{FE0F}";
+const emptyKeyboard = { reply_markup: { inline_keyboard: [] } };
+const groupChat = { id: -100999, type: "supergroup", title: "Test Group" };
 
-function resolveSkillCommands(config: Parameters<typeof listNativeCommandSpecsForConfig>[0]) {
-  void config;
-  return listSkillCommandsForAgents() as NonNullable<
-    Parameters<typeof listNativeCommandSpecsForConfig>[1]
-  >["skillCommands"];
+function messageContext(message: Record<string, unknown>) {
+  return { message, me: { username: "openclaw_bot" }, getFile: getEmptyTelegramFile };
 }
 
+function makeCallbackContext(
+  id: string,
+  data: string,
+  message: Record<string, unknown>,
+  from?: Record<string, unknown>,
+) {
+  return createTelegramCallbackContext({ id, data, message, ...(from ? { from } : {}) });
+}
+
+function smartReplyContext(id: string, text: string) {
+  return makeCallbackContext(
+    id,
+    `openclaw-smart-replies:v1:${Buffer.from(text).toString("base64")}`,
+    {
+      chat: { id: 9, type: "private" },
+      message_id: 11,
+      text: "Pick a direction",
+    },
+  );
+}
+
+async function flushDebounce(timer: MockInstance<typeof globalThis.setTimeout>, delay: number) {
+  const index = timer.mock.calls.findLastIndex((call) => call[1] === delay);
+  const flush = index >= 0 ? timer.mock.calls[index]?.[0] : undefined;
+  if (index >= 0) {
+    clearTimeout(timer.mock.results[index]?.value as ReturnType<typeof setTimeout>);
+  }
+  expect(flush).toBeTypeOf("function");
+  if (typeof flush === "function") {
+    await Promise.resolve(flush());
+  }
+}
+
+function expectNoCalls(...spies: MockCallSource[]) {
+  for (const spy of spies) {
+    expect(spy).not.toHaveBeenCalled();
+  }
+}
+
+function mockTelegramConfig(
+  telegram: TelegramChannelConfig,
+  config: Omit<OpenClawConfig, "channels"> = {},
+) {
+  loadConfig.mockReturnValue(makeTelegramConfig(telegram, config));
+}
+
+type TelegramCallbackQueryOverrides = {
+  id: string;
+  data: string;
+  from?: Record<string, unknown>;
+  message?: Record<string, unknown>;
+};
+
+type TelegramApprovalResolution = Awaited<ReturnType<typeof resolveExecApprovalSpy>>;
+
+function resolvedApprovalError() {
+  return Object.assign(new Error("approval already resolved"), {
+    gatewayCode: "INVALID_REQUEST",
+    details: { reason: "APPROVAL_ALREADY_RESOLVED" },
+  });
+}
+
+function approvalResolution(
+  id: string,
+  applied: boolean,
+  outcome: { status: "allowed"; decision: "allow-once" } | { status: "denied"; decision: "deny" },
+  commandText: string,
+  includePreview = true,
+): TelegramApprovalResolution {
+  return {
+    applied,
+    approval: {
+      id,
+      urlPath: `/approve/${encodeURIComponent(id)}`,
+      createdAtMs: 1,
+      expiresAtMs: 60_000,
+      resolvedAtMs: 2,
+      reason: "user",
+      ...outcome,
+      presentation: {
+        kind: "exec",
+        commandText,
+        ...(includePreview ? { commandPreview: commandText } : {}),
+        allowedDecisions: ["allow-once", "deny"],
+      },
+    },
+  };
+}
+
+const TELEGRAM_POLL_REGISTRY_NAMESPACE = "telegram.poll-registry";
+const TELEGRAM_POLL_REGISTRY_MAX_ENTRIES = 10_000;
+
+type TelegramPollRegistryEntry = Omit<
+  Parameters<typeof recordTelegramPollRegistryEntry>[0],
+  "accountId" | "env"
+>;
+
+function pollVote(
+  poll_id: string,
+  user: { id: number; first_name: string; username?: string; is_bot?: boolean },
+) {
+  return { poll_id, option_ids: [0], user };
+}
+
+function makeTelegramPollRegistryEntry(
+  overrides: Pick<TelegramPollRegistryEntry, "messageId" | "pollId"> &
+    Partial<Omit<TelegramPollRegistryEntry, "messageId" | "pollId">>,
+): TelegramPollRegistryEntry {
+  return {
+    chat: { id: 9876, type: "private", first_name: "Ada" },
+    threadSpec: { scope: "dm" },
+    question: "Ready?",
+    options: ["Yes", "No"],
+    ...overrides,
+  };
+}
+
+function waitForReplyCalls(count: number) {
+  const done = Promise.withResolvers<void>();
+  let seen = 0;
+  replySpy.mockImplementation(async (_ctx, opts) => {
+    await opts?.onReplyStart?.();
+    seen += 1;
+    if (seen >= count) {
+      done.resolve();
+    }
+    return undefined;
+  });
+  return done.promise;
+}
+
+function getTelegramCallbackHandlerForTests() {
+  return getOnHandler("callback_query") as (ctx: Record<string, unknown>) => Promise<void>;
+}
+
+async function createTelegramPluginCallbackHandler(params: {
+  handler: TelegramInteractiveHandlerRegistration["handler"];
+  namespace?: string;
+  pluginId?: string;
+  pluginRoot?: string;
+  config?: NonNullable<Parameters<typeof createTelegramBot>[0]["config"]>;
+}) {
+  registerPluginInteractiveHandler(
+    params.pluginId ?? "codex-plugin",
+    {
+      channel: "telegram",
+      namespace: params.namespace ?? "codexapp",
+      handler: params.handler as never,
+    },
+    params.pluginRoot ? { pluginRoot: params.pluginRoot } : undefined,
+  );
+  await createTelegramBot({
+    token: "tok",
+    config: params.config ?? {
+      channels: { telegram: openDirect() },
+    },
+  });
+  return getTelegramCallbackHandlerForTests();
+}
+
+function makeExecApprovalTelegramConfig(
+  overrides: TelegramChannelConfig = {},
+): TelegramChannelConfig {
+  return {
+    dmPolicy: "open",
+    allowFrom: ["*"],
+    execApprovals: { enabled: true, approvers: ["9"], target: "dm" },
+    ...overrides,
+  };
+}
+
+function makeModelPickerConfig(
+  storePath: string,
+  overrides: {
+    config?: Omit<OpenClawConfig, "agents" | "channels" | "session">;
+    defaultModel?: string;
+    models?: Record<string, { agentRuntime?: { id: string } }>;
+    omitModels?: boolean;
+    telegram?: TelegramChannelConfig;
+  } = {},
+): OpenClawConfig {
+  const {
+    config,
+    defaultModel = "anthropic/claude-opus-4-6",
+    models = { "anthropic/claude-opus-4-6": {}, "openai/gpt-5.4": {} },
+    omitModels,
+    telegram = openDirect(),
+  } = overrides;
+  return {
+    ...config,
+    agents: { defaults: { model: defaultModel, ...(!omitModels && { models }) } },
+    channels: { telegram },
+    session: { store: storePath },
+  };
+}
+
+function makeDirectTelegramMessageContext(message: Record<string, unknown>) {
+  return {
+    ...messageContext({
+      chat: { id: 7771, type: "private" },
+      from: { id: 202, is_bot: false, first_name: "Kesava" },
+      ...message,
+    }),
+    me: { id: 999, username: "openclaw_bot" },
+  };
+}
+
+function makeTelegramTransport(fetch: typeof globalThis.fetch) {
+  return {
+    fetch,
+    sourceFetch: fetch,
+    close: async () => {},
+  };
+}
+
+function pngResponse() {
+  return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+    status: 200,
+    headers: { "content-type": "image/png" },
+  });
+}
+
+function pinMediaHostname() {
+  const pinned = mockPinnedHostnameResolution();
+  return { [Symbol.dispose]: () => pinned.mockRestore() };
+}
+
+async function createMessageHandler(
+  options: Omit<Parameters<typeof createTelegramBot>[0], "token"> = {},
+) {
+  await createTelegramBot({ token: "tok", ...options });
+  return getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
+}
+
+async function createCallbackHandler(
+  options: Omit<Parameters<typeof createTelegramBot>[0], "token"> = {},
+) {
+  await createTelegramBot({ token: "tok", ...options });
+  return getTelegramCallbackHandlerForTests();
+}
+
+const getEmptyTelegramFile = async () => ({
+  download: async () => new Uint8Array(),
+});
+
+let telegramTestStoreSequence = 0;
+
+function createTelegramTestStorePath(label: string): string {
+  telegramTestStoreSequence += 1;
+  return telegramTestState.path(`${label}-${telegramTestStoreSequence}.json`);
+}
+
+async function installTelegramPollRegistryForTests(entry?: TelegramPollRegistryEntry) {
+  setTelegramPluginStateRuntimeForTests();
+  const store = createPluginStateKeyedStoreForTests<TelegramPollRegistryEntry>("telegram", {
+    namespace: TELEGRAM_POLL_REGISTRY_NAMESPACE,
+    maxEntries: TELEGRAM_POLL_REGISTRY_MAX_ENTRIES,
+    overflowPolicy: "reject-new",
+  });
+  await store.clear();
+  if (entry) {
+    await recordTelegramPollRegistryEntry(entry);
+  }
+  return store;
+}
+
+function getTelegramPollAnswerHandlerForTests() {
+  return getOnHandler("poll_answer") as (ctx: Record<string, unknown>) => Promise<void>;
+}
+
+function getTelegramPollHandlerForTests() {
+  return getOnHandler("poll") as (ctx: Record<string, unknown>) => Promise<void>;
+}
+
+type MockCallSource = {
+  mock: {
+    calls: ReadonlyArray<ReadonlyArray<unknown>>;
+  };
+};
+
+const requireRecord = createRequireRecord("object", "expected-label");
+
+function requireArray(value: unknown, label: string): unknown[] {
+  expect(Array.isArray(value), label).toBe(true);
+  return value as unknown[];
+}
+
+function mockArg(source: MockCallSource, callIndex: number, argIndex: number, label: string) {
+  const call = source.mock.calls[callIndex];
+  if (!call) {
+    throw new Error(`expected mock call: ${label}`);
+  }
+  return call[argIndex];
+}
+
+function firstEditMessageTextArg(argIndex: number) {
+  return mockArg(editMessageTextSpy, 0, argIndex, "edit message text");
+}
+
+function replyContext(index = 0): MsgContext {
+  return mockArg(replySpy, index, 0, "replySpy call") as MsgContext;
+}
+
+function expectModelPin(storePath: string, modelOverride: string) {
+  expect(listSessionEntries({ storePath })[0]?.entry).toMatchObject({
+    providerOverride: "openai",
+    modelOverride,
+    modelOverrideSource: "user",
+  });
+}
+
+async function writeDirectTelegramTranscriptContext(params: {
+  cfg: OpenClawConfig;
+  storePath: string;
+  chatId: number;
+  senderId: number;
+  sessionId: string;
+  text: string;
+  timestamp: number;
+}) {
+  const conversation = {
+    cfg: params.cfg,
+    accountId: "default",
+    chatId: params.chatId,
+    isGroup: false,
+    senderId: params.senderId,
+  };
+  const { route, bindingMode } = await resolveTelegramConversationRoute({
+    ...conversation,
+    threadSpec: { scope: "none" },
+  });
+  const sessionKey = resolveTelegramTargetSession({ ...conversation, route, bindingMode });
+  await upsertSessionEntry({
+    storePath: params.storePath,
+    sessionKey,
+    entry: {
+      sessionId: params.sessionId,
+      chatType: "direct",
+      delivery: normalizeSessionDeliveryState({ context: { channel: "telegram" } }),
+      updatedAt: 1,
+    },
+  });
+  await appendSessionTranscriptMessageByIdentity({
+    agentId: "main",
+    storePath: params.storePath,
+    sessionId: params.sessionId,
+    sessionKey,
+    message: makeUserMessage(params.text, params.timestamp),
+    eventId: "transcript-user-1",
+  });
+}
+
+function latestConversationContextMessages(): Record<string, unknown>[] {
+  const payload = replyContext(replySpy.mock.calls.length - 1);
+  const [conversationContext] = requireArray(
+    payload.ChannelStructuredContext,
+    "structured context",
+  );
+  const contextPayload = requireRecord(
+    requireRecord(conversationContext, "conversation context").payload,
+    "conversation context payload",
+  );
+  return requireArray(contextPayload.messages, "conversation context messages").map(
+    (message, index) => requireRecord(message, `conversation context message ${index + 1}`),
+  );
+}
+
+function execApprovalCall(index = 0) {
+  return requireRecord(
+    mockArg(resolveExecApprovalSpy, index, 0, "exec approval call"),
+    "exec approval call",
+  );
+}
+
+type TelegramDispatch = typeof import("./bot-message-dispatch.js").dispatchTelegramMessage;
+type TelegramDispatchParams = Parameters<TelegramDispatch>[0];
+type DeliverReplies = NonNullable<TelegramBotFixtureMocks["deliverReplies"]>;
+type BufferedDispatchOptions = Parameters<
+  typeof dispatchReplyWithBufferedBlockDispatcher
+>[0]["dispatcherOptions"];
+
+function mockReplyDelivery(
+  run: (
+    deliver: NonNullable<BufferedDispatchOptions["deliver"]>,
+  ) => ReturnType<typeof dispatchReplyWithBufferedBlockDispatcher>,
+) {
+  dispatchReplyWithBufferedBlockDispatcher.mockImplementation(({ dispatcherOptions }) => {
+    if (!dispatcherOptions.deliver) {
+      throw new Error("Expected Telegram reply deliverer");
+    }
+    return run(dispatcherOptions.deliver);
+  });
+}
+
+async function dispatchDirectTelegramTurn(params: {
+  cfg?: OpenClawConfig;
+  deliverReplies: DeliverReplies;
+  telegramCfg?: TelegramDispatchParams["telegramCfg"];
+}) {
+  const cfg = params.cfg ?? {};
+  const { dispatchTelegramMessage } = await import("./bot-message-dispatch.js");
+  const { Bot } = await import("./bot.runtime.js");
+  const bot = new Bot("tok", { botInfo: telegramBotInfoForTest });
+  mockTelegramDirectDelivery(params.deliverReplies);
+  return await dispatchTelegramMessage({
+    context: createDirectDispatchContext(cfg),
+    bot,
+    cfg,
+    runtime: createNonExitingRuntimeEnv(),
+    replyToMode: "first",
+    streamMode: "off",
+    textLimit: 4096,
+    telegramCfg: params.telegramCfg ?? {},
+    opts: { token: "tok" },
+  });
+}
+
+function requireFinalization(result: unknown): Promise<unknown> {
+  const record = requireRecord(result, "buffered Telegram delivery result");
+  if (!(record.finalization instanceof Promise)) {
+    throw new Error("Expected buffered Telegram finalization promise");
+  }
+  return record.finalization;
+}
+
+describe("dispatchTelegramMessage reply settlement", () => {
+  it("reports each payload independently when a later provider-hook send is cancelled", async () => {
+    const deliverReplies = vi
+      .fn<DeliverReplies>()
+      .mockResolvedValueOnce({ delivered: true })
+      .mockResolvedValueOnce({ delivered: false });
+    const results: unknown[] = [];
+    mockReplyDelivery(async (deliver) => {
+      results.push(await deliver({ text: "visible first" }, { kind: "final" }));
+      results.push(await deliver({ text: "cancelled second" }, { kind: "final" }));
+      return { queuedFinal: true, counts: { block: 0, final: 2, tool: 0 } };
+    });
+
+    await dispatchDirectTelegramTurn({ deliverReplies });
+
+    expect(results).toEqual([
+      { visibleReplySent: true },
+      { visibleReplySent: false, suppression: { reason: "no_visible_result" } },
+    ]);
+    expect(deliverReplies).toHaveBeenCalledTimes(2);
+  });
+
+  it("settles a buffered final before a later empty final resets reasoning state", async () => {
+    const cfg: OpenClawConfig = { agents: { defaults: { reasoningDefault: "on" } } };
+    const deliverReplies = vi
+      .fn<DeliverReplies>()
+      .mockResolvedValueOnce({ delivered: false })
+      .mockResolvedValueOnce({ delivered: true });
+    let bufferedFinalization: Promise<unknown> | undefined;
+    let emptyFinalResult: unknown;
+    mockReplyDelivery(async (deliver) => {
+      await deliver({ text: "<think>first attempt</think>", isReasoning: true }, { kind: "block" });
+      bufferedFinalization = requireFinalization(
+        await deliver({ text: "buffered answer" }, { kind: "final" }),
+      );
+      emptyFinalResult = await deliver({}, { kind: "final" });
+      return { queuedFinal: true, counts: { block: 1, final: 2, tool: 0 } };
+    });
+
+    await dispatchDirectTelegramTurn({ cfg, deliverReplies });
+
+    expect(emptyFinalResult).toEqual({
+      visibleReplySent: false,
+      suppression: { reason: "no_visible_result" },
+    });
+    await expect(bufferedFinalization).resolves.toEqual({ visibleReplySent: true });
+    expect(deliverReplies).toHaveBeenLastCalledWith(
+      expect.objectContaining({ replies: [expect.objectContaining({ text: "buffered answer" })] }),
+    );
+  });
+
+  it("keeps buffered-final failure separate from a visible reasoning payload", async () => {
+    const cfg: OpenClawConfig = { agents: { defaults: { reasoningDefault: "on" } } };
+    const error = new Error("buffered final failed");
+    const deliverReplies = vi
+      .fn<DeliverReplies>()
+      .mockResolvedValueOnce({ delivered: false })
+      .mockResolvedValueOnce({ delivered: true })
+      .mockRejectedValueOnce(error);
+    let bufferedSettlement: Promise<unknown> | undefined;
+    let visibleReasoningError: unknown;
+    mockReplyDelivery(async (deliver) => {
+      await deliver({ text: "<think>first attempt</think>", isReasoning: true }, { kind: "block" });
+      const finalization = requireFinalization(
+        await deliver({ text: "buffered answer" }, { kind: "final" }),
+      );
+      bufferedSettlement = finalization.then(
+        () => ({ status: "resolved" as const }),
+        (settlementError: unknown) => ({ status: "rejected" as const, error: settlementError }),
+      );
+      try {
+        await deliver(
+          { text: "<think>visible reasoning</think>", isReasoning: true },
+          { kind: "block" },
+        );
+      } catch (deliveryError) {
+        visibleReasoningError = deliveryError;
+      }
+      return { queuedFinal: true, counts: { block: 2, final: 1, tool: 0 } };
+    });
+
+    await dispatchDirectTelegramTurn({ cfg, deliverReplies });
+
+    expect(visibleReasoningError).toMatchObject({
+      code: "CHANNEL_PARTIAL_DELIVERY",
+      deliveryResult: { visibleReplySent: true },
+    });
+    await expect(bufferedSettlement).resolves.toEqual({ status: "rejected", error });
+  });
+
+  it("keeps a suppressed exec-approval final in the fallback ledger", async () => {
+    const telegramCfg = {
+      execApprovals: { enabled: true, approvers: ["123"], target: "dm" as const },
+    };
+    const cfg: OpenClawConfig = { channels: { telegram: telegramCfg } };
+    const deliverReplies = vi.fn<DeliverReplies>().mockResolvedValue({ delivered: true });
+    let suppressedResult: unknown;
+    mockReplyDelivery(async (deliver) => {
+      suppressedResult = await deliver(
+        {
+          channelData: {
+            execApproval: { approvalId: "req-1", approvalSlug: "req-1" },
+          },
+        },
+        { kind: "final" },
+      );
+      return {
+        queuedFinal: false,
+        noVisibleReplyFallbackEligible: true,
+        counts: { block: 0, final: 1, tool: 0 },
+      };
+    });
+
+    await dispatchDirectTelegramTurn({ cfg, deliverReplies, telegramCfg });
+
+    expect(suppressedResult).toEqual({
+      visibleReplySent: false,
+      suppression: { reason: "no_visible_result" },
+    });
+    expect(deliverReplies).not.toHaveBeenCalled();
+  });
+});
+
 const ORIGINAL_TZ = process.env.TZ;
+let telegramTestState: OpenClawTestState;
+
 describe("createTelegramBot", () => {
   beforeAll(async () => {
-    ({ listNativeCommandSpecs, listNativeCommandSpecsForConfig } =
-      await import("../../../src/auto-reply/commands-registry.js"));
-    ({ loadSessionStore } = await import("../../../src/config/sessions.js"));
-    ({ normalizeTelegramCommandName } = await import("openclaw/plugin-sdk/config-runtime"));
-    ({ createTelegramBot: createTelegramBotBase, setTelegramBotRuntimeForTest } =
-      await import("./bot.js"));
+    ({ createTelegramBotCore: createTelegramBotBase } = await import("./bot-core.js"));
   });
-  beforeAll(() => {
+  beforeEach(async () => {
     process.env.TZ = "UTC";
+    // Isolate persistent state from the operator's real ~/.openclaw: assembled
+    // turns resolve session/agent bindings through the state DB, and an ambient
+    // Codex session binding fails its generation reclaim, so the embedded agent
+    // drops the turn without replying and reply-wait tests hang to timeout.
+    await closeOpenClawStateDatabaseAsync();
+    closeOpenClawStateDatabaseForTest();
+    telegramTestState = await createOpenClawTestState({
+      label: "telegram-bot",
+      layout: "state-only",
+    });
   });
-  afterAll(() => {
-    process.env.TZ = ORIGINAL_TZ;
+  afterEach(async () => {
+    if (ORIGINAL_TZ === undefined) {
+      delete process.env.TZ;
+    } else {
+      process.env.TZ = ORIGINAL_TZ;
+    }
+    await closeOpenClawStateDatabaseAsync();
+    closeOpenClawStateDatabaseForTest();
+    await telegramTestState.cleanup();
   });
 
   beforeEach(() => {
-    setMyCommandsSpy.mockClear();
+    vi.clearAllMocks();
     clearPluginInteractiveHandlers();
-    loadConfig.mockReturnValue({
+    mockTelegramConfig(openDirect(), {
       agents: {
         defaults: {
-          envelopeTimezone: "utc",
+          userTimezone: "UTC",
         },
       },
-      channels: {
-        telegram: { dmPolicy: "open", allowFrom: ["*"] },
-      },
     });
-    setTelegramBotRuntimeForTest(
-      telegramBotRuntimeForTest as unknown as Parameters<typeof setTelegramBotRuntimeForTest>[0],
-    );
-    createTelegramBot = (opts) =>
-      createTelegramBotBase({
+    createTelegramBot = (opts) => {
+      return createTelegramBotBase({
+        botInfo: telegramBotInfoForTest,
         ...opts,
-        telegramDeps: telegramBotDepsForTest,
       });
+    };
   });
 
-  it("merges custom commands with native commands", async () => {
-    const config = {
-      channels: {
-        telegram: {
-          customCommands: [
-            { command: "custom_backup", description: "Git backup" },
-            { command: "/Custom_Generate", description: "Create an image" },
-          ],
-        },
-      },
-    };
-    loadConfig.mockReturnValue(config);
+  describe("poll answers", () => {
+    afterEach(() => {
+      clearTelegramRuntime();
+      resetPluginStateStoreForTests();
+    });
 
-    createTelegramBot({
-      token: "tok",
-      config: {
-        channels: {
-          telegram: {
-            dmPolicy: "open",
-            allowFrom: ["*"],
-            execApprovals: {
-              enabled: true,
-              approvers: ["9"],
-              target: "dm",
+    it.each([
+      {
+        name: "forum topic",
+        entry: makeTelegramPollRegistryEntry({
+          pollId: "poll-topic-agent",
+          chat: { id: -1001234567890, type: "supergroup", title: "Reviewers" },
+          messageId: 321,
+          threadSpec: { scope: "forum", id: 99 },
+          question: "Escalate?",
+        }),
+        config: makeTelegramConfig({
+          groupPolicy: "open",
+          groups: {
+            "-1001234567890": {
+              requireMention: false,
+              topics: { "99": { agentId: "forum-agent", requireMention: false } },
             },
           },
-        },
+        }),
+        updateId: 9001,
+        senderId: 9,
+        botInfo: botIdentity,
+        sessionKey: "agent:forum-agent:telegram:group:-1001234567890:topic:99",
       },
-    });
-
-    await vi.waitFor(() => {
-      expect(setMyCommandsSpy).toHaveBeenCalled();
-    });
-
-    const registered = setMyCommandsSpy.mock.calls.at(-1)?.[0] as Array<{
-      command: string;
-      description: string;
-    }>;
-    const skillCommands = resolveSkillCommands(config);
-    const native = listNativeCommandSpecsForConfig(config, { skillCommands }).map((command) => ({
-      command: normalizeTelegramCommandName(command.name),
-      description: command.description,
-    }));
-    expect(registered.slice(0, native.length)).toEqual(native);
-  });
-
-  it("ignores custom commands that collide with native commands", async () => {
-    const errorSpy = vi.fn();
-    const config = {
-      channels: {
-        telegram: {
-          customCommands: [
-            { command: "status", description: "Custom status" },
-            { command: "custom_backup", description: "Git backup" },
-          ],
-        },
+      {
+        name: "direct-message topic",
+        entry: makeTelegramPollRegistryEntry({
+          pollId: "poll-dm-topic",
+          messageId: 323,
+          threadSpec: { scope: "dm", id: 42 },
+        }),
+        config: undefined,
+        updateId: 9002,
+        senderId: 9876,
+        botInfo: { ...botIdentity, has_topics_enabled: false },
+        sessionKey: "agent:main:main:thread:9876:42",
       },
-    };
-    loadConfig.mockReturnValue(config);
-
-    createTelegramBot({
-      token: "tok",
-      runtime: {
-        log: vi.fn(),
-        error: errorSpy,
-        exit: ((code: number) => {
-          throw new Error(`exit ${code}`);
-        }) as (code: number) => never,
+    ])(
+      "routes poll answers through the recorded $name",
+      async ({ entry, config, updateId, senderId, botInfo, sessionKey }) => {
+        if (config) {
+          getChatSpy.mockResolvedValue({ status: "member" });
+          loadConfig.mockReturnValue(config);
+        }
+        await installTelegramPollRegistryForTests(entry);
+        await createTelegramBot({ token: "tok" });
+        await getTelegramPollAnswerHandlerForTests()({
+          update: { update_id: updateId },
+          me: botInfo,
+          getFile: getEmptyTelegramFile,
+          pollAnswer: pollVote(entry.pollId, { id: senderId, first_name: "Ada", username: "ada" }),
+        });
+        expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
+        const context = dispatchReplyWithBufferedBlockDispatcher.mock.calls[0]?.[0].ctx;
+        if (config) {
+          expect(context?.SessionKey).toContain(sessionKey);
+          expect(context?.Body).toContain('Poll response to "Escalate?": Yes');
+          expect(getChatSpy).toHaveBeenCalledWith(-1001234567890, 9);
+        } else {
+          expect(context?.SessionKey).toBe(sessionKey);
+        }
       },
-    });
+    );
 
-    await vi.waitFor(() => {
-      expect(setMyCommandsSpy).toHaveBeenCalled();
-    });
-
-    const registered = setMyCommandsSpy.mock.calls[0]?.[0] as Array<{
-      command: string;
-      description: string;
-    }>;
-    const skillCommands = resolveSkillCommands(config);
-    const native = listNativeCommandSpecsForConfig(config, { skillCommands }).map((command) => ({
-      command: normalizeTelegramCommandName(command.name),
-      description: command.description,
-    }));
-    const nativeStatus = native.find((command) => command.command === "status");
-    expect(nativeStatus).toBeDefined();
-    expect(registered).toContainEqual({ command: "custom_backup", description: "Git backup" });
-    expect(registered).not.toContainEqual({ command: "status", description: "Custom status" });
-    expect(registered.filter((command) => command.command === "status")).toEqual([nativeStatus]);
-    expect(errorSpy).toHaveBeenCalled();
-  });
-
-  it("registers custom commands when native commands are disabled", async () => {
-    const config = {
-      commands: { native: false },
-      channels: {
-        telegram: {
-          customCommands: [
-            { command: "custom_backup", description: "Git backup" },
-            { command: "custom_generate", description: "Create an image" },
-          ],
-        },
+    it.each([
+      {
+        name: "forwarded group answer from an allowlisted former member",
+        entry: makeTelegramPollRegistryEntry({
+          pollId: "poll-forwarded-group",
+          chat: { id: -1001234567890, type: "supergroup", title: "Reviewers", is_forum: true },
+          messageId: 324,
+          threadSpec: { scope: "forum", id: 99 },
+          question: "Escalate?",
+        }),
+        config: makeTelegramConfig({ groupPolicy: "allowlist", groupAllowFrom: ["10"] }),
+        updateId: 9003,
+        pollAnswer: pollVote("poll-forwarded-group", { id: 10, first_name: "Mallory" }),
+        checkMembership: true,
       },
-    };
-    loadConfig.mockReturnValue(config);
-
-    createTelegramBot({ token: "tok" });
-
-    await vi.waitFor(() => {
-      expect(setMyCommandsSpy).toHaveBeenCalled();
-    });
-
-    const registered = setMyCommandsSpy.mock.calls[0]?.[0] as Array<{
-      command: string;
-      description: string;
-    }>;
-    expect(registered).toEqual([
-      { command: "custom_backup", description: "Git backup" },
-      { command: "custom_generate", description: "Create an image" },
-    ]);
-    const reserved = new Set(listNativeCommandSpecs().map((command) => command.name));
-    expect(registered.some((command) => reserved.has(command.command))).toBe(false);
-  });
-
-  it("blocks callback_query when inline buttons are allowlist-only and sender not authorized", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-
-    createTelegramBot({
-      token: "tok",
-      config: {
-        channels: {
-          telegram: {
-            dmPolicy: "pairing",
-            capabilities: { inlineButtons: "allowlist" },
-            allowFrom: [],
-          },
-        },
+      {
+        name: "forwarded DM answer from another user",
+        entry: makeTelegramPollRegistryEntry({ pollId: "poll-forwarded-dm", messageId: 325 }),
+        config: makeTelegramConfig(openDirect()),
+        updateId: 9004,
+        pollAnswer: pollVote("poll-forwarded-dm", { id: 10, first_name: "Mallory" }),
       },
-    });
-    const callbackHandler = getOnHandler("callback_query") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-2",
-        data: "cmd:option_b",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 11,
-        },
+      {
+        name: "DM answer missing its required topic",
+        entry: makeTelegramPollRegistryEntry({ pollId: "poll-dm-topic", messageId: 322 }),
+        config: makeTelegramConfig({
+          dmPolicy: "allowlist",
+          allowFrom: ["9876"],
+          direct: { "9876": { requireTopic: true } },
+        }),
+        pollAnswer: pollVote("poll-dm-topic", { id: 9876, first_name: "Ada", username: "ada" }),
+        expectNoChat: true,
       },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).not.toHaveBeenCalled();
-    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-2");
-  });
-
-  it("blocks DM model-selection callbacks for unpaired users when inline buttons are DM-scoped", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    const storePath = `/tmp/openclaw-telegram-callback-authz-${process.pid}-${Date.now()}.json`;
-
-    await rm(storePath, { force: true });
-    try {
-      const config = {
-        agents: {
-          defaults: {
-            model: "anthropic/claude-opus-4-6",
-            models: {
-              "anthropic/claude-opus-4-6": {},
-              "openai/gpt-5.4": {},
-            },
-          },
-        },
-        channels: {
-          telegram: {
-            dmPolicy: "pairing",
-            capabilities: { inlineButtons: "dm" },
-          },
-        },
-        session: {
-          store: storePath,
-        },
-      } satisfies NonNullable<Parameters<typeof createTelegramBot>[0]["config"]>;
-
-      loadConfig.mockReturnValue(config);
-      readChannelAllowFromStore.mockResolvedValueOnce([]);
-
-      createTelegramBot({
-        token: "tok",
+      {
+        name: "unknown poll id",
+        pollAnswer: pollVote("missing-poll", { id: 9, first_name: "Ada" }),
+      },
+      {
+        name: "bot voter before registry I/O",
+        pollAnswer: pollVote("poll-skip", { id: 9, first_name: "Bot", is_bot: true }),
+        expectNoLookup: true,
+      },
+    ])(
+      "drops $name",
+      async ({
+        entry,
         config,
-      });
-      const callbackHandler = onSpy.mock.calls.find(
-        (call) => call[0] === "callback_query",
-      )?.[1] as (ctx: Record<string, unknown>) => Promise<void>;
-      expect(callbackHandler).toBeDefined();
+        updateId,
+        pollAnswer,
+        checkMembership,
+        expectNoChat,
+        expectNoLookup,
+      }) => {
+        const lookup = vi.fn(async () => {
+          throw new Error("registry should not be read");
+        });
+        if (expectNoLookup) {
+          setTelegramPollRegistryRuntimeForTests(
+            makeTelegramKeyedStoreTestMock<TelegramPollRegistryEntry>({ lookup }),
+          );
+        } else {
+          await installTelegramPollRegistryForTests(entry);
+        }
+        if (config) {
+          loadConfig.mockReturnValue(config);
+        }
+        if (checkMembership) {
+          getChatSpy.mockResolvedValueOnce({ status: "left" });
+        }
+        await createTelegramBot({ token: "tok" });
+        await getTelegramPollAnswerHandlerForTests()({
+          ...(updateId === undefined ? {} : { update: { update_id: updateId } }),
+          pollAnswer,
+        });
+        expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+        if (checkMembership) {
+          expect(getChatSpy).toHaveBeenCalledWith(-1001234567890, 10);
+        }
+        if (expectNoChat) {
+          expect(getChatSpy).not.toHaveBeenCalled();
+        }
+        if (expectNoLookup) {
+          expect(lookup).not.toHaveBeenCalled();
+        }
+      },
+    );
 
-      await callbackHandler({
-        callbackQuery: {
-          id: "cbq-model-authz-bypass-1",
-          data: "mdl_sel_openai/gpt-5.4",
-          from: { id: 999, first_name: "Mallory", username: "mallory" },
-          message: {
-            chat: { id: 1234, type: "private" },
-            date: 1736380800,
-            message_id: 19,
+    it("preserves durable replay for synthetic poll-answer turns", async () => {
+      await installTelegramPollRegistryForTests(
+        makeTelegramPollRegistryEntry({ pollId: "poll-durable-replay", messageId: 326 }),
+      );
+
+      await createTelegramBot({ token: "tok" });
+      const update = {
+        update_id: 9005,
+        poll_answer: pollVote("poll-durable-replay", {
+          id: 9876,
+          first_name: "Ada",
+          username: "ada",
+        }),
+      };
+
+      const replay = await runWithTelegramSpooledReplayUpdate(update, async () => {
+        await getTelegramPollAnswerHandlerForTests()({
+          update,
+          me: botIdentity,
+          getFile: getEmptyTelegramFile,
+          pollAnswer: update.poll_answer,
+        });
+      });
+
+      expect(replay.deferredWork).toBeDefined();
+      await expect(replay.deferredWork?.task).resolves.toEqual({ kind: "completed" });
+      expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
+    });
+
+    it("retires a closed poll route after the durable replay grace", async () => {
+      const entry = makeTelegramPollRegistryEntry({
+        pollId: "poll-closed",
+        chat: { id: 123, type: "private", first_name: "Ada" },
+        messageId: 44,
+      });
+      const register = vi.fn(async () => {});
+      setTelegramPollRegistryRuntimeForTests(
+        makeTelegramKeyedStoreTestMock<TelegramPollRegistryEntry>({
+          lookup: async () => entry,
+          register,
+        }),
+      );
+
+      await createTelegramBot({ token: "tok" });
+      const poll = { id: "poll-closed", is_closed: true };
+      await getTelegramPollHandlerForTests()({
+        update: { update_id: 9003, poll },
+        poll,
+      });
+
+      expect(register).toHaveBeenCalledWith("default:poll-closed", entry, {
+        ttlMs: 48 * 60 * 60 * 1_000,
+      });
+    });
+
+    it("marks spooled registry read failures retryable", async () => {
+      const readError = new Error("registry db unavailable");
+      setTelegramPollRegistryRuntimeForTests(
+        makeTelegramKeyedStoreTestMock<TelegramPollRegistryEntry>({
+          lookup: async () => {
+            throw readError;
           },
-        },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({ download: async () => new Uint8Array() }),
-      });
+        }),
+      );
 
-      expect(replySpy).not.toHaveBeenCalled();
-      expect(editMessageTextSpy).not.toHaveBeenCalled();
-      expect(loadSessionStore(storePath, { skipCache: true })).toEqual({});
-      expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-model-authz-bypass-1");
-    } finally {
-      await rm(storePath, { force: true });
-    }
+      await createTelegramBot({ token: "tok" });
+      const update = {
+        update_id: 98082,
+        poll_answer: pollVote("poll-read-error", { id: 9, first_name: "Ada" }),
+      };
+      const { result } = await runWithTelegramUpdateProcessingFrame(
+        async () =>
+          (
+            await runWithTelegramSpooledReplayUpdate(update, () =>
+              getTelegramPollAnswerHandlerForTests()({
+                update,
+                pollAnswer: update.poll_answer,
+              }),
+            )
+          ).value,
+      );
+
+      expect(result).toEqual({ kind: "failed-retryable", error: readError });
+      expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    });
   });
+
+  it.each([
+    {
+      name: "uses the live callback allowlist",
+      telegram: {
+        dmPolicy: "pairing",
+        capabilities: { inlineButtons: "allowlist" },
+        allowFrom: [],
+      },
+      startupTelegram: {
+        dmPolicy: "pairing",
+        capabilities: { inlineButtons: "allowlist" },
+        allowFrom: ["9"],
+      },
+      callback: { id: "cbq-2", data: "cmd:option_b", message: { message_id: 11 } },
+      expectedConfigReads: 1,
+    },
+    {
+      name: "blocks unpaired DM model selections",
+      telegram: { dmPolicy: "pairing", capabilities: { inlineButtons: "dm" } },
+      modelStore: "callback-authz",
+      emptyPairingStore: true,
+      callback: {
+        id: "cbq-model-authz-bypass-1",
+        data: "mdl_sel_openai/gpt-5.4",
+        from: { id: 999, first_name: "Mallory", username: "mallory" },
+        message: { message_id: 19 },
+      },
+    },
+    {
+      name: "recomputes group model authorization from runtime commands",
+      telegram: groupCallbackConfig(),
+      config: { commands: { allowFrom: { telegram: ["9"] } } },
+      startupCommands: { allowFrom: { telegram: ["999"] } },
+      modelStore: "group-model-authz-runtime",
+      refreshAfterStartup: true,
+      callback: {
+        id: "cbq-group-model-authz-runtime-1",
+        data: "mdl_sel_openai/gpt-5.4",
+        from: { id: 999, first_name: "Mallory", username: "mallory" },
+        message: { chat: groupChat, message_id: 22 },
+      },
+    },
+    {
+      name: "keeps group questions on the callback allowlist",
+      telegram: questionCallbackConfig(),
+      callback: {
+        id: "cbq-question-blocked",
+        data: "tgq1:ask_0123456789abcdef0123456789abcdef:1",
+        from: { id: 999, first_name: "Mallory", username: "mallory" },
+        message: { chat: groupChat, message_id: 21 },
+      },
+    },
+    {
+      name: "blocks approval clicks from non-approvers",
+      telegram: {
+        dmPolicy: "open",
+        allowFrom: ["*"],
+        execApprovals: { enabled: true, approvers: ["999"], target: "dm" },
+      },
+      callback: {
+        id: "cbq-approve-blocked",
+        data: "/approve 138e9b8c allow-once",
+        message: { message_id: 22, text: "Run: /approve 138e9b8c allow-once" },
+      },
+    },
+  ] satisfies Array<{
+    name: string;
+    telegram: TelegramChannelConfig;
+    startupTelegram?: TelegramChannelConfig;
+    config?: Omit<OpenClawConfig, "channels">;
+    startupCommands?: OpenClawConfig["commands"];
+    modelStore?: string;
+    emptyPairingStore?: boolean;
+    refreshAfterStartup?: boolean;
+    expectedConfigReads?: number;
+    callback: TelegramCallbackQueryOverrides;
+  }>)(
+    "$name",
+    async ({
+      telegram,
+      startupTelegram,
+      config: rootConfig,
+      startupCommands,
+      modelStore,
+      emptyPairingStore,
+      refreshAfterStartup,
+      expectedConfigReads,
+      callback,
+    }) => {
+      const storePath = modelStore ? createTelegramTestStorePath(modelStore) : undefined;
+      const config = storePath
+        ? makeModelPickerConfig(storePath, { telegram, config: rootConfig })
+        : makeTelegramConfig(telegram, rootConfig);
+      const startupConfig = {
+        ...config,
+        ...(startupTelegram ? { channels: { telegram: startupTelegram } } : {}),
+        ...(startupCommands ? { commands: startupCommands } : {}),
+      };
+      loadConfig.mockReturnValue(refreshAfterStartup ? startupConfig : config);
+      if (emptyPairingStore) {
+        getReadChannelAllowFromStoreMock().mockResolvedValueOnce([]);
+      }
+      const callbackHandler = await createCallbackHandler({ config: startupConfig });
+      if (refreshAfterStartup) {
+        loadConfig.mockReturnValue(config);
+      }
+      await callbackHandler(createTelegramCallbackContext(callback));
+      expectNoCalls(replySpy, editMessageTextSpy, editMessageReplyMarkupSpy);
+      expect(questionGatewayHoisted.resolveQuestionOverGatewaySpy).not.toHaveBeenCalled();
+      expect(resolveExecApprovalSpy).not.toHaveBeenCalled();
+      expect(answerCallbackQuerySpy).toHaveBeenCalledWith(callback.id);
+      if (storePath) {
+        expect(listSessionEntries({ storePath })).toStrictEqual([]);
+      }
+      if (expectedConfigReads !== undefined) {
+        expect(loadConfig).toHaveBeenCalledTimes(expectedConfigReads);
+      }
+    },
+  );
 
   it("allows callback_query in groups when group policy authorizes the sender", async () => {
-    onSpy.mockClear();
-    editMessageTextSpy.mockClear();
-    listSkillCommandsForAgents.mockClear();
-
-    createTelegramBot({
-      token: "tok",
-      config: {
-        channels: {
-          telegram: {
-            dmPolicy: "open",
-            capabilities: { inlineButtons: "allowlist" },
-            allowFrom: [],
-            groupPolicy: "open",
-            groups: { "*": { requireMention: false } },
-          },
-        },
-      },
+    prepareSkillCommandsForAgents.mockImplementationOnce(async ({ agentIds }) => {
+      if (agentIds?.length !== 1 || agentIds[0] !== "main") {
+        throw new Error("pagination queried commands for the wrong agent");
+      }
+      return [];
     });
-    const callbackHandler = getOnHandler("callback_query") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
+    await createTelegramBot({
+      token: "tok",
+      config: makeTelegramConfig({
+        dmPolicy: "open",
+        capabilities: { inlineButtons: "allowlist" },
+        allowFrom: [],
+        groupPolicy: "open",
+        groups: { "*": { requireMention: false } },
+      }),
+    });
+    const callbackHandler = getTelegramCallbackHandlerForTests();
 
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-group-1",
-        data: "commands_page_2",
-        from: { id: 42, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: -100999, type: "supergroup", title: "Test Group" },
-          date: 1736380800,
+    await callbackHandler(
+      makeCallbackContext(
+        "cbq-group-1",
+        "commands_page_2",
+        {
+          chat: groupChat,
           message_id: 20,
         },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
+        { id: 42, first_name: "Ada", username: "ada_bot" },
+      ),
+    );
 
-    // The callback should be processed (not silently blocked)
+    expect(prepareSkillCommandsForAgents).toHaveBeenCalledOnce();
     expect(editMessageTextSpy).toHaveBeenCalledTimes(1);
+    expect(editMessageTextSpy).toHaveBeenCalledWith(
+      -100999,
+      20,
+      expect.stringContaining(`${INFO_EMOJI} Commands (2/`),
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "◀ Prev", callback_data: "commands_page_1:main" },
+              { text: "2/6", callback_data: "commands_page_noop:main" },
+              { text: "Next ▶", callback_data: "commands_page_3:main" },
+            ],
+          ],
+        },
+      },
+    );
     expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-group-1");
   });
 
-  it("clears approval buttons without re-editing callback message text", async () => {
-    onSpy.mockClear();
-    editMessageReplyMarkupSpy.mockClear();
-    editMessageTextSpy.mockClear();
+  it("targets the group member who requests custom question input", async () => {
+    const config = makeTelegramConfig(questionCallbackConfig());
+    loadConfig.mockReturnValue(config);
+    const callbackHandler = await createCallbackHandler({ config });
+    const from = ada;
 
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-          execApprovals: {
-            enabled: true,
-            approvers: ["9"],
-            target: "dm",
-          },
-        },
-      },
-    });
-    createTelegramBot({ token: "tok" });
-    const callbackHandler = getOnHandler("callback_query") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-approve-style",
-        data: "/approve 138e9b8c allow-once",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
+    await callbackHandler(
+      makeCallbackContext(
+        "cbq-question-other",
+        "tgqo1:ask_0123456789abcdef0123456789abcdef",
+        {
+          chat: groupChat,
           message_id: 21,
-          text: [
-            "🧩 Yep-needs approval again.",
-            "",
-            "Run:",
-            "/approve 138e9b8c allow-once",
-            "",
-            "Pending command:",
-            "```shell",
-            "npm view diver name version description",
-            "```",
-          ].join("\n"),
         },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
+        from,
+      ),
+    );
 
-    expect(editMessageReplyMarkupSpy).toHaveBeenCalledTimes(1);
-    const [chatId, messageId, replyMarkup] = editMessageReplyMarkupSpy.mock.calls[0] ?? [];
-    expect(chatId).toBe(1234);
-    expect(messageId).toBe(21);
-    expect(replyMarkup).toEqual({ reply_markup: { inline_keyboard: [] } });
-    expect(editMessageTextSpy).not.toHaveBeenCalled();
-    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-approve-style");
+    expect(sendMessageSpy).toHaveBeenCalledWith(-100999, "Ada, reply with your own answer.", {
+      entities: [{ type: "text_mention", offset: 0, length: 3, user: from }],
+      reply_markup: { force_reply: true, selective: true },
+    });
   });
 
-  it("allows approval callbacks when exec approvals are enabled even without generic inlineButtons capability", async () => {
-    onSpy.mockClear();
-    editMessageReplyMarkupSpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-          capabilities: ["vision"],
-          execApprovals: {
-            enabled: true,
-            approvers: ["9"],
-            target: "dm",
-          },
-        },
-      },
+  it.each([
+    ["renders canonical truth on a losing typed surface", false],
+    ["sends a canonical receipt when the clicked message cannot be edited", true],
+  ] as const)("%s", async (_name, editFails) => {
+    const approvalId = editFails ? "fallback-receipt-id" : "plugin:id-owned-by-exec";
+    const callbackId = editFails ? "cbq-terminal-edit-fallback" : "cbq-typed-approval-loser";
+    const messageId = editFails ? 25 : 24;
+    const commandText = editFails ? "echo denied" : "echo canonical";
+    const outcome = editFails
+      ? ({ status: "denied", decision: "deny" } as const)
+      : ({ status: "allowed", decision: "allow-once" } as const);
+    if (editFails) {
+      editMessageTextSpy.mockRejectedValueOnce(new Error("Bad Request: message can't be edited"));
+    }
+    resolveExecApprovalSpy.mockResolvedValueOnce(
+      approvalResolution(approvalId, editFails, outcome, commandText),
+    );
+    mockTelegramConfig(
+      makeExecApprovalTelegramConfig(editFails ? {} : { capabilities: ["vision"] }),
+    );
+    const callbackHandler = await createCallbackHandler();
+    const callbackData = buildTelegramApprovalCallbackData({
+      type: "approval",
+      approvalId,
+      approvalKind: "exec",
+      decision: "deny",
     });
-    createTelegramBot({ token: "tok" });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-approve-capability-free",
-        data: "/approve 138e9b8c allow-once",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 23,
-          text: "Approval required.",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(editMessageReplyMarkupSpy).toHaveBeenCalledTimes(1);
-    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-approve-capability-free");
-  });
-
-  it("blocks approval callbacks from telegram users who are not exec approvers", async () => {
-    onSpy.mockClear();
-    editMessageReplyMarkupSpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-          execApprovals: {
-            enabled: true,
-            approvers: ["999"],
-            target: "dm",
-          },
-        },
-      },
-    });
-    createTelegramBot({ token: "tok" });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-approve-blocked",
-        data: "/approve 138e9b8c allow-once",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 22,
-          text: "Run: /approve 138e9b8c allow-once",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
-    expect(editMessageTextSpy).not.toHaveBeenCalled();
-    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-approve-blocked");
-  });
-
-  it("keeps plugin approval callback buttons for target-only recipients", async () => {
-    onSpy.mockClear();
-    editMessageReplyMarkupSpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      approvals: {
-        exec: {
-          enabled: true,
-          mode: "targets",
-          targets: [{ channel: "telegram", to: "9" }],
-        },
-      },
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-          capabilities: ["vision"],
-        },
-      },
-    });
-    createTelegramBot({ token: "tok" });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-plugin-approve-blocked",
-        data: "/approve plugin:138e9b8c allow-once",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 24,
-          text: "Plugin approval required.",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
-    expect(editMessageTextSpy).not.toHaveBeenCalled();
-    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-plugin-approve-blocked");
-  });
-
-  it("edits commands list for pagination callbacks", async () => {
-    onSpy.mockClear();
-    listSkillCommandsForAgents.mockClear();
-
-    createTelegramBot({ token: "tok" });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-3",
-        data: "commands_page_2:main",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 12,
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(listSkillCommandsForAgents).toHaveBeenCalledWith({
-      cfg: expect.any(Object),
-      agentIds: ["main"],
-    });
-    expect(editMessageTextSpy).toHaveBeenCalledTimes(1);
-    const [chatId, messageId, text, params] = editMessageTextSpy.mock.calls[0] ?? [];
-    expect(chatId).toBe(1234);
-    expect(messageId).toBe(12);
-    expect(String(text)).toContain("ℹ️ Commands");
-    expect(params).toEqual(
-      expect.objectContaining({
-        reply_markup: expect.any(Object),
+    if (!callbackData) {
+      throw new Error("Expected typed approval callback data");
+    }
+    await callbackHandler(
+      makeCallbackContext(callbackId, callbackData, {
+        message_id: messageId,
+        text: "Approval required.",
       }),
     );
-  });
-
-  it("falls back to default agent for pagination callbacks without agent suffix", async () => {
-    onSpy.mockClear();
-    listSkillCommandsForAgents.mockClear();
-
-    createTelegramBot({ token: "tok" });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-no-suffix",
-        data: "commands_page_2",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 14,
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
+    expect(execApprovalCall()).toMatchObject({
+      approvalId,
+      approvalKind: "exec",
+      decision: "deny",
+      senderId: "9",
     });
-
-    expect(listSkillCommandsForAgents).toHaveBeenCalledWith({
-      cfg: expect.any(Object),
-      agentIds: ["main"],
-    });
-    expect(editMessageTextSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("blocks pagination callbacks when allowlist rejects sender", async () => {
-    onSpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    createTelegramBot({
-      token: "tok",
-      config: {
-        channels: {
-          telegram: {
-            dmPolicy: "pairing",
-            capabilities: { inlineButtons: "allowlist" },
-            allowFrom: [],
-          },
-        },
-      },
-    });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-4",
-        data: "commands_page_2",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 13,
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(editMessageTextSpy).not.toHaveBeenCalled();
-    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-4");
-  });
-
-  it("routes compact model callbacks by inferring provider", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    const modelId = "us.anthropic.claude-3-5-sonnet-20240620-v1:0";
-    const storePath = `/tmp/openclaw-telegram-model-compact-${process.pid}-${Date.now()}.json`;
-    const config = {
-      agents: {
-        defaults: {
-          model: `bedrock/${modelId}`,
-        },
-      },
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-        },
-      },
-      session: {
-        store: storePath,
-      },
-    } satisfies NonNullable<Parameters<typeof createTelegramBot>[0]["config"]>;
-
-    await rm(storePath, { force: true });
-    try {
-      loadConfig.mockReturnValue(config);
-      createTelegramBot({
-        token: "tok",
-        config,
-      });
-      const callbackHandler = onSpy.mock.calls.find(
-        (call) => call[0] === "callback_query",
-      )?.[1] as (ctx: Record<string, unknown>) => Promise<void>;
-      expect(callbackHandler).toBeDefined();
-
-      await callbackHandler({
-        callbackQuery: {
-          id: "cbq-model-compact-1",
-          data: `mdl_sel/${modelId}`,
-          from: { id: 9, first_name: "Ada", username: "ada_bot" },
-          message: {
-            chat: { id: 1234, type: "private" },
-            date: 1736380800,
-            message_id: 14,
-          },
-        },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({ download: async () => new Uint8Array() }),
-      });
-
-      expect(replySpy).not.toHaveBeenCalled();
-      expect(editMessageTextSpy).toHaveBeenCalledTimes(1);
-      expect(editMessageTextSpy.mock.calls[0]?.[2]).toContain("✅ Model reset to default");
-
-      const entry = Object.values(loadSessionStore(storePath, { skipCache: true }))[0];
-      expect(entry?.providerOverride).toBeUndefined();
-      expect(entry?.modelOverride).toBeUndefined();
-      expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-model-compact-1");
-    } finally {
-      await rm(storePath, { force: true });
+    const terminalText = [
+      editFails ? "✅ Approval resolved here" : "ℹ️ Approval already resolved",
+      `Recorded result: ${editFails ? "Denied" : "Allowed once"}`,
+      `ID: ${approvalId}`,
+      "",
+      "Command:",
+      commandText,
+    ].join("\n");
+    expect(editMessageTextSpy).toHaveBeenCalledWith(1234, messageId, terminalText, emptyKeyboard);
+    if (editFails) {
+      expect(editMessageReplyMarkupSpy).toHaveBeenCalledWith(1234, messageId, emptyKeyboard);
+      expect(sendMessageSpy).toHaveBeenCalledWith(1234, terminalText, undefined);
+    } else {
+      expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
     }
+    expect(answerCallbackQuerySpy).toHaveBeenCalledWith(callbackId);
   });
 
-  it("resets overrides when selecting the configured default model", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    editMessageTextSpy.mockClear();
+  it("consumes malformed callbacks in the reserved approval namespace", async () => {
+    const pluginHandler = vi.fn(async () => ({ handled: true }));
+    registerPluginInteractiveHandler("reserved-approval-test", {
+      channel: "telegram",
+      namespace: "tga1",
+      handler: pluginHandler as never,
+    });
 
-    const storePath = `/tmp/openclaw-telegram-model-default-${process.pid}-${Date.now()}.json`;
+    mockTelegramConfig(makeExecApprovalTelegramConfig());
+    await createTelegramBot({ token: "tok" });
 
-    await rm(storePath, { force: true });
-    try {
-      createTelegramBot({
-        token: "tok",
-        config: {
-          agents: {
-            defaults: {
-              model: "claude-opus-4-6",
-              models: {
-                "anthropic/claude-opus-4-6": {},
+    await getTelegramCallbackHandlerForTests()(
+      makeCallbackContext("cbq-malformed-reserved-approval", "tga1:e:x:req-1", {
+        message_id: 26,
+        text: "Approval required.",
+      }),
+    );
+
+    expect(editMessageTextSpy).toHaveBeenCalledWith(
+      1234,
+      26,
+      "ℹ️ Approval action unavailable\nThis button is invalid or no longer actionable.",
+      emptyKeyboard,
+    );
+    expectNoCalls(
+      editMessageReplyMarkupSpy,
+      resolveExecApprovalSpy,
+      pluginHandler,
+      replySpy,
+      enqueueSystemEventSpy,
+    );
+    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-malformed-reserved-approval");
+  });
+
+  it.each([
+    {
+      name: "terminalizes stale legacy clicks from canonical records without retrying owners",
+      approvalId: "stale-legacy-id",
+      decision: "allow-once",
+      firstError: "resolved",
+      secondOutcome: "canonical",
+      expectedCalls: 2,
+      expectedTerminal: "Recorded result: Denied",
+      secondOwner: "canonical-exec",
+    },
+    {
+      name: "renders neutral terminal copy when a stale record cannot be fetched",
+      approvalId: "stale-neutral-id",
+      decision: "deny",
+      firstError: "resolved",
+      secondOutcome: "missing",
+      expectedCalls: 2,
+      expectedTerminal:
+        "It was already resolved or expired; the recorded decision is unavailable here.",
+    },
+    {
+      name: "resolves opaque plugin ids without inferring kind from spelling",
+      approvalId: "opaque-plugin-approval-id",
+      decision: "allow-once",
+      firstError: "missing",
+      expectedCalls: 2,
+      expectedTerminal: "✅ Approval resolved here",
+      secondOwner: "plugin",
+    },
+    {
+      name: "preserves ambiguous target-only stale callbacks for another approver",
+      approvalId: "plugin:misleading-exec-id",
+      decision: "allow-once",
+      targetOnly: true,
+      firstError: "missing",
+      expectedCalls: 1,
+      expectNoChatReply: true,
+    },
+    {
+      name: "renders a no-longer-pending receipt for expired legacy callbacks",
+      approvalId: "138e9b8c",
+      decision: "allow-once",
+      firstError: "missing",
+      secondOutcome: "missing",
+      expectedCalls: 2,
+      expectedTerminal: "ℹ️ Approval no longer pending",
+      secondOwner: "plugin",
+      expectNoChatReply: true,
+    },
+  ] satisfies Array<{
+    name: string;
+    approvalId: string;
+    decision: "allow-once" | "deny";
+    targetOnly?: boolean;
+    firstError?: "resolved" | "missing";
+    secondOutcome?: "canonical" | "missing";
+    expectedCalls: number;
+    expectedTerminal?: string;
+    secondOwner?: "canonical-exec" | "plugin";
+    expectNoChatReply?: boolean;
+  }>)(
+    "$name",
+    async ({
+      approvalId,
+      decision,
+      targetOnly,
+      firstError,
+      secondOutcome,
+      expectedCalls,
+      expectedTerminal,
+      secondOwner,
+      expectNoChatReply,
+    }) => {
+      if (firstError) {
+        resolveExecApprovalSpy.mockRejectedValueOnce(
+          firstError === "resolved"
+            ? resolvedApprovalError()
+            : new Error("unknown or expired approval id"),
+        );
+      }
+      if (secondOutcome === "canonical") {
+        resolveExecApprovalSpy.mockResolvedValueOnce(
+          approvalResolution(
+            approvalId,
+            false,
+            { status: "denied", decision: "deny" },
+            "echo denied",
+            false,
+          ),
+        );
+      } else if (secondOutcome === "missing") {
+        resolveExecApprovalSpy.mockRejectedValueOnce(new Error("unknown or expired approval id"));
+      }
+      if (targetOnly) {
+        mockTelegramConfig(openDirect(), {
+          approvals: {
+            exec: { enabled: true, mode: "targets", targets: [{ channel: "telegram", to: "9" }] },
+          },
+        });
+      } else {
+        mockTelegramConfig(makeExecApprovalTelegramConfig());
+      }
+      const callbackHandler = await createCallbackHandler();
+      await callbackHandler(
+        makeCallbackContext("legacy-approval", `/approve ${approvalId} ${decision}`, {
+          message_id: 25,
+          text: "Approval required.",
+        }),
+      );
+      const approvalCall = execApprovalCall();
+      expect(approvalCall).toMatchObject({
+        approvalId,
+        resolveMethod: "exec",
+        decision,
+        senderId: "9",
+      });
+      expect(approvalCall.cfg).toMatchObject(
+        targetOnly
+          ? { approvals: { exec: { enabled: true, mode: "targets" } } }
+          : {
+              channels: {
+                telegram: { execApprovals: { enabled: true, approvers: ["9"], target: "dm" } },
               },
             },
-          },
-          channels: {
-            telegram: {
-              dmPolicy: "open",
-              allowFrom: ["*"],
-            },
-          },
-          session: {
-            store: storePath,
+      );
+      expect(resolveExecApprovalSpy).toHaveBeenCalledTimes(expectedCalls);
+      if (secondOwner) {
+        expect(execApprovalCall(1)).toMatchObject({
+          approvalId,
+          ...(secondOwner === "canonical-exec"
+            ? { approvalKind: "exec" }
+            : { resolveMethod: "plugin", decision, senderId: "9" }),
+        });
+      }
+      if (expectedTerminal) {
+        expect(editMessageTextSpy).toHaveBeenCalledWith(
+          1234,
+          25,
+          expect.stringContaining(expectedTerminal),
+          emptyKeyboard,
+        );
+      } else {
+        expect(editMessageTextSpy).not.toHaveBeenCalled();
+      }
+      expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
+      if (expectNoChatReply) {
+        expect(replySpy).not.toHaveBeenCalled();
+        expect(sendMessageSpy).not.toHaveBeenCalled();
+      }
+      expect(answerCallbackQuerySpy).toHaveBeenCalledWith("legacy-approval");
+    },
+  );
+
+  it.each([
+    ["stale canonical convergence", "stale-retry-id", "deny", 27, "gateway unavailable", true],
+    [
+      "legacy resolution without exposing error details",
+      "138e9b8c",
+      "allow-once",
+      25,
+      "gateway secret detail",
+      false,
+    ],
+  ] as const)(
+    "retries failed %s",
+    async (_name, approvalId, decision, messageId, errorMessage, stale) => {
+      const callbackId = stale ? "cbq-stale-legacy-retry" : "cbq-approve-error";
+      if (stale) {
+        resolveExecApprovalSpy.mockRejectedValueOnce(resolvedApprovalError());
+      }
+      resolveExecApprovalSpy.mockRejectedValueOnce(new Error(errorMessage));
+      mockTelegramConfig(makeExecApprovalTelegramConfig());
+      const callbackHandler = await createCallbackHandler();
+      await expect(
+        callbackHandler(
+          makeCallbackContext(callbackId, `/approve ${approvalId} ${decision}`, {
+            message_id: messageId,
+            text: "Approval required.",
+          }),
+        ),
+      ).rejects.toThrow(errorMessage);
+      expect(resolveExecApprovalSpy).toHaveBeenCalledTimes(stale ? 2 : 1);
+      expectNoCalls(sendMessageSpy, editMessageTextSpy, editMessageReplyMarkupSpy);
+      expect(answerCallbackQuerySpy).toHaveBeenCalledWith(callbackId);
+    },
+  );
+
+  it("terminalizes unowned opaque approval-shaped plugin callbacks", async () => {
+    mockTelegramConfig(makeExecApprovalTelegramConfig());
+    const callbackHandler = await createCallbackHandler();
+
+    await callbackHandler(
+      makeCallbackContext(
+        "cbq-opaque-plugin-approve",
+        buildTelegramOpaqueCallbackData("/approve plugin:138e9b8c allow-once"),
+        { message_id: 25, text: "Plugin callback." },
+      ),
+    );
+
+    expect(resolveExecApprovalSpy).not.toHaveBeenCalled();
+    expect(editMessageReplyMarkupSpy).toHaveBeenCalledWith(1234, 25, emptyKeyboard);
+    expect(sendMessageSpy).toHaveBeenCalledWith(
+      1234,
+      "This action is no longer available.",
+      undefined,
+    );
+    expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-opaque-plugin-approve");
+  });
+
+  it("keeps hyphenated plugin names as code when command pagination is edited", async () => {
+    await withPluginRuntimeRegistryScope(createEmptyPluginRegistry(), async () => {
+      expect(
+        registerPluginCommand("memory-fixture", {
+          name: "active-memory",
+          description: "Inspect memory <scope>",
+          handler: async () => ({ text: "memory" }),
+        }),
+      ).toEqual({ ok: true });
+      const config = makeTelegramConfig(openDirect(), {
+        agents: { defaults: { userTimezone: "UTC" } },
+      });
+      loadConfig.mockReturnValue(config);
+      const readSession = vi
+        .spyOn(telegramBotDepsForTest, "getSessionEntryAsync")
+        .mockResolvedValue(undefined);
+      try {
+        const callbackHandler = await createCallbackHandler({ config });
+        const page = buildCommandsMessagePaginated(config, [], {
+          surface: "telegram",
+          forcePaginatedList: true,
+          page: Number.MAX_SAFE_INTEGER,
+        });
+        expect(page.text).toContain("active-memory");
+        await callbackHandler(
+          makeCallbackContext("cbq-command-code", `commands_page_${page.currentPage}:main`, {
+            message_id: 17,
+          }),
+        );
+        expect(editMessageTextSpy).toHaveBeenCalledWith(
+          1234,
+          17,
+          expect.stringContaining("<code>/active-memory</code>"),
+          expect.objectContaining({ parse_mode: "HTML" }),
+        );
+        expect(editMessageTextSpy.mock.calls[0]?.[2]).toContain("Inspect memory &lt;scope&gt;");
+        expect(readSession).toHaveBeenCalledWith(
+          expect.objectContaining({ agentId: "main", sessionKey: expect.any(String) }),
+        );
+      } finally {
+        readSession.mockRestore();
+      }
+    });
+  });
+
+  it("ignores unsafe command pagination pages", async () => {
+    const callbackHandler = await createCallbackHandler();
+
+    await callbackHandler(
+      makeCallbackContext("cbq-unsafe-page", "commands_page_9007199254740993:main", {
+        message_id: 16,
+      }),
+    );
+
+    expect(prepareSkillCommandsForAgents).not.toHaveBeenCalled();
+    expect(editMessageTextSpy).not.toHaveBeenCalled();
+  });
+
+  registerTelegramModelPickerCases({
+    createTelegramTestStorePath,
+    makeModelPickerConfig,
+    loadConfig,
+    createTelegramBot: async (options) => await createTelegramBot(options),
+    getTelegramCallbackHandlerForTests,
+    firstEditMessageTextArg,
+    harness: { telegramBotDepsForTest, replySpy, editMessageTextSpy, answerCallbackQuerySpy },
+  });
+
+  it("keeps hot-reloaded model pins on the next assembled turn", async () => {
+    using _ = vi
+      .spyOn(telegramBotDepsForTest, "getSessionEntryAsync")
+      .mockImplementation(getSessionEntryAsync);
+    const storePath = createTelegramTestStorePath("model-fresh-cfg");
+    const debounceMs = 4321;
+    const startupConfig = makeModelPickerConfig(storePath, {
+      defaultModel: "openai/gpt-5.4",
+      config: { messages: { inbound: { debounceMs } } },
+    });
+
+    const freshConfig = {
+      ...startupConfig,
+      agents: {
+        defaults: {
+          model: "anthropic/claude-opus-4-6",
+          models: {
+            "openai/gpt-5.4": {},
+            "openai/gpt-4.1": {},
+            "anthropic/claude-opus-4-6": {},
           },
         },
-      });
-      const callbackHandler = onSpy.mock.calls.find(
-        (call) => call[0] === "callback_query",
-      )?.[1] as (ctx: Record<string, unknown>) => Promise<void>;
-      expect(callbackHandler).toBeDefined();
-
-      await callbackHandler({
-        callbackQuery: {
-          id: "cbq-model-default-1",
-          data: "mdl_sel_anthropic/claude-opus-4-6",
-          from: { id: 9, first_name: "Ada", username: "ada_bot" },
-          message: {
-            chat: { id: 1234, type: "private" },
-            date: 1736380800,
-            message_id: 16,
+      },
+    };
+    const authorizationConfig = { ...freshConfig };
+    const modelCatalog = [
+      { provider: "openai", id: "gpt-5.4", name: "GPT-5.4" },
+      {
+        provider: "openai",
+        id: "gpt-4.1",
+        name: "GPT-4.1",
+        api: "openai-responses" as const,
+        baseUrl: "https://api.openai.com/v1",
+      },
+      { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus" },
+    ];
+    await mockPublishedModelRuntimeForTest({
+      config: freshConfig,
+      isCurrent: () => true,
+      facts: { modelCatalog: { entries: modelCatalog, routeVariants: modelCatalog } },
+      paths: {
+        agentDir: telegramTestState.agentDir(),
+        workspaceDir: telegramTestState.workspaceDir,
+      },
+      authStore: {
+        version: 1,
+        profiles: {
+          "openai:fixture": { type: "api_key", provider: "openai", key: "synthetic-openai" },
+          "anthropic:fixture": {
+            type: "api_key",
+            provider: "anthropic",
+            key: "synthetic-anthropic",
           },
         },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({ download: async () => new Uint8Array() }),
+      },
+    });
+    vi.mocked(telegramBotDepsForTest.buildModelsProviderData).mockResolvedValue({
+      byProvider: new Map([
+        ["openai", new Set(["gpt-5.4", "gpt-4.1"])],
+        ["anthropic", new Set(["claude-opus-4-6"])],
+      ]),
+      providers: ["anthropic", "openai"],
+      resolvedDefault: { provider: "anthropic", model: "claude-opus-4-6" },
+      modelNames: new Map(),
+      modelCatalog,
+    });
+
+    loadConfig.mockReturnValue(freshConfig);
+    const callbackHandler = await createCallbackHandler({ config: startupConfig });
+
+    // The old startup default is no longer the live default, so selecting it
+    // must persist an override instead of being cleared as inherited.
+    await callbackHandler(
+      makeCallbackContext("cbq-model-fresh-cfg-1", "mdl_sel_openai/gpt-5.4", { message_id: 20 }),
+    );
+
+    expectModelPin(storePath, "gpt-5.4");
+
+    // A model added after startup must also resolve and become the new user pin.
+    await callbackHandler(
+      makeCallbackContext("cbq-model-fresh-cfg-2", "mdl_sel_openai/gpt-4.1", {
+        date: 1_736_380_801,
+        message_id: 21,
+      }),
+    );
+
+    expectModelPin(storePath, "gpt-4.1");
+
+    dispatchReplyWithBufferedBlockDispatcher.mockClear();
+    replySpy.mockClear();
+    loadConfig.mockClear();
+    loadConfig
+      .mockImplementationOnce(() => authorizationConfig)
+      .mockImplementationOnce(() => freshConfig)
+      .mockReturnValue(startupConfig);
+
+    const messageHandler = getOnHandler("message") as (
+      ctx: Record<string, unknown>,
+    ) => Promise<void>;
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const replyDelivered = waitForReplyCalls(1);
+      await messageHandler({
+        me: botIdentity,
+        getFile: getEmptyTelegramFile,
+        message: inboundMessage({
+          chat: { id: 1234, type: "private" },
+          text: "use the selected model",
+          date: 1_736_380_802,
+          message_id: 22,
+        }),
       });
 
-      expect(replySpy).not.toHaveBeenCalled();
-      expect(editMessageTextSpy).toHaveBeenCalledTimes(1);
-      expect(editMessageTextSpy.mock.calls[0]?.[2]).toContain("✅ Model reset to default");
-
-      const entry = Object.values(loadSessionStore(storePath, { skipCache: true }))[0];
-      expect(entry?.providerOverride).toBeUndefined();
-      expect(entry?.modelOverride).toBeUndefined();
-      expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-model-default-1");
+      expect(loadConfig).toHaveBeenCalledTimes(1);
+      await flushDebounce(setTimeoutSpy, debounceMs);
+      await replyDelivered;
     } finally {
-      await rm(storePath, { force: true });
+      setTimeoutSpy.mockRestore();
     }
+
+    expect(loadConfig).toHaveBeenCalledTimes(2);
+    const dispatchParams = mockArg(
+      dispatchReplyWithBufferedBlockDispatcher,
+      0,
+      0,
+      "buffered dispatch",
+    ) as { cfg?: OpenClawConfig };
+    expect(dispatchParams.cfg).toBe(freshConfig);
+
+    expectModelPin(storePath, "gpt-4.1");
   });
 
   it("rejects ambiguous compact model callbacks and returns provider list", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    editMessageTextSpy.mockClear();
-
-    createTelegramBot({
-      token: "tok",
+    vi.mocked(telegramBotDepsForTest.buildModelsProviderData).mockResolvedValue({
+      byProvider: new Map([
+        ["anthropic", new Set(["shared-model"])],
+        ["openai", new Set(["shared-model"])],
+      ]),
+      providers: ["anthropic", "openai"],
+      resolvedDefault: { provider: "anthropic", model: "shared-model" },
+      modelNames: new Map(),
+      modelCatalog: [
+        { provider: "anthropic", id: "shared-model", name: "Shared model", reasoning: false },
+        { provider: "openai", id: "shared-model", name: "Shared model", reasoning: false },
+      ],
+    });
+    const callbackHandler = await createCallbackHandler({
       config: {
+        channels: { telegram: openDirect() },
         agents: {
           defaults: {
             model: "anthropic/shared-model",
-            models: {
-              "anthropic/shared-model": {},
-              "openai/shared-model": {},
-            },
-          },
-        },
-        channels: {
-          telegram: {
-            dmPolicy: "open",
-            allowFrom: ["*"],
+            models: { "anthropic/shared-model": {}, "openai/shared-model": {} },
           },
         },
       },
     });
-    const callbackHandler = onSpy.mock.calls.find((call) => call[0] === "callback_query")?.[1] as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-    expect(callbackHandler).toBeDefined();
 
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-model-compact-2",
-        data: "mdl_sel/shared-model",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
-          message_id: 15,
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
+    await callbackHandler(
+      makeCallbackContext("cbq-model-compact-2", "mdl_sel/shared-model", { message_id: 15 }),
+    );
 
     expect(replySpy).not.toHaveBeenCalled();
     expect(editMessageTextSpy).toHaveBeenCalledTimes(1);
-    expect(editMessageTextSpy.mock.calls[0]?.[2]).toContain(
-      'Could not resolve model "shared-model".',
+    expect(String(firstEditMessageTextArg(2))).toContain(
+      "Available models changed. Open /models and choose again.",
     );
     expect(answerCallbackQuerySpy).toHaveBeenCalledWith("cbq-model-compact-2");
   });
 
-  it("includes sender identity in group envelope headers", async () => {
-    onSpy.mockClear();
+  it("keeps direct Telegram media context when transcript context exists", async () => {
+    const storePath = createTelegramTestStorePath("dm-media-context");
+    const config = makeDirectTelegramConfig(storePath);
+
+    loadConfig.mockReturnValue(config);
+    const handler = await createMessageHandler({ config });
+    await handler(
+      makeDirectTelegramMessageContext({
+        message_id: 100,
+        caption: "the reference image",
+        date: 1778474800,
+        photo: [{ file_id: "reference-photo-1", width: 1, height: 1 }],
+      }),
+    );
+
+    await writeDirectTelegramTranscriptContext({
+      cfg: config,
+      storePath,
+      chatId: 7771,
+      senderId: 202,
+      sessionId: "telegram-dm-media-context-session",
+      text: "remember the launch checklist",
+      timestamp: 1778474700000,
+    });
+
     replySpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          envelopeTimezone: "utc",
-        },
-      },
-      channels: {
-        telegram: {
-          groupPolicy: "open",
-          groups: { "*": { requireMention: false } },
-        },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: 42, type: "group", title: "Ops" },
-        text: "hello",
-        date: 1736380800,
-        message_id: 2,
-        from: {
-          id: 99,
-          first_name: "Ada",
-          last_name: "Lovelace",
-          username: "ada",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
+    await handler(
+      makeDirectTelegramMessageContext({
+        message_id: 101,
+        text: "what about the image above?",
+        date: 1778474850,
+      }),
+    );
 
     expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expectInboundContextContract(payload);
-    const expectedTimestamp = formatEnvelopeTimestamp(new Date("2025-01-09T00:00:00Z"));
-    const timestampPattern = escapeRegExp(expectedTimestamp);
-    expect(payload.Body).toMatch(
-      new RegExp(`^\\[Telegram Ops id:42 (\\+\\d+[smhd] )?${timestampPattern}\\]`),
-    );
-    expect(payload.SenderName).toBe("Ada Lovelace");
-    expect(payload.SenderId).toBe("99");
-    expect(payload.SenderUsername).toBe("ada");
-  });
-
-  it("uses quote text when a Telegram partial reply is received", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    replySpy.mockClear();
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: 7, type: "private" },
-        text: "Sure, see below",
-        date: 1736380800,
-        reply_to_message: {
-          message_id: 9001,
-          text: "Can you summarize this?",
-          from: { first_name: "Ada" },
-        },
-        quote: {
-          text: "summarize this",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
+    const messages = latestConversationContextMessages();
+    expect(messages.some((message) => message.body === "remember the launch checklist")).toBe(true);
+    const photoMessage = messages.find((message) => message.message_id === "100");
+    expect(photoMessage).toMatchObject({
+      body: "the reference image",
+      media_ref: "telegram:file/reference-photo-1",
     });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expect(payload.Body).toContain("[Quoting Ada id:9001]");
-    expect(payload.Body).toContain('"summarize this"');
-    expect(payload.ReplyToId).toBe("9001");
-    expect(payload.ReplyToBody).toBe("summarize this");
-    expect(payload.ReplyToSender).toBe("Ada");
   });
 
-  it("includes replied image media in inbound context for text replies", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    getFileSpy.mockClear();
-
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
-      async () =>
-        new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        }),
-    );
-    try {
-      createTelegramBot({ token: "tok" });
-      const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-      await handler({
-        message: {
-          chat: { id: 7, type: "private" },
-          text: "what is in this image?",
-          date: 1736380800,
-          reply_to_message: {
-            message_id: 9001,
-            photo: [{ file_id: "reply-photo-1" }],
-            from: { first_name: "Ada" },
-          },
-        },
+  it.each([
+    { spooled: false, text: "continue after polling restart" },
+    { spooled: true, text: "keep the old image" },
+  ])(
+    "settles aborted reply media according to spool ownership: $spooled",
+    async ({ spooled, text }) => {
+      const owner = new AbortController();
+      let replyMediaAborted: boolean | undefined;
+      getFileSpy.mockImplementationOnce(async (_fileId, signal) => {
+        owner.abort(spooled ? new Error("claim adoption stalled") : undefined);
+        replyMediaAborted = signal instanceof AbortSignal ? signal.aborted : undefined;
+        throw spooled
+          ? new Error("Bad Request: file is too big")
+          : Object.assign(new Error("aborted"), { name: "AbortError" });
+      });
+      const handler = await createMessageHandler(spooled ? {} : { fetchAbortSignal: owner.signal });
+      const message = createReplyPhotoMessage(text);
+      const update = { update_id: 98081, message };
+      const context = {
+        ...(spooled ? { update } : {}),
+        message,
         me: { username: "openclaw_bot" },
         getFile: async () => ({}),
-      });
-
-      expect(replySpy).toHaveBeenCalledTimes(1);
-      const payload = replySpy.mock.calls[0][0] as {
-        MediaPath?: string;
-        MediaPaths?: string[];
-        ReplyToBody?: string;
       };
-      expect(payload.ReplyToBody).toBe("<media:image>");
-      expect(getFileSpy).toHaveBeenCalledWith("reply-photo-1");
-    } finally {
-      fetchSpy.mockRestore();
-    }
+      const { result } = await runWithTelegramUpdateProcessingFrame(async () => {
+        if (spooled) {
+          await runWithTelegramSpooledReplayUpdate(update, () => handler(context), {
+            abortSignal: owner.signal,
+            onAdopted: vi.fn(),
+            onDeferred: vi.fn(),
+            onAdoptionFinalizing: vi.fn(),
+            onAbandoned: vi.fn(),
+          });
+        } else {
+          await handler(context);
+        }
+      });
+      expect(getFileSpy).toHaveBeenCalledWith("reply-photo-1", expect.any(AbortSignal));
+      if (spooled) {
+        expect(replyMediaAborted).toBe(true);
+        expect(result).toEqual({ kind: "failed-retryable", error: expect.any(Error) });
+        expect(replySpy).not.toHaveBeenCalled();
+      } else {
+        expect(result?.kind).not.toBe("failed-retryable");
+        expect(replySpy).toHaveBeenCalledTimes(1);
+        expect(replyContext().Body).toContain(text);
+      }
+    },
+  );
+
+  it("durably retries when primary media hydration outlives its claim owner", async () => {
+    const claimOwner = new AbortController();
+    const timeoutError = new Error("claim adoption stalled");
+    let mediaAborted: boolean | undefined;
+    const mediaFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      claimOwner.abort(timeoutError);
+      mediaAborted = init?.signal?.aborted;
+      return pngResponse();
+    });
+    using _ = pinMediaHostname();
+
+    const handler = await createMessageHandler({
+      telegramTransport: makeTelegramTransport(mediaFetch as typeof fetch),
+    });
+    const update = {
+      update_id: 98083,
+      message: inboundMessage({
+        message_id: 9002,
+        caption: "inspect this image",
+        date: 1_736_380_800,
+        from: { id: 42, first_name: "Ada" },
+        photo: [{ file_id: "primary-photo-1" }],
+      }),
+    };
+
+    const { result } = await runWithTelegramUpdateProcessingFrame(() =>
+      runWithTelegramSpooledReplayUpdate(
+        update,
+        () =>
+          handler({
+            update,
+            message: update.message,
+            me: { username: "openclaw_bot" },
+            getFile: async () => ({ file_path: "media/primary-photo.jpg" }),
+          }),
+        {
+          abortSignal: claimOwner.signal,
+          onAdopted: vi.fn(),
+          onDeferred: vi.fn(),
+          onAdoptionFinalizing: vi.fn(),
+          onAbandoned: vi.fn(),
+        },
+      ),
+    );
+
+    expect(mediaAborted).toBe(true);
+    expect(result).toEqual({ kind: "failed-retryable", error: timeoutError });
+    expect(mediaFetch).toHaveBeenCalledTimes(1);
+    expect(replySpy).not.toHaveBeenCalled();
   });
 
-  it("does not fetch reply media for unauthorized DM replies", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    getFileSpy.mockClear();
-    sendMessageSpy.mockClear();
-    readChannelAllowFromStore.mockResolvedValue([]);
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          dmPolicy: "pairing",
-          allowFrom: [],
-        },
-      },
-    });
+  it.each([
+    {
+      name: "hydrates allowlisted group reply ancestors",
+      allowFrom: ["1", "999"],
+      expectHydrated: true,
+      chatId: 7,
+    },
+    {
+      name: "does not hydrate unallowlisted group reply ancestors through quote override",
+      allowFrom: ["1"],
+      expectHydrated: false,
+      chatId: 8,
+    },
+  ])("$name", async ({ allowFrom, expectHydrated, chatId }) => {
+    mockTelegramConfig({ groupPolicy: "open", contextVisibility: "allowlist_quote", allowFrom });
 
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
+    const mediaFetch = vi.fn(async () => pngResponse());
+    using _ = pinMediaHostname();
+
+    const handler = await createMessageHandler({
+      telegramTransport: makeTelegramTransport(mediaFetch as typeof fetch),
+    });
+    const baseCtx = { me: botIdentity, getFile: getEmptyTelegramFile };
+    const chat = { id: chatId, type: "group", title: "Ops" };
 
     await handler({
-      message: {
-        chat: { id: 7, type: "private" },
-        text: "hey",
-        date: 1736380800,
-        from: { id: 999, first_name: "Eve" },
-        reply_to_message: {
-          message_id: 9001,
-          photo: [{ file_id: "reply-photo-1" }],
-          from: { first_name: "Ada" },
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({}),
+      ...baseCtx,
+      message: inboundMessage({
+        chat,
+        message_id: 102,
+        text: "Why is there a 4th person?",
+        date: 1736380750,
+        from: { id: 2, is_bot: false, first_name: "UserB" },
+        reply_to_message: photoReply(chat),
+      }),
     });
 
+    expect(getFileSpy).toHaveBeenCalledWith("generated-photo-1", expect.any(AbortSignal));
+    expect(mediaFetch).toHaveBeenCalledTimes(1);
+
+    replySpy.mockClear();
+    getFileSpy.mockClear();
+    mediaFetch.mockClear();
+
+    await handler({
+      ...baseCtx,
+      message: inboundMessage({
+        chat,
+        text: "@openclaw_bot explain what went wrong",
+        from: { id: 1, is_bot: false, first_name: "UserA" },
+        reply_to_message: {
+          chat,
+          message_id: 102,
+          text: "Why is there a 4th person?",
+          date: 1736380750,
+          from: { id: 2, is_bot: false, first_name: "UserB" },
+        },
+      }),
+    });
+
+    expect(replySpy).toHaveBeenCalledTimes(1);
+    const payload = replyContext();
+    expect(payload.ReplyChain?.map((entry) => entry.messageId)).toEqual(["102", "101"]);
+    const ancestor = payload.ReplyChain?.[1];
+    expect({
+      ...ancestor,
+      mediaPath: ancestor?.mediaPath,
+      mediaRef: ancestor?.mediaRef,
+    }).toMatchObject({
+      sender: "OpenClaw (you)",
+      body: "Done, here is the image",
+      mediaPath: expectHydrated ? expect.any(String) : undefined,
+      mediaRef: expectHydrated ? undefined : "telegram:file/generated-photo-1",
+    });
+    const messages = latestConversationContextMessages();
+    const messagesById = new Map(messages.map((message) => [message.message_id, message]));
+    const ancestorContext = messagesById.get("101");
+    expect({
+      ...ancestorContext,
+      media_path: ancestorContext?.media_path,
+      media_ref: ancestorContext?.media_ref,
+    }).toMatchObject({
+      sender: "OpenClaw (you)",
+      body: "Done, here is the image",
+      is_reply_target: true,
+      media_path: expectHydrated ? expect.stringMatching(/^media:\/\/inbound\//) : undefined,
+      media_ref: expectHydrated ? undefined : "telegram:file/generated-photo-1",
+    });
+    expect(messagesById.get("102")).toMatchObject({
+      sender: "UserB",
+      body: "Why is there a 4th person?",
+      reply_to_id: "101",
+      is_reply_target: true,
+    });
     expect(getFileSpy).not.toHaveBeenCalled();
-    expect(replySpy).not.toHaveBeenCalled();
-    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+    expect(mediaFetch).not.toHaveBeenCalled();
   });
+
+  it.each([
+    {
+      name: "General forum topic",
+      chatId: -1007,
+      topicId: "1",
+      chat: { id: -1007, type: "supergroup", title: "Ops", is_forum: true },
+      topicFields: {},
+      photoId: "hidden-photo-1",
+      refreshed: false,
+    },
+    {
+      name: "refreshed channel-DM topic",
+      chatId: -1010,
+      topicId: "77",
+      chat: {
+        id: -1010,
+        type: "supergroup",
+        title: "Channel Inbox",
+        is_direct_messages: true,
+      },
+      topicFields: { direct_messages_topic: { topic_id: 77 }, message_thread_id: 999 },
+      photoId: "hidden-channel-photo-1",
+      refreshed: false,
+    },
+    {
+      name: "refreshed runtime allowlist",
+      chatId: -1009,
+      topicId: undefined,
+      chat: { id: -1009, type: "group", title: "Ops" },
+      topicFields: {},
+      photoId: "allowed-photo-1",
+      refreshed: true,
+    },
+  ])(
+    "does not hydrate reply media denied by $name visibility",
+    async ({ chatId, topicId, chat, topicFields, photoId, refreshed }) => {
+      const runtimeConfig = makeTelegramConfig(
+        {
+          groupPolicy: refreshed ? "open" : "allowlist",
+          contextVisibility: "allowlist",
+          ...(refreshed ? { groupAllowFrom: ["1"] } : {}),
+          groups: {
+            [chatId]: {
+              requireMention: false,
+              ...(topicId
+                ? {
+                    allowFrom: ["1", "2"],
+                    topics: { [topicId]: { allowFrom: ["1"], requireMention: false } },
+                  }
+                : {}),
+            },
+          },
+        },
+        refreshed ? { messages: { inbound: { debounceMs: 0 } } } : {},
+      );
+      const startupConfig = refreshed
+        ? makeTelegramConfig(
+            {
+              groupPolicy: "open",
+              groupAllowFrom: ["1", "2"],
+              groups: { [chatId]: { requireMention: false } },
+            },
+            { messages: { inbound: { debounceMs: 0 } } },
+          )
+        : undefined;
+      loadConfig.mockReturnValue(runtimeConfig);
+      const mediaFetch = vi.fn(async () => pngResponse());
+      const runtimeError = vi.fn();
+      using _ = pinMediaHostname();
+      setTelegramPluginStateRuntimeForTests();
+      try {
+        const replyDelivered = waitForReplyCalls(1);
+        const handler = await createMessageHandler({
+          ...(startupConfig
+            ? {
+                config: startupConfig,
+                runtime: { log: vi.fn(), error: runtimeError, exit: vi.fn() },
+              }
+            : {}),
+          telegramTransport: makeTelegramTransport(mediaFetch as typeof fetch),
+        });
+        await handler({
+          me: botIdentity,
+          getFile: getEmptyTelegramFile,
+          message: {
+            chat,
+            ...topicFields,
+            message_id: 103,
+            text: refreshed ? "@openclaw_bot explain this" : "explain this",
+            date: 1736380800,
+            from: { id: 1, is_bot: false, first_name: "Allowed" },
+            reply_to_message: {
+              chat,
+              message_id: 102,
+              caption: refreshed ? "allowed image" : "hidden image",
+              date: 1736380750,
+              from: { id: 2, is_bot: false, first_name: refreshed ? "Also allowed" : "Hidden" },
+              photo: [{ file_id: photoId }],
+            },
+          },
+        });
+        await replyDelivered;
+      } finally {
+        clearTelegramRuntime();
+        resetPluginStateStoreForTests();
+      }
+      expect(runtimeError).not.toHaveBeenCalled();
+      expect(replySpy).toHaveBeenCalledTimes(1);
+      if (topicId === "1") {
+        const payload = replyContext();
+        expect(payload.ReplyChain).toBeUndefined();
+      }
+      const hiddenMessage = latestConversationContextMessages().find(
+        (message) => message.message_id === "102",
+      );
+      expect(hiddenMessage?.media_ref).toBe(`telegram:file/${photoId}`);
+      expect(hiddenMessage?.media_path).toBeUndefined();
+      expect(getFileSpy).not.toHaveBeenCalled();
+      expect(mediaFetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("defers reply media download until debounce flush", async () => {
     const DEBOUNCE_MS = 4321;
-    onSpy.mockClear();
-    replySpy.mockClear();
-    getFileSpy.mockClear();
-    loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          envelopeTimezone: "utc",
-        },
-      },
-      messages: {
-        inbound: {
-          debounceMs: DEBOUNCE_MS,
-        },
-      },
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-        },
-      },
+    const botShutdown = new AbortController();
+    const mediaAbort = new AbortController();
+    mockTelegramConfig(openDirect(), {
+      agents: { defaults: { userTimezone: "UTC" } },
+      messages: { inbound: { debounceMs: DEBOUNCE_MS } },
     });
 
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
-      async () =>
-        new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        }),
-    );
+    const mediaFetch = vi.fn(async () => pngResponse());
+    using _ = pinMediaHostname();
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
-      createTelegramBot({ token: "tok" });
-      const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
+      const replyDelivered = waitForReplyCalls(1);
+      const handler = await createMessageHandler({
+        fetchAbortSignal: botShutdown.signal,
+        mediaAbortSignal: mediaAbort.signal,
+        telegramTransport: makeTelegramTransport(mediaFetch as typeof fetch),
+      });
 
-      await handler({
-        message: {
-          chat: { id: 7, type: "private" },
-          text: "first",
-          date: 1736380800,
-          message_id: 101,
-          from: { id: 42, first_name: "Ada" },
-          reply_to_message: {
-            message_id: 9001,
-            photo: [{ file_id: "reply-photo-1" }],
-            from: { first_name: "Ada" },
+      for (const [index, text] of ["first", "second"].entries()) {
+        await handler({
+          message: {
+            ...createReplyPhotoMessage(text),
+            date: 1736380800 + index,
+            message_id: 101 + index,
+            from: { id: 42, first_name: "Ada" },
           },
-        },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({}),
-      });
-      await handler({
-        message: {
-          chat: { id: 7, type: "private" },
-          text: "second",
-          date: 1736380801,
-          message_id: 102,
-          from: { id: 42, first_name: "Ada" },
-          reply_to_message: {
-            message_id: 9001,
-            photo: [{ file_id: "reply-photo-1" }],
-            from: { first_name: "Ada" },
-          },
-        },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({}),
-      });
+          me: { username: "openclaw_bot" },
+          getFile: async () => ({}),
+        });
+      }
 
       expect(replySpy).not.toHaveBeenCalled();
       expect(getFileSpy).not.toHaveBeenCalled();
 
-      const flushTimerCallIndex = setTimeoutSpy.mock.calls.findLastIndex(
-        (call) => call[1] === DEBOUNCE_MS,
-      );
-      const flushTimer =
-        flushTimerCallIndex >= 0
-          ? (setTimeoutSpy.mock.calls[flushTimerCallIndex]?.[0] as (() => unknown) | undefined)
-          : undefined;
-      if (flushTimerCallIndex >= 0) {
-        clearTimeout(
-          setTimeoutSpy.mock.results[flushTimerCallIndex]?.value as ReturnType<typeof setTimeout>,
-        );
-      }
-      expect(flushTimer).toBeTypeOf("function");
-      await flushTimer?.();
-      await vi.waitFor(() => {
-        expect(replySpy).toHaveBeenCalledTimes(1);
-      });
+      await flushDebounce(setTimeoutSpy, DEBOUNCE_MS);
+      await replyDelivered;
 
-      expect(getFileSpy).toHaveBeenCalledTimes(1);
-      expect(getFileSpy).toHaveBeenCalledWith("reply-photo-1");
+      expect(getFileSpy).toHaveBeenCalledWith("reply-photo-1", expect.any(AbortSignal));
+      expect(mediaFetch).toHaveBeenCalled();
+      const replyGetFileSignal = mockArg(getFileSpy, 0, 1, "reply getFile signal");
+      if (!(replyGetFileSignal instanceof AbortSignal)) {
+        throw new Error("Expected reply media abort signal");
+      }
+      expect(replyGetFileSignal.aborted).toBe(false);
+      mediaAbort.abort();
+      expect(replyGetFileSignal.aborted).toBe(true);
+      expect(botShutdown.signal.aborted).toBe(false);
     } finally {
-      setTimeoutSpy.mockRestore();
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("isolates inbound debounce by DM topic thread id", async () => {
-    const DEBOUNCE_MS = 4321;
-    onSpy.mockClear();
-    replySpy.mockClear();
-    loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          envelopeTimezone: "utc",
-        },
-      },
-      messages: {
-        inbound: {
-          debounceMs: DEBOUNCE_MS,
-        },
-      },
-      channels: {
-        telegram: {
-          dmPolicy: "open",
-          allowFrom: ["*"],
-        },
-      },
-    });
-
-    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-    try {
-      createTelegramBot({ token: "tok" });
-      const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-      await handler({
-        message: {
-          chat: { id: 7, type: "private" },
-          text: "topic-100",
-          date: 1736380800,
-          message_id: 201,
-          message_thread_id: 100,
-          from: { id: 42, first_name: "Ada" },
-        },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({}),
-      });
-      await handler({
-        message: {
-          chat: { id: 7, type: "private" },
-          text: "topic-200",
-          date: 1736380801,
-          message_id: 202,
-          message_thread_id: 200,
-          from: { id: 42, first_name: "Ada" },
-        },
-        me: { username: "openclaw_bot" },
-        getFile: async () => ({}),
-      });
-
-      expect(replySpy).not.toHaveBeenCalled();
-
-      const debounceTimerIndexes = setTimeoutSpy.mock.calls
-        .map((call, index) => ({ index, delay: call[1] }))
-        .filter((entry) => entry.delay === DEBOUNCE_MS)
-        .map((entry) => entry.index);
-      expect(debounceTimerIndexes.length).toBeGreaterThanOrEqual(2);
-
-      for (const index of debounceTimerIndexes) {
-        clearTimeout(setTimeoutSpy.mock.results[index]?.value as ReturnType<typeof setTimeout>);
-      }
-      for (const index of debounceTimerIndexes) {
-        const flushTimer = setTimeoutSpy.mock.calls[index]?.[0] as (() => unknown) | undefined;
-        await flushTimer?.();
-      }
-
-      await vi.waitFor(() => {
-        expect(replySpy).toHaveBeenCalledTimes(2);
-      });
-      const threadIds = replySpy.mock.calls
-        .map(
-          (call: [unknown, ...unknown[]]) =>
-            (call[0] as { MessageThreadId?: number }).MessageThreadId,
-        )
-        .toSorted((a: number | undefined, b: number | undefined) => (a ?? 0) - (b ?? 0));
-      expect(threadIds).toEqual([100, 200]);
-    } finally {
+      mediaAbort.abort();
+      botShutdown.abort();
       setTimeoutSpy.mockRestore();
     }
   });
 
-  it("handles quote-only replies without reply metadata", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    replySpy.mockClear();
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: 7, type: "private" },
-        text: "Sure, see below",
-        date: 1736380800,
-        quote: {
-          text: "summarize this",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expect(payload.Body).toContain("[Quoting unknown sender]");
-    expect(payload.Body).toContain('"summarize this"');
-    expect(payload.ReplyToId).toBeUndefined();
-    expect(payload.ReplyToBody).toBe("summarize this");
-    expect(payload.ReplyToSender).toBe("unknown sender");
-  });
-
-  it("uses external_reply quote text for partial replies", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    replySpy.mockClear();
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: 7, type: "private" },
-        text: "Sure, see below",
-        date: 1736380800,
-        external_reply: {
-          message_id: 9002,
-          text: "Can you summarize this?",
-          from: { first_name: "Ada" },
-          quote: {
-            text: "summarize this",
-          },
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expect(payload.Body).toContain("[Quoting Ada id:9002]");
-    expect(payload.Body).toContain('"summarize this"');
-    expect(payload.ReplyToId).toBe("9002");
-    expect(payload.ReplyToBody).toBe("summarize this");
-    expect(payload.ReplyToSender).toBe("Ada");
-  });
-
-  it("propagates forwarded origin from external_reply targets", async () => {
+  it("preserves forwarded origin from external reply targets", async () => {
     onSpy.mockReset();
     sendMessageSpy.mockReset();
     replySpy.mockReset();
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
+    const handler = await createMessageHandler();
+    await handler(
+      messageContext({
         chat: { id: 7, type: "private" },
-        text: "Thoughts?",
         date: 1736380800,
+        text: "Thoughts?",
         external_reply: {
           message_id: 9003,
           text: "forwarded text",
           from: { first_name: "Ada" },
-          quote: {
-            text: "forwarded snippet",
-          },
+          quote: { text: "forwarded snippet" },
           forward_origin: {
             type: "user",
             sender_user: {
@@ -1301,267 +2183,349 @@ describe("createTelegramBot", () => {
             date: 500,
           },
         },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
+      }),
+    );
     expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expect(payload.ReplyToForwardedFrom).toBe("Bob Smith (@bobsmith)");
-    expect(payload.ReplyToForwardedFromType).toBe("user");
-    expect(payload.ReplyToForwardedFromId).toBe("999");
-    expect(payload.ReplyToForwardedFromUsername).toBe("bobsmith");
-    expect(payload.ReplyToForwardedFromTitle).toBe("Bob Smith");
-    expect(payload.ReplyToForwardedDate).toBe(500000);
+    const payload = replyContext();
+    expect(payload).toMatchObject({
+      ReplyToForwardedFrom: "Bob Smith (@bobsmith)",
+      ReplyToForwardedFromType: "user",
+      ReplyToForwardedFromId: "999",
+      ReplyToForwardedFromUsername: "bobsmith",
+      ReplyToForwardedFromTitle: "Bob Smith",
+      ReplyToForwardedDate: 500000,
+    });
     expect(payload.Body).toContain(
       "[Forwarded from Bob Smith (@bobsmith) at 1970-01-01T00:08:20.000Z]",
     );
   });
 
-  it("accepts group replies to the bot without explicit mention when requireMention is enabled", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { groups: { "*": { requireMention: true } } },
-      },
-    });
+  it.each([
+    { name: "bot API", callbackId: "cbq-codex-delete", businessConnectionId: undefined },
+    {
+      name: "business connection",
+      callbackId: "business-callback-delete",
+      businessConnectionId: "business-delete-1",
+    },
+  ])(
+    "deletes plugin-owned callback messages through their $name",
+    async ({ callbackId, businessConnectionId }) => {
+      const callbackHandler = await createTelegramPluginCallbackHandler({
+        handler: (async ({ respond }: TelegramInteractiveHandlerContext) => {
+          await respond.deleteMessage();
+          return { handled: true };
+        }) as never,
+      });
 
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: 456, type: "group", title: "Ops Chat" },
-        text: "following up",
-        date: 1736380800,
-        reply_to_message: {
-          message_id: 42,
-          text: "original reply",
-          from: { id: 999, first_name: "OpenClaw" },
-        },
-      },
-      me: { id: 999, username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expect(payload.WasMentioned).toBe(true);
-  });
-
-  it("inherits group allowlist + requireMention in topics", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          groupPolicy: "allowlist",
-          groups: {
-            "-1001234567890": {
-              requireMention: false,
-              allowFrom: ["123456789"],
-              topics: {
-                "99": {},
-              },
-            },
-          },
-        },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: {
-          id: -1001234567890,
-          type: "supergroup",
-          title: "Forum Group",
-          is_forum: true,
-        },
-        from: { id: 123456789, username: "testuser" },
-        text: "hello",
-        date: 1736380800,
-        message_thread_id: 99,
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("prefers topic allowFrom over group allowFrom", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          groupPolicy: "allowlist",
-          groups: {
-            "-1001234567890": {
-              allowFrom: ["123456789"],
-              topics: {
-                "99": { allowFrom: ["999999999"] },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: {
-          id: -1001234567890,
-          type: "supergroup",
-          title: "Forum Group",
-          is_forum: true,
-        },
-        from: { id: 123456789, username: "testuser" },
-        text: "hello",
-        date: 1736380800,
-        message_thread_id: 99,
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(0);
-  });
-
-  it("allows group messages for per-group groupPolicy open override (global groupPolicy allowlist)", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          groupPolicy: "allowlist",
-          groups: {
-            "-100123456789": {
-              groupPolicy: "open",
-              requireMention: false,
-            },
-          },
-        },
-      },
-    });
-    readChannelAllowFromStore.mockResolvedValueOnce(["123456789"]);
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: -100123456789, type: "group", title: "Test Group" },
-        from: { id: 999999, username: "random" },
-        text: "hello",
-        date: 1736380800,
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("blocks control commands from unauthorized senders in per-group open groups", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: {
-          groupPolicy: "allowlist",
-          groups: {
-            "-100123456789": {
-              groupPolicy: "open",
-              requireMention: false,
-            },
-          },
-        },
-      },
-    });
-    readChannelAllowFromStore.mockResolvedValueOnce(["123456789"]);
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message") as (ctx: Record<string, unknown>) => Promise<void>;
-
-    await handler({
-      message: {
-        chat: { id: -100123456789, type: "group", title: "Test Group" },
-        from: { id: 999999, username: "random" },
-        text: "/status",
-        date: 1736380800,
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
-
-    expect(replySpy).not.toHaveBeenCalled();
-  });
-
-  it("routes plugin-owned callback namespaces before synthetic command fallback", async () => {
-    onSpy.mockClear();
-    replySpy.mockClear();
-    editMessageTextSpy.mockClear();
-    sendMessageSpy.mockClear();
-    registerPluginInteractiveHandler("codex-plugin", {
-      channel: "telegram",
-      namespace: "codexapp",
-      handler: async ({ respond, callback }: PluginInteractiveTelegramHandlerContext) => {
-        await respond.editMessage({
-          text: `Handled ${callback.payload}`,
-        });
-        return { handled: true };
-      },
-    });
-
-    createTelegramBot({
-      token: "tok",
-      config: {
-        channels: {
-          telegram: {
-            dmPolicy: "open",
-            allowFrom: ["*"],
-          },
-        },
-      },
-    });
-    const callbackHandler = getOnHandler("callback_query") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-codex-1",
-        data: "codexapp:resume:thread-1",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: 1234, type: "private" },
-          date: 1736380800,
+      await callbackHandler(
+        makeCallbackContext(callbackId, "codexapp:delete:thread-1", {
+          ...(businessConnectionId ? { business_connection_id: businessConnectionId } : {}),
           message_id: 11,
           text: "Select a thread",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
+        }),
+      );
+
+      if (businessConnectionId) {
+        expect(deleteBusinessMessagesSpy).toHaveBeenCalledWith(businessConnectionId, [11]);
+        expect(deleteMessageSpy).not.toHaveBeenCalled();
+      } else {
+        expect(deleteMessageSpy).toHaveBeenCalledWith(1234, 11);
+      }
+      expect(replySpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("routes plugin-owned callback replies with Telegram topic params", async () => {
+    const callbackHandler = await createTelegramPluginCallbackHandler({
+      handler: (async ({ respond }: TelegramInteractiveHandlerContext) => {
+        await respond.reply({ text: "Handled in topic" });
+        return { handled: true };
+      }) as never,
     });
 
-    expect(editMessageTextSpy).toHaveBeenCalledWith(1234, 11, "Handled resume:thread-1", undefined);
+    await callbackHandler(
+      makeCallbackContext("cbq-codex-topic-reply", "codexapp:reply:thread-1", {
+        business_connection_id: "biz-topic-1",
+        chat: { id: -100987654321, type: "supergroup", title: "Forum Group" },
+        is_topic_message: true,
+        message_id: 11,
+        message_thread_id: 99,
+        text: "Select a thread",
+      }),
+    );
+
+    expect(sendMessageSpy).toHaveBeenCalledWith(-100987654321, "Handled in topic", {
+      business_connection_id: "biz-topic-1",
+      message_thread_id: 99,
+    });
+
+    sendMessageSpy.mockClear();
+    await callbackHandler(
+      makeCallbackContext("cbq-codex-general-reply", "codexapp:reply:thread-1", {
+        chat: { id: -100987654322, type: "supergroup", title: "Forum Group" },
+        is_topic_message: true,
+        message_id: 12,
+        message_thread_id: 1,
+        text: "Select a thread",
+      }),
+    );
+
+    expect(sendMessageSpy).toHaveBeenCalledWith(-100987654322, "Handled in topic", undefined);
     expect(replySpy).not.toHaveBeenCalled();
+  });
+
+  describe("smart reply submission", () => {
+    beforeEach(setTelegramPluginStateRuntimeForTests);
+    afterEach(clearTelegramRuntime);
+    const createSmartReplyHandler = (handler: TelegramInteractiveHandlerRegistration["handler"]) =>
+      createTelegramPluginCallbackHandler({
+        pluginId: "smart-replies-plugin",
+        namespace: "openclaw-smart-replies",
+        handler,
+      });
+    it("does not submit plugin-owned callback text when the handler declines the callback", async () => {
+      const handler = vi.fn(async () => ({ handled: false, submitText: "Ignore this" }));
+
+      const callbackHandler = await createSmartReplyHandler(handler);
+      await callbackHandler(smartReplyContext("cbq-smart-reply-declined-submit", "Ignore this"));
+
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(replySpy).toHaveBeenCalledTimes(1);
+      const payload = replyContext();
+      expect(payload.Body).toContain("callback_data: openclaw-smart-replies");
+      expect(payload.Body).not.toContain("Ignore this");
+      expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
+    });
+
+    it("does not retry plugin-owned callback text skipped by inbound policy", async () => {
+      const handler = vi.fn(async () => {
+        // The callback was authorized before this policy change; submitText must
+        // still honor the fresh inbound policy without releasing callback dedupe.
+        mockTelegramConfig({
+          dmPolicy: "open",
+          allowFrom: ["*"],
+          direct: { "9": { requireTopic: true } },
+        });
+        return { handled: true, submitText: "Do not submit this" };
+      });
+
+      const callbackHandler = await createTelegramPluginCallbackHandler({
+        pluginId: "smart-replies-plugin",
+        namespace: "openclaw-smart-replies",
+        handler,
+        config: makeTelegramConfig({
+          dmPolicy: "open",
+          allowFrom: ["*"],
+          capabilities: { inlineButtons: "dm" },
+        }),
+      });
+      const callbackContext = smartReplyContext(
+        "cbq-smart-reply-policy-skip",
+        "Do not submit this",
+      );
+
+      await expect(callbackHandler(callbackContext)).resolves.toBeUndefined();
+      await expect(callbackHandler(callbackContext)).resolves.toBeUndefined();
+
+      expect(handler).toHaveBeenCalledOnce();
+      expect(replySpy).not.toHaveBeenCalled();
+      expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
+    });
+
+    it("settles spooled plugin callback text after dispatch succeeds", async () => {
+      replySpy.mockImplementation(async (_ctx, opts) => {
+        await opts?.onReplyStart?.();
+        return undefined;
+      });
+
+      const callbackHandler = await createSmartReplyHandler(async () => ({
+        handled: true,
+        submitText: "Make Alice funnier",
+      }));
+      const callbackContext = smartReplyContext("cbq-smart-reply-submit", "Make Alice funnier");
+      const update = { update_id: 403, callback_query: callbackContext.callbackQuery };
+
+      const replay = await runWithTelegramSpooledReplayUpdate(update, async () => {
+        await callbackHandler({ ...callbackContext, update });
+      });
+      expect(replay.deferredWork).toBeDefined();
+      await expect(replay.deferredWork?.task).resolves.toEqual({ kind: "completed" });
+
+      expect(replySpy).toHaveBeenCalledTimes(1);
+      expect(editMessageReplyMarkupSpy).toHaveBeenCalledWith(9, 11, emptyKeyboard);
+      const payload = replyContext();
+      expect(payload.Body).toContain("Make Alice funnier");
+    });
+
+    it("releases plugin-owned callback dedupe when submitted text processing fails", async () => {
+      let calls = 0;
+      replySpy.mockImplementation(async (_ctx, opts) => {
+        calls += 1;
+        await opts?.onReplyStart?.();
+        if (calls === 1) {
+          throw new Error("transient submit failure");
+        }
+        return undefined;
+      });
+      const handler = vi.fn(async () => ({ handled: true, submitText: "Try this later" }));
+
+      const callbackHandler = await createSmartReplyHandler(handler);
+      const createCallbackUpdate = (updateId: number) => ({
+        update_id: updateId,
+        ...smartReplyContext("cbq-smart-reply-submit-fail", "Try this later"),
+      });
+
+      await expect(callbackHandler(createCallbackUpdate(401))).rejects.toThrow(
+        "transient submit failure",
+      );
+      expect(editMessageReplyMarkupSpy).not.toHaveBeenCalled();
+
+      await callbackHandler(createCallbackUpdate(402));
+
+      expect(handler).toHaveBeenCalledTimes(2);
+      expect(replySpy).toHaveBeenCalledTimes(2);
+      expect(editMessageReplyMarkupSpy).toHaveBeenCalledWith(9, 11, emptyKeyboard);
+    });
+  });
+
+  it("passes false command auth to Telegram plugin callbacks for non-allowlisted group senders", async () => {
+    const pluginId = "qa-telegram-interactive-binding";
+    const pluginRoot = "/plugins/qa-telegram-interactive-binding";
+    const conversationId = "-100999:topic:99";
+    const binding: SessionBindingRecord = {
+      bindingId: pluginId,
+      targetSessionKey: "agent:qa:telegram:interactive-binding",
+      targetKind: "session",
+      conversation: {
+        channel: "telegram",
+        accountId: "default",
+        conversationId,
+        parentConversationId: "-100999",
+      },
+      status: "active",
+      boundAt: 1,
+      metadata: { pluginBindingOwner: "plugin", pluginId, pluginRoot },
+    };
+    const forbiddenWrite = async (): Promise<never> => {
+      throw new Error("unauthorized binding write");
+    };
+    const bind = vi.fn<NonNullable<SessionBindingAdapter["bind"]>>(forbiddenWrite);
+    const unbind = vi.fn<NonNullable<SessionBindingAdapter["unbind"]>>(forbiddenWrite);
+    const resolveByConversation = vi.fn<SessionBindingAdapter["resolveByConversation"]>((ref) =>
+      binding.conversation.conversationId === ref.conversationId ? binding : null,
+    );
+    const adapter: SessionBindingAdapter = {
+      channel: "telegram",
+      accountId: "default",
+      capabilities: { bindSupported: true, unbindSupported: true, placements: ["current"] },
+      bind,
+      listBySession: () => [],
+      resolveByConversation,
+      unbind,
+    };
+    const captureBindingAccess = async (context: TelegramInteractiveHandlerContext) => ({
+      authorized: context.auth.isAuthorizedSender,
+      request: await context.requestConversationBinding({ summary: "Refresh this topic" }),
+      current: await context.getCurrentConversationBinding(),
+      detach: await context.detachConversationBinding(),
+    });
+    let observed: Awaited<ReturnType<typeof captureBindingAccess>> | undefined;
+    const handler = vi.fn(async (context: TelegramInteractiveHandlerContext) => {
+      observed = await captureBindingAccess(context);
+      return { handled: true };
+    });
+
+    const config = makeTelegramConfig(groupCallbackConfig(), {
+      commands: { allowFrom: { telegram: ["111111111"] } },
+    });
+    loadConfig.mockReturnValue(config);
+
+    const callbackHandler = await createTelegramPluginCallbackHandler({
+      handler: handler as never,
+      config,
+      pluginId,
+      pluginRoot,
+    });
+    registerSessionBindingAdapter(adapter);
+    try {
+      await callbackHandler(
+        makeCallbackContext(
+          "cbq-plugin-auth-false",
+          "codexapp:resume:thread-1",
+          {
+            chat: { id: -100999, type: "supergroup", title: "Test Group", is_forum: true },
+            message_id: 22,
+            message_thread_id: 99,
+            is_topic_message: true,
+            text: "Select a thread",
+          },
+          { id: 999999999, first_name: "Mallory", username: "mallory" },
+        ),
+      );
+
+      expect(handler).toHaveBeenCalledOnce();
+      expect(observed).toEqual({
+        authorized: false,
+        request: expect.objectContaining({ status: "error" }),
+        current: null,
+        detach: { removed: false },
+      });
+      expectNoCalls(bind, resolveByConversation, unbind);
+    } finally {
+      unregisterSessionBindingAdapter({ channel: "telegram", accountId: "default", adapter });
+    }
+  });
+
+  it("passes true command auth to Telegram plugin callbacks for access-group DM senders", async () => {
+    let observedAuth: TelegramInteractiveHandlerContext["auth"] | undefined;
+    const handler = vi.fn(async ({ auth }: TelegramInteractiveHandlerContext) => {
+      observedAuth = auth;
+      return { handled: true };
+    });
+
+    const config = makeTelegramConfig(
+      {
+        dmPolicy: "allowlist",
+        allowFrom: ["accessGroup:operators"],
+        capabilities: { inlineButtons: "dm" },
+      },
+      {
+        accessGroups: {
+          operators: {
+            type: "message.senders",
+            members: { telegram: ["123456789"] },
+          },
+        },
+      },
+    );
+    loadConfig.mockReturnValue(config);
+
+    const callbackHandler = await createTelegramPluginCallbackHandler({
+      handler: handler as never,
+      config,
+    });
+
+    await callbackHandler(
+      makeCallbackContext(
+        "cbq-plugin-access-group-auth",
+        "codexapp:resume:thread-1",
+        {
+          chat: { id: 123456789, type: "private" },
+          message_id: 24,
+          text: "Select a thread",
+        },
+        { id: 123456789, first_name: "Ada", username: "ada" },
+      ),
+    );
+
+    expect(handler).toHaveBeenCalledOnce();
+    expect(observedAuth?.isAuthorizedSender).toBe(true);
   });
 
   it("routes Telegram #General callback payloads as topic 1 when Telegram omits topic metadata", async () => {
-    onSpy.mockClear();
     getChatSpy.mockResolvedValue({ id: -100123456789, type: "supergroup", is_forum: true });
     const handler = vi.fn(
-      async ({ respond, conversationId, threadId }: PluginInteractiveTelegramHandlerContext) => {
+      async ({ respond, conversationId, threadId }: TelegramInteractiveHandlerContext) => {
         expect(conversationId).toBe("-100123456789:topic:1");
         expect(threadId).toBe(1);
         await respond.editMessage({
@@ -1570,45 +2534,21 @@ describe("createTelegramBot", () => {
         return { handled: true };
       },
     );
-    registerPluginInteractiveHandler("codex-plugin", {
-      channel: "telegram",
-      namespace: "codexapp",
-      handler,
+    const callbackHandler = await createTelegramPluginCallbackHandler({
+      handler: handler as never,
     });
 
-    createTelegramBot({
-      token: "tok",
-      config: {
-        channels: {
-          telegram: {
-            dmPolicy: "open",
-            allowFrom: ["*"],
-          },
-        },
-      },
-    });
-    const callbackHandler = getOnHandler("callback_query") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await callbackHandler({
-      callbackQuery: {
-        id: "cbq-codex-general",
-        data: "codexapp:resume:thread-1",
-        from: { id: 9, first_name: "Ada", username: "ada_bot" },
-        message: {
-          chat: { id: -100123456789, type: "supergroup", title: "Forum Group" },
-          date: 1736380800,
-          message_id: 11,
-          text: "Select a thread",
-        },
-      },
-      me: { username: "openclaw_bot" },
-      getFile: async () => ({ download: async () => new Uint8Array() }),
-    });
+    await callbackHandler(
+      makeCallbackContext("cbq-codex-general", "codexapp:resume:thread-1", {
+        chat: { id: -100123456789, type: "supergroup", title: "Forum Group" },
+        message_id: 11,
+        text: "Select a thread",
+      }),
+    );
 
     expect(getChatSpy).toHaveBeenCalledWith(-100123456789);
     expect(handler).toHaveBeenCalledOnce();
+    expect(replySpy).not.toHaveBeenCalled();
     expect(editMessageTextSpy).toHaveBeenCalledWith(
       -100123456789,
       11,
@@ -1616,695 +2556,5 @@ describe("createTelegramBot", () => {
       undefined,
     );
   });
-  it("sets command target session key for dm topic commands", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    commandSpy.mockClear();
-    replySpy.mockClear();
-    replySpy.mockResolvedValue({ text: "response" });
-
-    loadConfig.mockReturnValue({
-      commands: { native: true },
-      channels: {
-        telegram: {
-          dmPolicy: "pairing",
-        },
-      },
-    });
-    readChannelAllowFromStore.mockResolvedValueOnce(["12345"]);
-
-    createTelegramBot({ token: "tok" });
-    const handler = commandSpy.mock.calls.find((call) => call[0] === "status")?.[1] as
-      | ((ctx: Record<string, unknown>) => Promise<void>)
-      | undefined;
-    if (!handler) {
-      throw new Error("status command handler missing");
-    }
-
-    await handler({
-      message: {
-        chat: { id: 12345, type: "private" },
-        from: { id: 12345, username: "testuser" },
-        text: "/status",
-        date: 1736380800,
-        message_id: 42,
-        message_thread_id: 99,
-      },
-      match: "",
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-    const payload = replySpy.mock.calls[0][0];
-    expect(payload.CommandTargetSessionKey).toBe("agent:main:main:thread:12345:99");
-  });
-
-  it("allows native DM commands for paired users", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    commandSpy.mockClear();
-    replySpy.mockClear();
-    replySpy.mockResolvedValue({ text: "response" });
-
-    loadConfig.mockReturnValue({
-      commands: { native: true },
-      channels: {
-        telegram: {
-          dmPolicy: "pairing",
-        },
-      },
-    });
-    readChannelAllowFromStore.mockResolvedValueOnce(["12345"]);
-
-    createTelegramBot({ token: "tok" });
-    const handler = commandSpy.mock.calls.find((call) => call[0] === "status")?.[1] as
-      | ((ctx: Record<string, unknown>) => Promise<void>)
-      | undefined;
-    if (!handler) {
-      throw new Error("status command handler missing");
-    }
-
-    await handler({
-      message: {
-        chat: { id: 12345, type: "private" },
-        from: { id: 12345, username: "testuser" },
-        text: "/status",
-        date: 1736380800,
-        message_id: 42,
-      },
-      match: "",
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-    expect(
-      sendMessageSpy.mock.calls.some(
-        (call) => call[1] === "You are not authorized to use this command.",
-      ),
-    ).toBe(false);
-  });
-
-  it("keeps native DM commands on the startup-resolved config when fresh reads contain SecretRefs", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    commandSpy.mockClear();
-    replySpy.mockClear();
-    replySpy.mockResolvedValue({ text: "response" });
-
-    const startupConfig = {
-      commands: { native: true },
-      channels: {
-        telegram: {
-          dmPolicy: "pairing" as const,
-          botToken: "resolved-token",
-        },
-      },
-    };
-
-    createTelegramBot({
-      token: "tok",
-      config: startupConfig,
-    });
-    loadConfig.mockReturnValue({
-      commands: { native: true },
-      channels: {
-        telegram: {
-          dmPolicy: "pairing",
-          botToken: { source: "env", provider: "default", id: "TELEGRAM_BOT_TOKEN" },
-        },
-      },
-    });
-    readChannelAllowFromStore.mockResolvedValueOnce(["12345"]);
-
-    const handler = commandSpy.mock.calls.find((call) => call[0] === "status")?.[1] as
-      | ((ctx: Record<string, unknown>) => Promise<void>)
-      | undefined;
-    if (!handler) {
-      throw new Error("status command handler missing");
-    }
-
-    await handler({
-      message: {
-        chat: { id: 12345, type: "private" },
-        from: { id: 12345, username: "testuser" },
-        text: "/status",
-        date: 1736380800,
-        message_id: 42,
-      },
-      match: "",
-    });
-
-    expect(replySpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("blocks native DM commands for unpaired users", async () => {
-    onSpy.mockClear();
-    sendMessageSpy.mockClear();
-    commandSpy.mockClear();
-    replySpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      commands: { native: true },
-      channels: {
-        telegram: {
-          dmPolicy: "pairing",
-        },
-      },
-    });
-    readChannelAllowFromStore.mockResolvedValueOnce([]);
-
-    createTelegramBot({ token: "tok" });
-    const handler = commandSpy.mock.calls.find((call) => call[0] === "status")?.[1] as
-      | ((ctx: Record<string, unknown>) => Promise<void>)
-      | undefined;
-    if (!handler) {
-      throw new Error("status command handler missing");
-    }
-
-    await handler({
-      message: {
-        chat: { id: 12345, type: "private" },
-        from: { id: 12345, username: "testuser" },
-        text: "/status",
-        date: 1736380800,
-        message_id: 42,
-      },
-      match: "",
-    });
-
-    expect(replySpy).not.toHaveBeenCalled();
-    expect(sendMessageSpy).toHaveBeenCalledWith(
-      12345,
-      "You are not authorized to use this command.",
-      {},
-    );
-  });
-
-  it("registers message_reaction handler", () => {
-    onSpy.mockClear();
-    createTelegramBot({ token: "tok" });
-    const reactionHandler = onSpy.mock.calls.find((call) => call[0] === "message_reaction");
-    expect(reactionHandler).toBeDefined();
-  });
-
-  it("enqueues system event for reaction", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 500 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada", username: "ada_bot" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👍" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-    expect(enqueueSystemEventSpy).toHaveBeenCalledWith(
-      "Telegram reaction added: 👍 by Ada (@ada_bot) on msg 42",
-      expect.objectContaining({
-        contextKey: expect.stringContaining("telegram:reaction:add:1234:42:9"),
-      }),
-    );
-  });
-
-  it.each([
-    {
-      name: "blocks reaction when dmPolicy is disabled",
-      updateId: 510,
-      channelConfig: { dmPolicy: "disabled", reactionNotifications: "all" },
-      reaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👍" }],
-      },
-      expectedEnqueueCalls: 0,
-    },
-    {
-      name: "blocks reaction in allowlist mode for unauthorized direct sender",
-      updateId: 511,
-      channelConfig: {
-        dmPolicy: "allowlist",
-        allowFrom: ["12345"],
-        reactionNotifications: "all",
-      },
-      reaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👍" }],
-      },
-      expectedEnqueueCalls: 0,
-    },
-    {
-      name: "allows reaction in allowlist mode for authorized direct sender",
-      updateId: 512,
-      channelConfig: { dmPolicy: "allowlist", allowFrom: ["9"], reactionNotifications: "all" },
-      reaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👍" }],
-      },
-      expectedEnqueueCalls: 1,
-    },
-    {
-      name: "blocks reaction in group allowlist mode for unauthorized sender",
-      updateId: 513,
-      channelConfig: {
-        dmPolicy: "open",
-        groupPolicy: "allowlist",
-        groupAllowFrom: ["12345"],
-        reactionNotifications: "all",
-      },
-      reaction: {
-        chat: { id: 9999, type: "supergroup" },
-        message_id: 77,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "🔥" }],
-      },
-      expectedEnqueueCalls: 0,
-    },
-  ])("$name", async ({ updateId, channelConfig, reaction, expectedEnqueueCalls }) => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: channelConfig,
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: updateId },
-      messageReaction: reaction,
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(expectedEnqueueCalls);
-  });
-
-  it("skips reaction when reactionNotifications is off", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-    wasSentByBot.mockReturnValue(true);
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "off" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 501 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👍" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).not.toHaveBeenCalled();
-  });
-
-  it("defaults reactionNotifications to own", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-    wasSentByBot.mockReturnValue(true);
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 502 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 43,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👍" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("allows reaction in all mode regardless of message sender", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-    wasSentByBot.mockReturnValue(false);
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 503 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 99,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "🎉" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-    expect(enqueueSystemEventSpy).toHaveBeenCalledWith(
-      "Telegram reaction added: 🎉 by Ada on msg 99",
-      expect.any(Object),
-    );
-  });
-
-  it("skips reaction in own mode when message is not sent by bot", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-    wasSentByBot.mockReturnValue(false);
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "own" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 503 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 99,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "🎉" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).not.toHaveBeenCalled();
-  });
-
-  it("allows reaction in own mode when message is sent by bot", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-    wasSentByBot.mockReturnValue(true);
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "own" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 503 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 99,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "🎉" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("skips reaction from bot users", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-    wasSentByBot.mockReturnValue(true);
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 503 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 99,
-        user: { id: 9, first_name: "Bot", is_bot: true },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "🎉" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).not.toHaveBeenCalled();
-  });
-
-  it("skips reaction removal (only processes added reactions)", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 504 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [{ type: "emoji", emoji: "👍" }],
-        new_reaction: [],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).not.toHaveBeenCalled();
-  });
-
-  it("enqueues one event per added emoji reaction", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 505 },
-      messageReaction: {
-        chat: { id: 1234, type: "private" },
-        message_id: 42,
-        user: { id: 9, first_name: "Ada" },
-        date: 1736380800,
-        old_reaction: [{ type: "emoji", emoji: "👍" }],
-        new_reaction: [
-          { type: "emoji", emoji: "👍" },
-          { type: "emoji", emoji: "🔥" },
-          { type: "emoji", emoji: "🎉" },
-        ],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(2);
-    expect(enqueueSystemEventSpy.mock.calls.map((call) => call[0])).toEqual([
-      "Telegram reaction added: 🔥 by Ada on msg 42",
-      "Telegram reaction added: 🎉 by Ada on msg 42",
-    ]);
-  });
-
-  it("routes forum group reactions to the general topic (thread id not available on reactions)", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    // MessageReactionUpdated does not include message_thread_id in the Bot API,
-    // so forum reactions always route to the general topic (1).
-    await handler({
-      update: { update_id: 505 },
-      messageReaction: {
-        chat: { id: 5678, type: "supergroup", is_forum: true },
-        message_id: 100,
-        user: { id: 10, first_name: "Bob", username: "bob_user" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "🔥" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-    expect(enqueueSystemEventSpy).toHaveBeenCalledWith(
-      "Telegram reaction added: 🔥 by Bob (@bob_user) on msg 100",
-      expect.objectContaining({
-        sessionKey: expect.stringContaining("telegram:group:5678:topic:1"),
-        contextKey: expect.stringContaining("telegram:reaction:add:5678:100:10"),
-      }),
-    );
-  });
-
-  it("uses correct session key for forum group reactions in general topic", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 506 },
-      messageReaction: {
-        chat: { id: 5678, type: "supergroup", is_forum: true },
-        message_id: 101,
-        // No message_thread_id - should default to general topic (1)
-        user: { id: 10, first_name: "Bob" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "👀" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-    expect(enqueueSystemEventSpy).toHaveBeenCalledWith(
-      "Telegram reaction added: 👀 by Bob on msg 101",
-      expect.objectContaining({
-        sessionKey: expect.stringContaining("telegram:group:5678:topic:1"),
-        contextKey: expect.stringContaining("telegram:reaction:add:5678:101:10"),
-      }),
-    );
-  });
-
-  it("uses correct session key for regular group reactions without topic", async () => {
-    onSpy.mockClear();
-    enqueueSystemEventSpy.mockClear();
-
-    loadConfig.mockReturnValue({
-      channels: {
-        telegram: { dmPolicy: "open", reactionNotifications: "all" },
-      },
-    });
-
-    createTelegramBot({ token: "tok" });
-    const handler = getOnHandler("message_reaction") as (
-      ctx: Record<string, unknown>,
-    ) => Promise<void>;
-
-    await handler({
-      update: { update_id: 507 },
-      messageReaction: {
-        chat: { id: 9999, type: "group" },
-        message_id: 200,
-        user: { id: 11, first_name: "Charlie" },
-        date: 1736380800,
-        old_reaction: [],
-        new_reaction: [{ type: "emoji", emoji: "❤️" }],
-      },
-    });
-
-    expect(enqueueSystemEventSpy).toHaveBeenCalledTimes(1);
-    expect(enqueueSystemEventSpy).toHaveBeenCalledWith(
-      "Telegram reaction added: ❤️ by Charlie on msg 200",
-      expect.objectContaining({
-        sessionKey: expect.stringContaining("telegram:group:9999"),
-        contextKey: expect.stringContaining("telegram:reaction:add:9999:200:11"),
-      }),
-    );
-    // Verify session key does NOT contain :topic:
-    const eventOptions = enqueueSystemEventSpy.mock.calls[0]?.[1] as {
-      sessionKey?: string;
-    };
-    const sessionKey = eventOptions.sessionKey ?? "";
-    expect(sessionKey).not.toContain(":topic:");
-  });
 });
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

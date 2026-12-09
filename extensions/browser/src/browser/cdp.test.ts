@@ -1,421 +1,403 @@
-import { createServer } from "node:http";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { type WebSocket, WebSocketServer } from "ws";
-import { SsrFBlockedError } from "../infra/net/ssrf.js";
-import { rawDataToString } from "../infra/ws.js";
-import { isWebSocketUrl } from "./cdp.helpers.js";
-import { createTargetViaCdp, evaluateJavaScript, normalizeCdpWsUrl, snapshotAria } from "./cdp.js";
-import { parseHttpUrl } from "./config.js";
+import type { ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
+import { SsrFBlockedError } from "openclaw/plugin-sdk/security-runtime";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import "../test-support/browser-security.mock.js";
+import {
+  closeTrackedCdpTarget,
+  normalizeCdpHttpBaseForJsonEndpoints,
+  normalizeCdpWsUrl,
+  redactCdpErrorText,
+  resolveCdpTabOwnership,
+} from "./cdp.helpers.js";
+import { createTargetViaCdp, waitForCdpCommittedNavigationUrl } from "./cdp.js";
+import { createCdpFixture, cdpResult as result, pageReplies, wsUrl } from "./cdp.test-support.js";
+import { BrowserCdpEndpointBlockedError, toBrowserErrorResponse } from "./errors.js";
 import { InvalidBrowserNavigationUrlError } from "./navigation-guard.js";
 
-describe("cdp", () => {
-  let httpServer: ReturnType<typeof createServer> | null = null;
-  let wsServer: WebSocketServer | null = null;
+const {
+  start: startBrowser,
+  close: closeBrowsers,
+  listenHttp,
+} = createCdpFixture({
+  ...pageReplies,
+  "Target.detachFromTarget": result(),
+  "Target.attachToTarget": result({ sessionId: "S1" }),
+});
+const strictPolicy = { dangerouslyAllowPrivateNetwork: false, allowedHostnames: ["127.0.0.1"] };
+const frameTree = (frame: Record<string, unknown>) => result({ frameTree: { frame } });
+function createTarget(
+  { cdpUrl }: { cdpUrl: string },
+  options: Partial<Parameters<typeof createTargetViaCdp>[0]> = {},
+) {
+  return createTargetViaCdp({ cdpUrl, url: "https://example.com", ...options });
+}
 
-  const startWsServer = async () => {
-    wsServer = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-    await new Promise<void>((resolve) => wsServer?.once("listening", resolve));
-    return (wsServer.address() as { port: number }).port;
-  };
+beforeEach(() => {
+  for (const key of ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"]) {
+    vi.stubEnv(key, "");
+    vi.stubEnv(key.toLowerCase(), "");
+  }
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  await closeBrowsers();
+});
 
-  const startWsServerWithMessages = async (
-    onMessage: (
-      msg: { id?: number; method?: string; params?: Record<string, unknown> },
-      socket: WebSocket,
-    ) => void,
-  ) => {
-    const wsPort = await startWsServer();
-    if (!wsServer) {
-      throw new Error("ws server not initialized");
-    }
-    wsServer.on("connection", (socket) => {
-      socket.on("message", (data) => {
-        const msg = JSON.parse(rawDataToString(data)) as {
-          id?: number;
-          method?: string;
-          params?: Record<string, unknown>;
-        };
-        onMessage(msg, socket);
-      });
-    });
-    return wsPort;
-  };
-
-  const startVersionHttpServer = async (versionBody: Record<string, unknown>) => {
-    httpServer = createServer((req, res) => {
-      if (req.url === "/json/version") {
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify(versionBody));
-        return;
-      }
-      res.statusCode = 404;
-      res.end("not found");
-    });
-    await new Promise<void>((resolve) => httpServer?.listen(0, "127.0.0.1", resolve));
-    return (httpServer.address() as { port: number }).port;
-  };
-
-  afterEach(async () => {
-    await new Promise<void>((resolve) => {
-      if (!httpServer) {
-        return resolve();
-      }
-      httpServer.close(() => resolve());
-      httpServer = null;
-    });
-    await new Promise<void>((resolve) => {
-      if (!wsServer) {
-        return resolve();
-      }
-      wsServer.close(() => resolve());
-      wsServer = null;
-    });
-  });
-
-  it("creates a target via the browser websocket", async () => {
-    const wsPort = await startWsServerWithMessages((msg, socket) => {
-      if (msg.method !== "Target.createTarget") {
-        return;
-      }
-      socket.send(
-        JSON.stringify({
-          id: msg.id,
-          result: { targetId: "TARGET_123" },
-        }),
-      );
-    });
-
-    const httpPort = await startVersionHttpServer({
-      webSocketDebuggerUrl: `ws://127.0.0.1:${wsPort}/devtools/browser/TEST`,
-    });
-
-    const created = await createTargetViaCdp({
-      cdpUrl: `http://127.0.0.1:${httpPort}`,
-      url: "https://example.com",
-    });
-
-    expect(created.targetId).toBe("TARGET_123");
-  });
-
-  it("creates a target via direct WebSocket URL (skips /json/version)", async () => {
-    const wsPort = await startWsServerWithMessages((msg, socket) => {
-      if (msg.method !== "Target.createTarget") {
-        return;
-      }
-      socket.send(
-        JSON.stringify({
-          id: msg.id,
-          result: { targetId: "TARGET_WS_DIRECT" },
-        }),
-      );
-    });
-
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    try {
-      const created = await createTargetViaCdp({
-        cdpUrl: `ws://127.0.0.1:${wsPort}/devtools/browser/TEST`,
-        url: "https://example.com",
-      });
-
-      expect(created.targetId).toBe("TARGET_WS_DIRECT");
-      // /json/version should NOT have been called — direct WS skips HTTP discovery
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("preserves query params when connecting via direct WebSocket URL", async () => {
-    let receivedHeaders: Record<string, string> = {};
-    const wsPort = await startWsServer();
-    if (!wsServer) {
-      throw new Error("ws server not initialized");
-    }
-    wsServer.on("headers", (headers, req) => {
-      receivedHeaders = Object.fromEntries(
-        Object.entries(req.headers).map(([k, v]) => [k, String(v)]),
-      );
-    });
-    wsServer.on("connection", (socket) => {
-      socket.on("message", (data) => {
-        const msg = JSON.parse(rawDataToString(data)) as { id?: number; method?: string };
-        if (msg.method === "Target.createTarget") {
-          socket.send(JSON.stringify({ id: msg.id, result: { targetId: "T_QP" } }));
-        }
-      });
-    });
-
-    const created = await createTargetViaCdp({
-      cdpUrl: `ws://127.0.0.1:${wsPort}/devtools/browser/TEST?apiKey=secret123`,
-      url: "https://example.com",
-    });
-    expect(created.targetId).toBe("T_QP");
-    // The WebSocket upgrade request should have been made to the URL with the query param
-    expect(receivedHeaders.host).toBe(`127.0.0.1:${wsPort}`);
-  });
-
-  it("still enforces SSRF policy for direct WebSocket URLs", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    try {
-      await expect(
-        createTargetViaCdp({
-          cdpUrl: "ws://127.0.0.1:9222",
-          url: "http://127.0.0.1:8080",
-        }),
-      ).rejects.toBeInstanceOf(SsrFBlockedError);
-      // SSRF check happens before any connection attempt
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("blocks private navigation targets by default", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    try {
-      await expect(
-        createTargetViaCdp({
-          cdpUrl: "http://127.0.0.1:9222",
-          url: "http://127.0.0.1:8080",
-        }),
-      ).rejects.toBeInstanceOf(SsrFBlockedError);
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("blocks unsupported non-network navigation URLs", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    try {
-      await expect(
-        createTargetViaCdp({
-          cdpUrl: "http://127.0.0.1:9222",
-          url: "file:///etc/passwd",
-        }),
-      ).rejects.toBeInstanceOf(InvalidBrowserNavigationUrlError);
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("allows private navigation targets when explicitly configured", async () => {
-    const wsPort = await startWsServerWithMessages((msg, socket) => {
-      if (msg.method !== "Target.createTarget") {
-        return;
-      }
-      expect(msg.params?.url).toBe("http://127.0.0.1:8080");
-      socket.send(
-        JSON.stringify({
-          id: msg.id,
-          result: { targetId: "TARGET_LOCAL" },
-        }),
-      );
-    });
-
-    const httpPort = await startVersionHttpServer({
-      webSocketDebuggerUrl: `ws://127.0.0.1:${wsPort}/devtools/browser/TEST`,
-    });
-
-    const created = await createTargetViaCdp({
-      cdpUrl: `http://127.0.0.1:${httpPort}`,
+it("opens an explicitly allowed private target in the background and prepares its page", async () => {
+  const browser = await startBrowser({ "Target.createTarget": result({ targetId: "TARGET" }) });
+  await expect(
+    createTarget(browser, {
       url: "http://127.0.0.1:8080",
       ssrfPolicy: { allowPrivateNetwork: true },
-    });
+    }),
+  ).resolves.toEqual({ targetId: "TARGET" });
+  expect(browser.messages[0]?.params).toEqual({ url: "http://127.0.0.1:8080", background: true });
+  expect(browser.messages.map((message) => message.method)).toEqual([
+    "Target.createTarget",
+    "Target.attachToTarget",
+    "Page.enable",
+    "Runtime.enable",
+    "Network.enable",
+    "DOM.enable",
+    "Accessibility.enable",
+    "Runtime.runIfWaitingForDebugger",
+    "Target.detachFromTarget",
+  ]);
+});
 
-    expect(created.targetId).toBe("TARGET_LOCAL");
-  });
-
-  it("evaluates javascript via CDP", async () => {
-    const wsPort = await startWsServerWithMessages((msg, socket) => {
-      if (msg.method === "Runtime.enable") {
-        socket.send(JSON.stringify({ id: msg.id, result: {} }));
-        return;
-      }
-      if (msg.method === "Runtime.evaluate") {
-        expect(msg.params?.expression).toBe("1+1");
-        socket.send(
-          JSON.stringify({
-            id: msg.id,
-            result: { result: { type: "number", value: 2 } },
-          }),
-        );
-      }
-    });
-
-    const res = await evaluateJavaScript({
-      wsUrl: `ws://127.0.0.1:${wsPort}`,
-      expression: "1+1",
-    });
-
-    expect(res.result.type).toBe("number");
-    expect(res.result.value).toBe(2);
-  });
-
-  it("fails when /json/version omits webSocketDebuggerUrl", async () => {
-    const httpPort = await startVersionHttpServer({});
-    await expect(
-      createTargetViaCdp({
-        cdpUrl: `http://127.0.0.1:${httpPort}`,
-        url: "https://example.com",
-      }),
-    ).rejects.toThrow("CDP /json/version missing webSocketDebuggerUrl");
-  });
-
-  it("captures an aria snapshot via CDP", async () => {
-    const wsPort = await startWsServerWithMessages((msg, socket) => {
-      if (msg.method === "Accessibility.enable") {
-        socket.send(JSON.stringify({ id: msg.id, result: {} }));
-        return;
-      }
-      if (msg.method === "Accessibility.getFullAXTree") {
-        socket.send(
-          JSON.stringify({
-            id: msg.id,
-            result: {
-              nodes: [
-                {
-                  nodeId: "1",
-                  role: { value: "RootWebArea" },
-                  name: { value: "" },
-                  childIds: ["2"],
-                },
-                {
-                  nodeId: "2",
-                  role: { value: "button" },
-                  name: { value: "OK" },
-                  backendDOMNodeId: 42,
-                  childIds: [],
-                },
-              ],
+it("returns the stable browser-owned frame URL when requested", async () => {
+  let frameReads = 0;
+  const browser = await startBrowser({
+    "Target.createTarget": result({ targetId: "TARGET" }),
+    "Page.getFrameTree": () => {
+      frameReads++;
+      return frameTree(
+        frameReads === 1
+          ? { loaderId: "BLANK", url: "about:blank" }
+          : {
+              loaderId: "FINAL",
+              url: "http://127.0.0.1:61501/blocked",
+              urlFragment: "#fragment",
             },
-          }),
-        );
-      }
+      );
+    },
+  });
+  await expect(
+    createTarget(browser, {
+      url: "https://redirect.example/start",
+      waitForNavigationResult: true,
+    }),
+  ).resolves.toEqual({ targetId: "TARGET", finalUrl: "http://127.0.0.1:61501/blocked#fragment" });
+  expect(frameReads).toBeGreaterThan(2);
+  expect(browser.messages.map((message) => message.method)).not.toContain("Runtime.evaluate");
+});
+
+it.each([
+  { abortAt: "creation", closeFails: false },
+  { abortAt: "navigation", closeFails: true },
+])(
+  "closes an unreturned target after $abortAt abort (close fails: $closeFails)",
+  async ({ abortAt, closeFails }) => {
+    const controller = new AbortController();
+    const reason = new Error("cancel after target creation");
+    const browser = await startBrowser({
+      "Target.createTarget": () => {
+        if (abortAt === "creation") {
+          controller.abort(reason);
+        }
+        return result({ targetId: "TARGET" });
+      },
+      "Target.closeTarget": closeFails
+        ? { error: { message: "close failed" } }
+        : result({ success: true }),
+      "Page.getFrameTree": () => {
+        controller.abort(reason);
+        return frameTree({ loaderId: "CANCEL", url: "https://example.com" });
+      },
     });
+    await expect(
+      createTarget(browser, {
+        signal: controller.signal,
+        waitForNavigationResult: true,
+      }),
+    ).rejects.toBe(reason);
+    expect(
+      browser.messages
+        .filter((message) => message.method === "Target.closeTarget")
+        .map((message) => message.params?.targetId),
+    ).toEqual(["TARGET"]);
+  },
+);
 
-    const snap = await snapshotAria({ wsUrl: `ws://127.0.0.1:${wsPort}` });
-    expect(snap.nodes.length).toBe(2);
-    expect(snap.nodes[0]?.role).toBe("RootWebArea");
-    expect(snap.nodes[1]?.role).toBe("button");
-    expect(snap.nodes[1]?.name).toBe("OK");
-    expect(snap.nodes[1]?.backendDOMNodeId).toBe(42);
-    expect(snap.nodes[1]?.depth).toBe(1);
-  });
-
-  it("normalizes loopback websocket URLs for remote CDP hosts", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://127.0.0.1:9222/devtools/browser/ABC",
-      "http://example.com:9222",
-    );
-    expect(normalized).toBe("ws://example.com:9222/devtools/browser/ABC");
-  });
-
-  it("propagates auth and query params onto normalized websocket URLs", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://127.0.0.1:9222/devtools/browser/ABC",
-      "https://user:pass@example.com?token=abc",
-    );
-    expect(normalized).toBe("wss://user:pass@example.com/devtools/browser/ABC?token=abc");
-  });
-
-  it("rewrites 0.0.0.0 wildcard bind address to remote CDP host", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://0.0.0.0:3000/devtools/browser/ABC",
-      "http://192.168.1.202:18850?token=secret",
-    );
-    expect(normalized).toBe("ws://192.168.1.202:18850/devtools/browser/ABC?token=secret");
-  });
-
-  it("rewrites :: wildcard bind address to remote CDP host", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://[::]:3000/devtools/browser/ABC",
-      "http://192.168.1.202:18850",
-    );
-    expect(normalized).toBe("ws://192.168.1.202:18850/devtools/browser/ABC");
-  });
-
-  it("keeps existing websocket query params when appending remote CDP query params", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://127.0.0.1:9222/devtools/browser/ABC?session=1&token=ws-token",
-      "http://127.0.0.1:9222?token=cdp-token&apiKey=abc",
-    );
-    expect(normalized).toBe(
-      "ws://127.0.0.1:9222/devtools/browser/ABC?session=1&token=ws-token&apiKey=abc",
-    );
-  });
-
-  it("rewrites wildcard bind addresses to secure remote CDP hosts without clobbering websocket params", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://0.0.0.0:3000/devtools/browser/ABC?session=1&token=ws-token",
-      "https://user:pass@example.com:9443?token=cdp-token&apiKey=abc",
-    );
-    expect(normalized).toBe(
-      "wss://user:pass@example.com:9443/devtools/browser/ABC?session=1&token=ws-token&apiKey=abc",
-    );
-  });
-
-  it("upgrades ws to wss when CDP uses https", () => {
-    const normalized = normalizeCdpWsUrl(
-      "ws://production-sfo.browserless.io",
-      "https://production-sfo.browserless.io?token=abc",
-    );
-    expect(normalized).toBe("wss://production-sfo.browserless.io/?token=abc");
-  });
+it("cancels hanging endpoint discovery without creating a target", async () => {
+  const controller = new AbortController();
+  const reason = new Error("cancel during endpoint discovery");
+  const discovery = Promise.withResolvers<void>();
+  let heldResponse: ServerResponse | undefined;
+  const browser = await startBrowser(
+    {},
+    {
+      discover: (_request, response) => {
+        heldResponse = response;
+        discovery.resolve();
+      },
+    },
+  );
+  const pending = createTarget(browser, { signal: controller.signal });
+  await discovery.promise;
+  controller.abort(reason);
+  const overdue = Promise.withResolvers<never>();
+  const deadline = setTimeout(
+    () => overdue.reject(new Error("cancelled discovery remained pending")),
+    300,
+  );
+  try {
+    await expect(Promise.race([pending, overdue.promise])).rejects.toBe(reason);
+    expect(browser.messages).toEqual([]);
+  } finally {
+    clearTimeout(deadline);
+    heldResponse?.end(JSON.stringify({ webSocketDebuggerUrl: browser.wsUrl }));
+    await pending.catch(() => {});
+  }
 });
 
-describe("isWebSocketUrl", () => {
-  it("returns true for ws:// URLs", () => {
-    expect(isWebSocketUrl("ws://127.0.0.1:9222")).toBe(true);
-    expect(isWebSocketUrl("ws://example.com/devtools/browser/ABC")).toBe(true);
-  });
-
-  it("returns true for wss:// URLs", () => {
-    expect(isWebSocketUrl("wss://connect.example.com")).toBe(true);
-    expect(isWebSocketUrl("wss://connect.example.com?apiKey=abc")).toBe(true);
-  });
-
-  it("returns false for http:// and https:// URLs", () => {
-    expect(isWebSocketUrl("http://127.0.0.1:9222")).toBe(false);
-    expect(isWebSocketUrl("https://production-sfo.browserless.io?token=abc")).toBe(false);
-  });
-
-  it("returns false for invalid or non-URL strings", () => {
-    expect(isWebSocketUrl("not-a-url")).toBe(false);
-    expect(isWebSocketUrl("")).toBe(false);
-    expect(isWebSocketUrl("ftp://example.com")).toBe(false);
-  });
+it("honors configured HTTP discovery timeouts", async () => {
+  const browser = await startBrowser(
+    { "Target.createTarget": result({ targetId: "SLOW" }) },
+    {
+      discover: (_request, response) => {
+        setTimeout(() => {
+          response.end(JSON.stringify({ webSocketDebuggerUrl: browser.wsUrl }));
+        }, 120);
+      },
+    },
+  );
+  await expect(createTarget(browser, { timeouts: { httpTimeoutMs: 20 } })).rejects.toThrow(
+    /abort|timeout|timed out/i,
+  );
 });
 
-describe("parseHttpUrl with WebSocket protocols", () => {
-  it("accepts wss:// URLs and defaults to port 443", () => {
-    const result = parseHttpUrl("wss://connect.example.com?apiKey=abc", "test");
-    expect(result.parsed.protocol).toBe("wss:");
-    expect(result.port).toBe(443);
-    expect(result.normalized).toContain("wss://connect.example.com");
+it("honors configured WebSocket handshake timeouts", async () => {
+  const server = await listenHttp();
+  const heldSockets: Duplex[] = [];
+  server.on("upgrade", (_request, socket) => {
+    heldSockets.push(socket);
   });
+  const cdpUrl = wsUrl(server).replace("/TEST", "/SLOW");
+  try {
+    await expect(
+      createTarget({ cdpUrl }, { timeouts: { handshakeTimeoutMs: 20 } }),
+    ).rejects.toThrow(/handshake|timeout|timed out/i);
+  } finally {
+    for (const socket of heldSockets) {
+      socket.destroy();
+    }
+  }
+});
 
-  it("accepts ws:// URLs and defaults to port 80", () => {
-    const result = parseHttpUrl("ws://127.0.0.1/devtools", "test");
-    expect(result.parsed.protocol).toBe("ws:");
-    expect(result.port).toBe(80);
-  });
+it.each([
+  { url: "http://127.0.0.1:8080", ssrfPolicy: undefined, error: SsrFBlockedError },
+  {
+    url: "https://example.com",
+    ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
+    error: InvalidBrowserNavigationUrlError,
+  },
+  { url: "file:///etc/passwd", ssrfPolicy: undefined, error: InvalidBrowserNavigationUrlError },
+])("blocks disallowed navigation to $url before connecting", async ({ url, ssrfPolicy, error }) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  await expect(
+    createTargetViaCdp({ cdpUrl: "http://127.0.0.1:9222", url, ssrfPolicy }),
+  ).rejects.toBeInstanceOf(error);
+  expect(fetch).not.toHaveBeenCalled();
+});
 
-  it("preserves explicit ports in wss:// URLs", () => {
-    const result = parseHttpUrl("wss://connect.example.com:8443/path", "test");
-    expect(result.port).toBe(8443);
-  });
+it.each(["configured", "discovered"])(
+  "blocks a %s CDP endpoint outside strict policy",
+  async (source) => {
+    const browser = await startBrowser(
+      {},
+      {
+        advertisedUrl: "ws://169.254.169.254:9222/devtools/browser/PIVOT",
+      },
+    );
+    const cdpUrl = source === "discovered" ? browser.cdpUrl : "http://169.254.169.254:9222";
+    await expect(
+      createTarget({ cdpUrl }, { url: "https://93.184.216.34", ssrfPolicy: strictPolicy }),
+    ).rejects.toBeInstanceOf(BrowserCdpEndpointBlockedError);
+    expect(browser.messages).toEqual([]);
+  },
+);
 
-  it("still accepts http:// and https:// URLs", () => {
-    const http = parseHttpUrl("http://127.0.0.1:9222", "test");
-    expect(http.port).toBe(9222);
-    const https = parseHttpUrl("https://browserless.example?token=abc", "test");
-    expect(https.port).toBe(443);
-  });
+it("rejects HTTP discovery without a browser websocket URL", async () => {
+  const browser = await startBrowser({}, { versionBody: {} });
+  await expect(createTarget(browser)).rejects.toThrow(
+    "CDP /json/version missing webSocketDebuggerUrl",
+  );
+});
 
-  it("rejects unsupported protocols", () => {
-    expect(() => parseHttpUrl("ftp://example.com", "test")).toThrow("must be http(s) or ws(s)");
-    expect(() => parseHttpUrl("file:///etc/passwd", "test")).toThrow("must be http(s) or ws(s)");
+it.each(["unavailable", "rejected"] as const)(
+  "falls back to the WebSocket root when discovery is %s",
+  async (failure) => {
+    const browser = await startBrowser(
+      (message, path) => {
+        if (path.startsWith("/e/bad")) {
+          return { error: { message: "Browserless endpoint rejected command" } };
+        }
+        if (message.method === "Target.createTarget") {
+          return result({ targetId: "FALLBACK" });
+        }
+        return undefined;
+      },
+      {
+        discover: (request, response) => {
+          if (failure === "unavailable") {
+            response.writeHead(404).end();
+          } else {
+            response.end(
+              JSON.stringify({ webSocketDebuggerUrl: `ws://${request.headers.host}/e/bad` }),
+            );
+          }
+        },
+      },
+    );
+    await expect(
+      createTarget({
+        cdpUrl: browser.cdpUrl.replace("http:", "ws:"),
+      }),
+    ).resolves.toEqual({ targetId: "FALLBACK" });
+  },
+);
+it("reads the browser frame URL with its fragment", async () => {
+  const browser = await startBrowser({
+    "Page.getFrameTree": frameTree({
+      loaderId: "FINAL",
+      url: "https://example.com/final",
+      urlFragment: "#section",
+    }),
   });
+  await expect(
+    waitForCdpCommittedNavigationUrl({
+      wsUrl: browser.wsUrl,
+      configuredCdpUrl: browser.cdpUrl,
+      requestedUrl: "https://example.com/start",
+    }),
+  ).resolves.toBe("https://example.com/final#section");
+});
+
+it("propagates a policy-blocked discovered page websocket", async () => {
+  await expect(
+    waitForCdpCommittedNavigationUrl({
+      wsUrl: "ws://169.254.169.254:9222/devtools/page/PIVOT",
+      configuredCdpUrl: "http://127.0.0.1:9222",
+      cdpPolicy: strictPolicy,
+      requestedUrl: "about:blank",
+    }),
+  ).rejects.toBeInstanceOf(BrowserCdpEndpointBlockedError);
+});
+it.each(["closed", "declined", "missing", "cancelled"] as const)(
+  "keeps closure %s under current ownership",
+  async (outcome) => {
+    const browser = await startBrowser(
+      {
+        "Target.getTargets": result({
+          targetInfos: [{ targetId: outcome === "missing" ? "USER" : "OWNED", type: "page" }],
+        }),
+        "Target.closeTarget": result({ success: outcome !== "declined" }),
+      },
+      { advertisedUrl: "ws://localhost/devtools/browser/SIDECAR" },
+    );
+    const params = { profileName: "remote", cdpUrl: browser.cdpUrl, nativeTargetId: "OWNED" };
+    const ownership = await resolveCdpTabOwnership(params);
+    if (ownership.status !== "durable") {
+      throw new Error("expected durable ownership");
+    }
+    await expect(
+      closeTrackedCdpTarget({
+        ...params,
+        expectedProfileFingerprint: ownership.profileFingerprint,
+        // Fixed pre-upgrade identity: connections normalize localhost, fingerprints do not.
+        expectedBrowserInstanceFingerprint:
+          "sha256:e40b808cae2f166a9e1e0f0fc45e3600f01f6dfd5265d9ff59d13de95356dae2",
+        ...(outcome === "cancelled"
+          ? { closeIfCurrent: async () => ({ status: "cancelled" as const }) }
+          : {}),
+      }),
+    ).resolves.toEqual(
+      outcome === "declined"
+        ? { status: "unavailable", reason: "target-close-failed" }
+        : { status: outcome },
+    );
+    expect(browser.messages.map((message) => message.method)).toEqual(
+      outcome === "closed" || outcome === "declined"
+        ? ["Target.getTargets", "Target.closeTarget"]
+        : ["Target.getTargets"],
+    );
+  },
+);
+
+it("does not inspect or close targets after browser ownership changes", async () => {
+  const browser = await startBrowser({});
+  await expect(
+    closeTrackedCdpTarget({
+      profileName: "remote",
+      cdpUrl: browser.cdpUrl,
+      nativeTargetId: "REUSED",
+      expectedProfileFingerprint: "sha256:old-profile",
+      expectedBrowserInstanceFingerprint: "sha256:old-browser",
+    }),
+  ).resolves.toEqual({ status: "ownership-mismatch" });
+  expect(browser.messages).toEqual([]);
+});
+const blockedTarget = Object.assign(new Error("Target blocked"), {
+  name: "BlockedBrowserTargetError",
+});
+it.each([
+  [blockedTarget, 409, "Target blocked", "navigation_blocked"],
+  [
+    new SsrFBlockedError("raw private-network policy"),
+    400,
+    "browser navigation blocked by policy",
+    "navigation_blocked",
+  ],
+  [new BrowserCdpEndpointBlockedError(), 400, "browser endpoint blocked by policy", undefined],
+] as const)(
+  "maps browser error %s without exposing policy details",
+  (error, status, message, reason) => {
+    expect(toBrowserErrorResponse(error)).toEqual({
+      status,
+      message,
+      ...(reason ? { reason } : {}),
+    });
+  },
+);
+
+it.each([
+  [
+    "ws://0.0.0.0:3000/devtools/browser/ABC?session=1&token=ws-token",
+    "https://user:pass@example.com:9443?token=cdp-token&apiKey=abc",
+    "wss://user:pass@example.com:9443/devtools/browser/ABC?session=1&token=ws-token&apiKey=abc",
+  ],
+  [
+    "ws://[::]:3000/devtools/browser/ABC",
+    "http://example.com",
+    "ws://example.com/devtools/browser/ABC",
+  ],
+  ["ws://remote.example", "https://remote.example?token=abc", "wss://remote.example/?token=abc"],
+])("normalizes %s against the configured authority", (reported, configured, expected) => {
+  expect(normalizeCdpWsUrl(reported, configured)).toBe(expected);
+});
+
+it("normalizes malformed URL fallbacks", () => {
+  expect(normalizeCdpHttpBaseForJsonEndpoints("ws://").startsWith("http:")).toBe(true);
+});
+
+it("redacts embedded CDP URL credentials from dependency error prose", () => {
+  const message = redactCdpErrorText(
+    "connect failed for wss://alice:browser-password@browserless.example/devtools/browser/id?token=browser-token",
+  );
+
+  expect(message).toContain("browserless.example/devtools/browser/id");
+  expect(message).not.toMatch(/alice|browser-password|browser-token/);
 });

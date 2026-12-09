@@ -1,36 +1,24 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { listAgentIds, resolveDefaultAgentId } from "../agents/agent-scope.js";
-import { loadConfig } from "../config/config.js";
-import type { AuthRateLimiter } from "./auth-rate-limit.js";
-import type { ResolvedGatewayAuth } from "./auth.js";
+import { listAgentIds, tryResolveLegacyCompatibilityAgentId } from "../agents/agent-scope.js";
+import { getRuntimeConfig } from "../config/io.js";
+import { operatorScopeSatisfied } from "../shared/operator-scope-compat.js";
 import {
-  authorizeGatewayBearerRequestOrReply,
-  resolveGatewayRequestedOperatorScopes,
-} from "./http-auth-helpers.js";
-import { sendInvalidRequest, sendJson, sendMethodNotAllowed } from "./http-common.js";
+  sendInvalidRequest,
+  sendJson,
+  sendMethodNotAllowed,
+  sendMissingScopeForbidden,
+} from "./http-common.js";
+import type { GatewayHttpRequestAuthOptions } from "./http-request-authority.js";
 import {
   OPENCLAW_DEFAULT_MODEL_ID,
   OPENCLAW_MODEL_ID,
-  resolveAgentIdFromModel,
+  authorizeGatewayHttpRequestOrReply,
+  canonicalizeOpenClawAgentModelId,
+  resolveSharedSecretHttpOperatorScopes,
 } from "./http-utils.js";
-import { authorizeOperatorScopesForMethod } from "./method-scopes.js";
+import { READ_SCOPE } from "./operator-scopes.js";
 
-type OpenAiModelsHttpOptions = {
-  auth: ResolvedGatewayAuth;
-  trustedProxies?: string[];
-  allowRealIpFallback?: boolean;
-  rateLimiter?: AuthRateLimiter;
-};
-
-type OpenAiModelObject = {
-  id: string;
-  object: "model";
-  created: number;
-  owned_by: string;
-  permission: [];
-};
-
-function toOpenAiModel(id: string): OpenAiModelObject {
+function toOpenAiModel(id: string) {
   return {
     id,
     object: "model",
@@ -40,42 +28,26 @@ function toOpenAiModel(id: string): OpenAiModelObject {
   };
 }
 
-async function authorizeRequest(
-  req: IncomingMessage,
-  res: ServerResponse,
-  opts: OpenAiModelsHttpOptions,
-): Promise<boolean> {
-  return await authorizeGatewayBearerRequestOrReply({
-    req,
-    res,
-    auth: opts.auth,
-    trustedProxies: opts.trustedProxies,
-    allowRealIpFallback: opts.allowRealIpFallback,
-    rateLimiter: opts.rateLimiter,
-  });
-}
-
 function loadAgentModelIds(): string[] {
-  const cfg = loadConfig();
-  const defaultAgentId = resolveDefaultAgentId(cfg);
+  const cfg = getRuntimeConfig();
   const ids = new Set<string>([OPENCLAW_MODEL_ID, OPENCLAW_DEFAULT_MODEL_ID]);
-  ids.add(`openclaw/${defaultAgentId}`);
+  const compatibilityAgentId = tryResolveLegacyCompatibilityAgentId(cfg);
+  if (compatibilityAgentId) {
+    ids.add(`openclaw/${compatibilityAgentId}`);
+  }
   for (const agentId of listAgentIds(cfg)) {
     ids.add(`openclaw/${agentId}`);
   }
   return Array.from(ids);
 }
 
-function resolveRequestPath(req: IncomingMessage): string {
-  return new URL(req.url ?? "/", `http://${req.headers.host || "localhost"}`).pathname;
-}
-
+/** Handle OpenAI-compatible model list/detail requests, returning false for unrelated paths. */
 export async function handleOpenAiModelsHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  opts: OpenAiModelsHttpOptions,
+  opts: GatewayHttpRequestAuthOptions,
 ): Promise<boolean> {
-  const requestPath = resolveRequestPath(req);
+  const requestPath = new URL(req.url ?? "/", "http://localhost").pathname;
   if (requestPath !== "/v1/models" && !requestPath.startsWith("/v1/models/")) {
     return false;
   }
@@ -85,20 +57,15 @@ export async function handleOpenAiModelsHttpRequest(
     return true;
   }
 
-  if (!(await authorizeRequest(req, res, opts))) {
+  const requestAuth = await authorizeGatewayHttpRequestOrReply({ ...opts, req, res });
+  if (!requestAuth) {
     return true;
   }
 
-  const requestedScopes = resolveGatewayRequestedOperatorScopes(req);
-  const scopeAuth = authorizeOperatorScopesForMethod("models.list", requestedScopes);
-  if (!scopeAuth.allowed) {
-    sendJson(res, 403, {
-      ok: false,
-      error: {
-        type: "forbidden",
-        message: `missing scope: ${scopeAuth.missingScope}`,
-      },
-    });
+  const requestedScopes = resolveSharedSecretHttpOperatorScopes(req, requestAuth);
+  // The compatibility catalog exposes global agent targets and keeps its general read floor.
+  if (!operatorScopeSatisfied(READ_SCOPE, requestedScopes)) {
+    sendMissingScopeForbidden(res, READ_SCOPE);
     return true;
   }
 
@@ -125,12 +92,13 @@ export async function handleOpenAiModelsHttpRequest(
     return true;
   }
 
-  if (decodedId !== OPENCLAW_MODEL_ID && !resolveAgentIdFromModel(decodedId)) {
+  const modelId = canonicalizeOpenClawAgentModelId(decodedId);
+  if (!modelId) {
     sendInvalidRequest(res, "Invalid model id.");
     return true;
   }
 
-  if (!ids.includes(decodedId)) {
+  if (!ids.includes(modelId)) {
     sendJson(res, 404, {
       error: {
         message: `Model '${decodedId}' not found.`,
@@ -140,6 +108,6 @@ export async function handleOpenAiModelsHttpRequest(
     return true;
   }
 
-  sendJson(res, 200, toOpenAiModel(decodedId));
+  sendJson(res, 200, toOpenAiModel(modelId));
   return true;
 }

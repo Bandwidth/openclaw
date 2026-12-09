@@ -1,183 +1,227 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  isGatewayWorkAdmissionClosed,
+  resetGatewayWorkAdmission,
+} from "../process/gateway-work-admission.js";
+import { captureFullEnv, withEnv } from "../test-utils/env.js";
+import { mockProcessPlatform } from "../test-utils/vitest-spies.js";
+import { hasPendingGatewayRestart } from "./restart-pending.js";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
-const resolveLsofCommandSyncMock = vi.hoisted(() => vi.fn());
-const resolveGatewayPortMock = vi.hoisted(() => vi.fn());
+const spawnMock = vi.hoisted(() => vi.fn());
 
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
+const launchdArgs = ["/usr/bin/node", "/state/git-install/openclaw-launcher.mjs", "gateway"];
+function launchdPrint(args = launchdArgs, ...environment: string[]) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 501;
   return {
-    ...actual,
-    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => spawnSyncMock(...args),
+    status: 0,
+    stdout: [
+      `gui/${uid}/ai.openclaw.gateway = {`,
+      `\tprogram = ${args[0]}`,
+      "\targuments = {",
+      ...args.map((arg) => `\t\t${arg}`),
+      "\t}",
+      "\tenvironment = {",
+      "\t\tXPC_SERVICE_NAME => ai.openclaw.gateway",
+      "\t\tOSLogRateLimit => 64",
+      ...environment,
+      "\t}",
+      "}",
+    ].join("\n"),
   };
+}
+
+vi.mock("node:child_process", async () => {
+  const { mockNodeBuiltinModule } = await import("openclaw/plugin-sdk/test-node-mocks");
+  return mockNodeBuiltinModule(
+    () => vi.importActual<typeof import("node:child_process")>("node:child_process"),
+    {
+      spawnSync: (...args: unknown[]) => spawnSyncMock(...args),
+      spawn: (...args: unknown[]) => spawnMock(...args),
+    } as Partial<typeof import("node:child_process")>,
+  );
 });
 
-vi.mock("./ports-lsof.js", () => ({
-  resolveLsofCommandSync: (...args: unknown[]) => resolveLsofCommandSyncMock(...args),
+// mock-isolation: Keep restart path resolution in the synthetic test state directory.
+vi.mock("../config/paths.js", () => ({
+  resolveGatewayPort: () => 18789,
+  resolveStateDir: (env: NodeJS.ProcessEnv = process.env) =>
+    env.OPENCLAW_STATE_DIR ?? "/tmp/openclaw-state",
 }));
 
-vi.mock("../config/paths.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/paths.js")>();
-  return {
-    ...actual,
-    resolveGatewayPort: (...args: unknown[]) => resolveGatewayPortMock(...args),
-  };
-});
+const {
+  consumeGatewayRestartAuthorization,
+  normalizeGatewayRestartDelayMs,
+  requestGatewayRestartWithSignalAdmission,
+  resetGatewayRestartStateForInProcessRestart,
+  scheduleGatewayRestart,
+  triggerOpenClawRestart,
+} = await import("./restart.js");
 
-let __testing: typeof import("./restart-stale-pids.js").__testing;
-let cleanStaleGatewayProcessesSync: typeof import("./restart-stale-pids.js").cleanStaleGatewayProcessesSync;
-let findGatewayPidsOnPortSync: typeof import("./restart-stale-pids.js").findGatewayPidsOnPortSync;
+const envSnapshot = captureFullEnv();
 
-let currentTimeMs = 0;
-
-beforeEach(async () => {
-  vi.resetModules();
-  vi.doMock("node:child_process", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("node:child_process")>();
-    return {
-      ...actual,
-      spawnSync: (...args: Parameters<typeof actual.spawnSync>) => spawnSyncMock(...args),
-    };
-  });
-  vi.doMock("./ports-lsof.js", () => ({
-    resolveLsofCommandSync: (...args: unknown[]) => resolveLsofCommandSyncMock(...args),
-  }));
-  vi.doMock("../config/paths.js", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("../config/paths.js")>();
-    return {
-      ...actual,
-      resolveGatewayPort: (...args: unknown[]) => resolveGatewayPortMock(...args),
-    };
-  });
-  ({ __testing, cleanStaleGatewayProcessesSync, findGatewayPidsOnPortSync } =
-    await import("./restart-stale-pids.js"));
+beforeEach(() => {
   spawnSyncMock.mockReset();
-  resolveLsofCommandSyncMock.mockReset();
-  resolveGatewayPortMock.mockReset();
-
-  currentTimeMs = 0;
-  resolveLsofCommandSyncMock.mockReturnValue("/usr/sbin/lsof");
-  resolveGatewayPortMock.mockReturnValue(18789);
-  __testing.setSleepSyncOverride((ms) => {
-    currentTimeMs += ms;
-  });
-  __testing.setDateNowOverride(() => currentTimeMs);
+  spawnMock
+    .mockReset()
+    .mockImplementation(() => Object.assign(new EventEmitter(), { pid: 12345, unref: vi.fn() }));
 });
 
 afterEach(() => {
-  __testing.setSleepSyncOverride(null);
-  __testing.setDateNowOverride(null);
+  resetGatewayRestartStateForInProcessRestart();
+  resetGatewayWorkAdmission();
+  vi.useRealTimers();
+  envSnapshot.restore();
   vi.restoreAllMocks();
 });
 
-describe.runIf(process.platform !== "win32")("findGatewayPidsOnPortSync", () => {
-  it("parses lsof output and filters non-openclaw/current processes", () => {
-    const gatewayPidA = process.pid + 1000;
-    const gatewayPidB = process.pid + 2000;
-    const foreignPid = process.pid + 3000;
-    spawnSyncMock.mockReturnValue({
-      error: undefined,
-      status: 0,
-      stdout: [
-        `p${process.pid}`,
-        "copenclaw",
-        `p${gatewayPidA}`,
-        "copenclaw-gateway",
-        `p${foreignPid}`,
-        "cnode",
-        `p${gatewayPidB}`,
-        "cOpenClaw",
-      ].join("\n"),
-    });
-
-    const pids = findGatewayPidsOnPortSync(18789);
-
-    expect(pids).toEqual([gatewayPidA, gatewayPidB]);
-    expect(spawnSyncMock).toHaveBeenCalledWith(
-      "/usr/sbin/lsof",
-      ["-nP", "-iTCP:18789", "-sTCP:LISTEN", "-Fpc"],
-      expect.objectContaining({ encoding: "utf8", timeout: 2000 }),
-    );
-  });
-
-  it("returns empty when lsof fails", () => {
-    spawnSyncMock.mockReturnValue({
-      error: undefined,
-      status: 1,
-      stdout: "",
-      stderr: "lsof failed",
-    });
-
-    expect(findGatewayPidsOnPortSync(18789)).toEqual([]);
-  });
+it.each([0, 37])("handles launchctl bootstrap status %s", (bootstrapStatus) => {
+  mockProcessPlatform("darwin");
+  withEnv(
+    { VITEST: undefined, NODE_ENV: undefined, HOME: "/Users/test", OPENCLAW_PROFILE: "default" },
+    () => {
+      const failure = { status: 1, stdout: "" };
+      spawnSyncMock.mockImplementation((command: string, args: string[]) => {
+        if (command === "/usr/bin/plutil") {
+          return { status: 0, stdout: JSON.stringify({ ProgramArguments: launchdArgs }) };
+        }
+        if (command === "launchctl" && args[0] === "print") {
+          return launchdPrint();
+        }
+        if (command === "launchctl") {
+          if (args[0] === "bootstrap") {
+            return { status: bootstrapStatus };
+          }
+          if (args[0] === "kickstart" && args[1] !== "-k" && bootstrapStatus === 37) {
+            return { status: 0, stdout: "" };
+          }
+        }
+        return failure;
+      });
+      const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+      expect(triggerOpenClawRestart()).toEqual({ ok: true, method: "launchctl" });
+      expect(
+        spawnSyncMock.mock.calls
+          .filter(([command, args]) => command === "launchctl" && args[0] !== "print")
+          .map(([command, args]) => `${command} ${args.join(" ")}`),
+      ).toEqual([
+        `launchctl kickstart -k gui/${uid}/ai.openclaw.gateway`,
+        `launchctl bootstrap gui/${uid} /Users/test/Library/LaunchAgents/ai.openclaw.gateway.plist`,
+        ...(bootstrapStatus === 37 ? [`launchctl kickstart gui/${uid}/ai.openclaw.gateway`] : []),
+      ]);
+    },
+  );
 });
 
-describe.runIf(process.platform !== "win32")("cleanStaleGatewayProcessesSync", () => {
-  it("kills stale gateway pids discovered on the gateway port", () => {
-    const stalePidA = process.pid + 1000;
-    const stalePidB = process.pid + 2000;
-    spawnSyncMock
-      .mockReturnValueOnce({
-        error: undefined,
-        status: 0,
-        stdout: [`p${stalePidA}`, "copenclaw", `p${stalePidB}`, "copenclaw-gateway"].join("\n"),
-      })
-      .mockReturnValue({
-        error: undefined,
-        status: 1,
-        stdout: "",
-      });
-    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+it.each(["matching", "staged arguments", "staged inline environment", "duplicate key"] as const)(
+  "uses the %s launchd definition for a Gateway's own restart",
+  (definition) => {
+    mockProcessPlatform("darwin");
+    const notes = '{\n\t"group": {\n\t\t"enabled": true\n\t}\n\n}\n';
+    const mapping = "mapping = {\n\t\tCOLOR => blue\n}";
+    withEnv(
+      { VITEST: undefined, NODE_ENV: undefined, HOME: "/Users/test", OPENCLAW_PROFILE: "default" },
+      () => {
+        spawnSyncMock.mockImplementation((command: string, args: string[]) => {
+          if (command === "/usr/bin/plutil") {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                ProgramArguments: launchdArgs,
+                EnvironmentVariables: {
+                  NOTES: notes,
+                  MAPPING: mapping,
+                  OPENCLAW_GATEWAY_PORT:
+                    definition === "staged inline environment" ? "18882" : "18881",
+                },
+              }),
+            };
+          }
+          if (command === "launchctl" && args[0] === "print") {
+            return launchdPrint(
+              definition === "staged arguments"
+                ? ["/usr/bin/node", "/checkout/dist/index.js", "gateway"]
+                : launchdArgs,
+              "\t\tOPENCLAW_GATEWAY_PORT => 18881",
+              ...(definition === "duplicate key" ? ["\t\tOPENCLAW_GATEWAY_PORT => 18881"] : []),
+              `\t\tNOTES => ${notes}`,
+              `\t\tMAPPING => ${mapping}`,
+            );
+          }
+          return { status: 0, stdout: "" };
+        });
 
-    const killed = cleanStaleGatewayProcessesSync();
+        expect(triggerOpenClawRestart()).toEqual({ ok: true, method: "launchctl" });
 
-    expect(killed).toEqual([stalePidA, stalePidB]);
-    expect(resolveGatewayPortMock).toHaveBeenCalledWith(undefined, process.env);
-    expect(killSpy).toHaveBeenCalledWith(stalePidA, "SIGTERM");
-    expect(killSpy).toHaveBeenCalledWith(stalePidB, "SIGTERM");
-    expect(killSpy).toHaveBeenCalledWith(stalePidA, "SIGKILL");
-    expect(killSpy).toHaveBeenCalledWith(stalePidB, "SIGKILL");
-  });
-
-  it("uses explicit port override when provided", () => {
-    const stalePid = process.pid + 1000;
-    spawnSyncMock
-      .mockReturnValueOnce({
-        error: undefined,
-        status: 0,
-        stdout: [`p${stalePid}`, "copenclaw"].join("\n"),
-      })
-      .mockReturnValue({
-        error: undefined,
-        status: 1,
-        stdout: "",
-      });
-    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
-
-    const killed = cleanStaleGatewayProcessesSync(19999);
-
-    expect(killed).toEqual([stalePid]);
-    expect(resolveGatewayPortMock).not.toHaveBeenCalled();
-    expect(spawnSyncMock).toHaveBeenCalledWith(
-      "/usr/sbin/lsof",
-      ["-nP", "-iTCP:19999", "-sTCP:LISTEN", "-Fpc"],
-      expect.objectContaining({ encoding: "utf8", timeout: 2000 }),
+        const kickstarts = spawnSyncMock.mock.calls.filter(
+          ([command, args]) => command === "launchctl" && args[0] === "kickstart",
+        );
+        if (definition === "staged arguments" || definition === "staged inline environment") {
+          expect(kickstarts).toEqual([]);
+          expect(spawnMock).toHaveBeenCalledWith(
+            "/bin/sh",
+            expect.arrayContaining([
+              expect.stringContaining('launchctl bootout "$service_target"'),
+              "openclaw-launchd-restart-handoff",
+            ]),
+            expect.objectContaining({ detached: true, stdio: "ignore" }),
+          );
+        } else {
+          expect(kickstarts).toHaveLength(1);
+          expect(spawnMock).not.toHaveBeenCalled();
+        }
+      },
     );
-    expect(killSpy).toHaveBeenCalledWith(stalePid, "SIGTERM");
-    expect(killSpy).toHaveBeenCalledWith(stalePid, "SIGKILL");
-  });
+  },
+);
 
-  it("returns empty when no stale listeners are found", () => {
-    spawnSyncMock.mockReturnValue({
-      error: undefined,
-      status: 0,
-      stdout: "",
-    });
-    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
-
-    const killed = cleanStaleGatewayProcessesSync();
-
-    expect(killed).toEqual([]);
+it("rejects restart without signaling an embedded host that has no restart handler", () => {
+  mockProcessPlatform("linux");
+  const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+  const listeners = process.listeners("SIGUSR2");
+  process.removeAllListeners("SIGUSR2");
+  resetGatewayRestartStateForInProcessRestart();
+  resetGatewayWorkAdmission();
+  try {
+    const result = requestGatewayRestartWithSignalAdmission("embedded-host");
+    expect(result).toEqual({ status: "failed" });
     expect(killSpy).not.toHaveBeenCalled();
+    expect(consumeGatewayRestartAuthorization()).toBe(false);
+    expect(isGatewayWorkAdmissionClosed()).toBe(false);
+  } finally {
+    for (const listener of listeners) {
+      process.on("SIGUSR2", listener);
+    }
+  }
+});
+
+it("uses the default delay when the requested delay is NaN", () => {
+  expect(normalizeGatewayRestartDelayMs(Number.NaN)).toBe(2000);
+});
+
+it("does not emit an overflow-sized restart before its effective 60-second delay", async () => {
+  vi.useFakeTimers();
+  const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+  const restart = scheduleGatewayRestart({ delayMs: 2_147_153_648 });
+  expect(restart.delayMs).toBe(60_000);
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(killSpy).not.toHaveBeenCalled();
+});
+
+it("retires live recovery after a scheduled custom emission fails", async () => {
+  vi.useFakeTimers();
+  const afterEmitFailed = vi.fn();
+  const scheduled = scheduleGatewayRestart({
+    delayMs: 0,
+    emitHooks: {
+      emitRestart: () => ({ status: "failed" }),
+      afterEmitFailed,
+    },
   });
+  expect(hasPendingGatewayRestart()).toBe(true);
+  await vi.advanceTimersByTimeAsync(scheduled.delayMs);
+  expect(afterEmitFailed).toHaveBeenCalledOnce();
+  expect(hasPendingGatewayRestart()).toBe(false);
+  expect(isGatewayWorkAdmissionClosed()).toBe(false);
 });

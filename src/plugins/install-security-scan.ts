@@ -1,60 +1,51 @@
-type InstallScanLogger = {
-  warn?: (message: string) => void;
-};
+// Runs security checks over plugin install candidates before activation.
+import { createLazyRuntimeMethodBinder } from "../shared/lazy-runtime.js";
+import type { InstallPolicyWarningDetails } from "./install-security-scan.types.js";
+export type {
+  InstallSafetyOverrides,
+  SkillInstallSpecMetadata,
+} from "./install-security-scan.types.js";
 
+/** Result returned by plugin/skill install security policy checks. */
 export type InstallSecurityScanResult = {
   blocked?: {
     code?: "security_scan_blocked" | "security_scan_failed";
     reason: string;
+    installPolicyWarning?: InstallPolicyWarningDetails;
   };
 };
 
-export type PluginInstallRequestKind =
-  | "plugin-dir"
-  | "plugin-archive"
-  | "plugin-file"
-  | "plugin-npm";
+// Normal plugin startup must not import the install policy runtime.
+const bindInstallSecurityScanRuntime = createLazyRuntimeMethodBinder(
+  () => import("./install-security-scan.runtime.js"),
+);
 
-async function loadInstallSecurityScanRuntime() {
-  return await import("./install-security-scan.runtime.js");
-}
+/** Scans an unpacked bundle source before plugin install/update. */
+export const scanBundleInstallSource = bindInstallSecurityScanRuntime(
+  (runtime) => runtime.scanBundleInstallSourceRuntime,
+);
 
-export async function scanBundleInstallSource(params: {
-  logger: InstallScanLogger;
-  pluginId: string;
-  sourceDir: string;
-  requestKind?: PluginInstallRequestKind;
-  requestedSpecifier?: string;
-  mode?: "install" | "update";
-  version?: string;
-}): Promise<InstallSecurityScanResult | undefined> {
-  const { scanBundleInstallSourceRuntime } = await loadInstallSecurityScanRuntime();
-  return await scanBundleInstallSourceRuntime(params);
-}
+/** Scans a package source directory and executable metadata before install/update. */
+export const scanPackageInstallSource = bindInstallSecurityScanRuntime(
+  (runtime) => runtime.scanPackageInstallSourceRuntime,
+);
 
-export async function scanPackageInstallSource(params: {
-  extensions: string[];
-  logger: InstallScanLogger;
-  packageDir: string;
-  pluginId: string;
-  requestKind?: PluginInstallRequestKind;
-  requestedSpecifier?: string;
-  mode?: "install" | "update";
-  packageName?: string;
-  manifestId?: string;
-  version?: string;
-}): Promise<InstallSecurityScanResult | undefined> {
-  const { scanPackageInstallSourceRuntime } = await loadInstallSecurityScanRuntime();
-  return await scanPackageInstallSourceRuntime(params);
-}
+/** Scans the installed package dependency tree after npm resolution. */
+export const scanInstalledPackageDependencyTree = bindInstallSecurityScanRuntime(
+  (runtime) => runtime.scanInstalledPackageDependencyTreeRuntime,
+);
 
-export async function scanFileInstallSource(params: {
-  filePath: string;
-  logger: InstallScanLogger;
-  mode?: "install" | "update";
-  pluginId: string;
-  requestedSpecifier?: string;
-}): Promise<InstallSecurityScanResult | undefined> {
-  const { scanFileInstallSourceRuntime } = await loadInstallSecurityScanRuntime();
-  return await scanFileInstallSourceRuntime(params);
-}
+/** Runs npm install policy checks before package install side effects. */
+export const preflightPluginNpmInstallPolicy = bindInstallSecurityScanRuntime(
+  (runtime) => runtime.preflightPluginNpmInstallPolicyRuntime,
+);
+
+/** Runs git install policy checks before plugin install side effects. */
+export const preflightPluginGitInstallPolicy = bindInstallSecurityScanRuntime(
+  (runtime) => runtime.preflightPluginGitInstallPolicyRuntime,
+);
+
+/** Evaluates shared install policy for skill-managed dependency installs. */
+export const evaluateSkillInstallPolicy = bindInstallSecurityScanRuntime(
+  (runtime) => runtime.evaluateSkillInstallPolicyRuntime,
+);

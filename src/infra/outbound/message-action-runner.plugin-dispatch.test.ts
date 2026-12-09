@@ -1,743 +1,647 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
 import { jsonResult } from "../../agents/tools/common.js";
-import type { ChannelPlugin } from "../../channels/plugins/types.js";
-import type { OpenClawConfig } from "../../config/config.js";
+import type { ChannelPlugin } from "../../channels/plugins/types.public.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
-import { createOutboundTestPlugin, createTestRegistry } from "../../test-utils/channel-plugins.js";
-import { runMessageAction } from "./message-action-runner.js";
+import { captureChannelReadAuthority } from "../../shared/channel-read-authority.js";
+import {
+  createChannelTestPluginBase,
+  createTestRegistry,
+} from "../../test-utils/channel-plugins.js";
+import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../../utils/message-channel.js";
+import {
+  createAlwaysConfiguredPluginConfig,
+  createGatewayActionPlugin,
+  messageActionRunnerMocks as mocks,
+  resetMessageActionRunnerMocks,
+  resetMessageActionMediaMocks,
+  createWorkspaceMediaTestPlugin,
+  runMessageAction,
+  setMessageActionTestPlugin as setTestPlugin,
+  useActionHubPluginFixture,
+  createEnabledMessageActionConfig,
+} from "./message-action-runner.test-helpers.js";
+import { workspaceConfig } from "./message-action-runner.test-support.js";
+import type { MessageSendResult } from "./message.js";
+import { resetDirectoryCache } from "./target-resolver.js";
 
-type ChannelActionHandler = NonNullable<NonNullable<ChannelPlugin["actions"]>["handleAction"]>;
+type ActionInput = Parameters<typeof runMessageAction>[0];
+type ActionResult = Awaited<ReturnType<typeof runMessageAction>>;
+type PluginOptions = Parameters<typeof createGatewayActionPlugin>[0];
+type TargetResolver = NonNullable<NonNullable<ChannelPlugin["messaging"]>["targetResolver"]>;
 
-function createAlwaysConfiguredPluginConfig(account: Record<string, unknown> = { enabled: true }) {
-  return {
-    listAccountIds: () => ["default"],
-    resolveAccount: () => account,
-    isConfigured: () => true,
-  };
+function createActionPlugin(
+  pluginId: string,
+  options: Omit<PluginOptions, "pluginId" | "label" | "blurb">,
+) {
+  return createGatewayActionPlugin({
+    pluginId,
+    label: pluginId,
+    blurb: "Action fixture.",
+    ...options,
+  });
 }
 
-function createPollForwardingPlugin(params: {
-  pluginId: string;
-  label: string;
-  blurb: string;
-  handleAction: ChannelActionHandler;
-}): ChannelPlugin {
-  return {
-    id: params.pluginId,
-    meta: {
-      id: params.pluginId,
-      label: params.label,
-      selectionLabel: params.label,
-      docsPath: `/channels/${params.pluginId}`,
-      blurb: params.blurb,
+function registerExternalPlugin(plugin: ChannelPlugin) {
+  setActivePluginRegistry(
+    createTestRegistry([{ pluginId: plugin.id, source: "test", origin: "config", plugin }]),
+  );
+}
+
+function runDelegated(
+  channel: string,
+  action: ActionInput["action"],
+  params: Record<string, unknown>,
+  options: Partial<ActionInput> = {},
+) {
+  return runMessageAction({
+    cfg: createEnabledMessageActionConfig(channel),
+    action,
+    params: { channel, ...params },
+    defaultAccountId: "default",
+    requesterAccountId: "default",
+    conversationReadOrigin: "delegated",
+    toolContext: {
+      currentChannelId: `${channel}:current`,
+      currentChannelProvider: channel,
+      currentChatType: "group",
     },
-    capabilities: { chatTypes: ["direct"] },
-    config: createAlwaysConfiguredPluginConfig(),
-    messaging: {
-      targetResolver: {
-        looksLikeId: () => true,
-      },
-    },
-    actions: {
-      describeMessageTool: () => ({ actions: ["poll"] }),
-      supportsAction: ({ action }) => action === "poll",
-      handleAction: params.handleAction,
-    },
-  };
+    dryRun: false,
+    ...options,
+  });
+}
+
+function runBroadcast(channel: string, target = "user-123", options: Partial<ActionInput> = {}) {
+  return runMessageAction({
+    cfg: createEnabledMessageActionConfig(channel),
+    action: "broadcast",
+    params: { channel, targets: [target], message: "hello from broadcast" },
+    ...options,
+  });
+}
+
+function registerGatewaySender() {
+  setTestPlugin(
+    createActionPlugin("gatewaychat", {
+      actions: ["send"],
+      messaging: { targetResolver: { looksLikeId: () => true } },
+      handleAction: vi.fn(async () => jsonResult({ ok: true })),
+    }),
+    "gatewaychat",
+  );
+}
+
+function createLookupGate() {
+  return { entered: createDeferred(), release: createDeferred() };
+}
+
+function expectBroadcastRows(result: ActionResult, results: Array<Record<string, unknown>>) {
+  expect(result).toMatchObject({ kind: "broadcast", payload: { results } });
+}
+
+function expectUncalled(...spies: Array<{ mock: { calls: readonly unknown[][] } }>) {
+  for (const spy of spies) {
+    expect(spy).not.toHaveBeenCalled();
+  }
 }
 
 describe("runMessageAction plugin dispatch", () => {
+  beforeEach(resetMessageActionRunnerMocks);
+  afterEach(() => {
+    setActivePluginRegistry(createTestRegistry([]));
+    vi.clearAllMocks();
+  });
   describe("alias-based plugin action dispatch", () => {
-    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
-      jsonResult({
-        ok: true,
-        params,
-      }),
-    );
-
-    const feishuLikePlugin: ChannelPlugin = {
-      id: "feishu",
-      meta: {
-        id: "feishu",
-        label: "Feishu",
-        selectionLabel: "Feishu",
-        docsPath: "/channels/feishu",
-        blurb: "Feishu action dispatch test plugin.",
-      },
-      capabilities: { chatTypes: ["direct", "channel"] },
-      config: createAlwaysConfiguredPluginConfig(),
-      actions: {
-        describeMessageTool: () => ({ actions: ["pin", "list-pins", "member-info"] }),
-        supportsAction: ({ action }) =>
-          action === "pin" || action === "list-pins" || action === "member-info",
-        handleAction,
-      },
-    };
-
-    beforeEach(() => {
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "feishu",
-            source: "test",
-            plugin: feishuLikePlugin,
-          },
-        ]),
-      );
-      handleAction.mockClear();
-    });
-
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-      vi.clearAllMocks();
-      vi.unstubAllEnvs();
-    });
-
-    it("dispatches messageId/chatId-based Feishu actions through the shared runner", async () => {
-      await runMessageAction({
-        cfg: {
-          channels: {
-            feishu: {
-              enabled: true,
-            },
-          },
-        } as OpenClawConfig,
-        action: "pin",
-        params: {
-          channel: "feishu",
-          messageId: "om_123",
-        },
-        dryRun: false,
+    const { handleAction, plugin: actionHubPlugin } = useActionHubPluginFixture();
+    const accountError = "requires the exact current conversation and account";
+    const registerActionHubResolver = (
+      targetResolver: TargetResolver,
+      directory?: ChannelPlugin["directory"],
+    ) =>
+      registerExternalPlugin({
+        ...actionHubPlugin,
+        messaging: { ...actionHubPlugin.messaging, targetResolver },
+        ...(directory ? { directory } : {}),
       });
-
-      await runMessageAction({
-        cfg: {
-          channels: {
-            feishu: {
-              enabled: true,
-            },
-          },
-        } as OpenClawConfig,
-        action: "list-pins",
-        params: {
-          channel: "feishu",
-          chatId: "oc_123",
-        },
-        dryRun: false,
-      });
-
-      expect(handleAction).toHaveBeenNthCalledWith(
-        1,
-        expect.objectContaining({
-          action: "pin",
-          params: expect.objectContaining({
-            messageId: "om_123",
-          }),
-        }),
-      );
-      expect(handleAction).toHaveBeenNthCalledWith(
-        2,
-        expect.objectContaining({
-          action: "list-pins",
-          params: expect.objectContaining({
-            chatId: "oc_123",
-          }),
-        }),
-      );
-    });
-
-    it("routes execution context ids into plugin handleAction", async () => {
-      const stateDir = path.join("/tmp", "openclaw-plugin-dispatch-media-roots");
-      const expectedWorkspaceRoot = path.resolve(stateDir, "workspace-alpha");
-      vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
-
-      await runMessageAction({
-        cfg: {
-          channels: {
-            feishu: {
-              enabled: true,
-            },
-          },
-        } as OpenClawConfig,
-        action: "pin",
-        params: {
-          channel: "feishu",
-          messageId: "om_123",
-        },
-        defaultAccountId: "ops",
-        requesterSenderId: "trusted-user",
-        sessionKey: "agent:alpha:main",
-        sessionId: "session-123",
-        agentId: "alpha",
-        toolContext: {
-          currentChannelId: "chat:oc_123",
-          currentThreadTs: "thread-456",
-          currentMessageId: "msg-789",
-        },
-        dryRun: false,
-      });
-
-      expect(handleAction).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          action: "pin",
-          accountId: "ops",
-          requesterSenderId: "trusted-user",
-          sessionKey: "agent:alpha:main",
-          sessionId: "session-123",
-          agentId: "alpha",
-          mediaLocalRoots: expect.arrayContaining([expectedWorkspaceRoot]),
-          toolContext: expect.objectContaining({
-            currentChannelId: "chat:oc_123",
-            currentThreadTs: "thread-456",
-            currentMessageId: "msg-789",
-          }),
-        }),
-      );
-    });
-  });
-
-  describe("media caption behavior", () => {
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-    });
-
-    it("promotes caption to message for media sends when message is empty", async () => {
-      const sendMedia = vi.fn().mockResolvedValue({
-        channel: "testchat",
-        messageId: "m1",
-        chatId: "c1",
-      });
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "testchat",
-            source: "test",
-            plugin: createOutboundTestPlugin({
-              id: "testchat",
-              outbound: {
-                deliveryMode: "direct",
-                sendText: vi.fn().mockResolvedValue({
-                  channel: "testchat",
-                  messageId: "t1",
-                  chatId: "c1",
-                }),
-                sendMedia,
-              },
-            }),
-          },
-        ]),
-      );
-      const cfg = {
-        channels: {
-          testchat: {
-            enabled: true,
-          },
-        },
-      } as OpenClawConfig;
-
-      const result = await runMessageAction({
-        cfg,
-        action: "send",
-        params: {
-          channel: "testchat",
-          target: "channel:abc",
-          media: "https://example.com/cat.png",
-          caption: "caption-only text",
-        },
-        dryRun: false,
-      });
-
-      expect(result.kind).toBe("send");
-      expect(sendMedia).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "caption-only text",
-          mediaUrl: "https://example.com/cat.png",
-        }),
-      );
-    });
-
-    it("does not misclassify send as poll when zero-valued poll params are present", async () => {
-      const sendMedia = vi.fn().mockResolvedValue({
-        channel: "testchat",
-        messageId: "m2",
-        chatId: "c1",
-      });
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "testchat",
-            source: "test",
-            plugin: createOutboundTestPlugin({
-              id: "testchat",
-              outbound: {
-                deliveryMode: "direct",
-                sendText: vi.fn().mockResolvedValue({
-                  channel: "testchat",
-                  messageId: "t2",
-                  chatId: "c1",
-                }),
-                sendMedia,
-              },
-            }),
-          },
-        ]),
-      );
-      const cfg = {
-        channels: {
-          testchat: {
-            enabled: true,
-          },
-        },
-      } as OpenClawConfig;
-
-      const result = await runMessageAction({
-        cfg,
-        action: "send",
-        params: {
-          channel: "testchat",
-          target: "channel:abc",
-          media: "https://example.com/file.txt",
-          message: "hello",
-          pollDurationHours: 0,
-          pollDurationSeconds: 0,
-          pollMulti: false,
-          pollQuestion: "",
-          pollOption: [],
-        },
-        dryRun: false,
-      });
-
-      expect(result.kind).toBe("send");
-      expect(sendMedia).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "hello",
-          mediaUrl: "https://example.com/file.txt",
-        }),
-      );
-    });
-  });
-
-  describe("card-only send behavior", () => {
-    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
-      jsonResult({
-        ok: true,
-        card: params.card ?? null,
-        message: params.message ?? null,
-      }),
-    );
-
-    const cardPlugin: ChannelPlugin = {
-      id: "cardchat",
-      meta: {
-        id: "cardchat",
-        label: "Card Chat",
-        selectionLabel: "Card Chat",
-        docsPath: "/channels/cardchat",
-        blurb: "Card-only send test plugin.",
-      },
-      capabilities: { chatTypes: ["direct"] },
-      config: createAlwaysConfiguredPluginConfig(),
-      actions: {
-        describeMessageTool: () => ({ actions: ["send"] }),
-        supportsAction: ({ action }) => action === "send",
-        handleAction,
-      },
-    };
-
-    beforeEach(() => {
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "cardchat",
-            source: "test",
-            plugin: cardPlugin,
-          },
-        ]),
-      );
-      handleAction.mockClear();
-    });
-
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-      vi.clearAllMocks();
-    });
-
-    it("allows card-only sends without text or media", async () => {
-      const cfg = {
-        channels: {
-          cardchat: {
-            enabled: true,
-          },
-        },
-      } as OpenClawConfig;
-
-      const card = {
-        type: "AdaptiveCard",
-        version: "1.4",
-        body: [{ type: "TextBlock", text: "Card-only payload" }],
-      };
-
-      const result = await runMessageAction({
-        cfg,
-        action: "send",
-        params: {
-          channel: "cardchat",
-          target: "channel:test-card",
-          card,
-        },
-        dryRun: false,
-      });
-
-      expect(result.kind).toBe("send");
-      expect(result.handledBy).toBe("plugin");
-      expect(handleAction).toHaveBeenCalled();
-      expect(result.payload).toMatchObject({
-        ok: true,
-        card,
-      });
-    });
-  });
-
-  describe("telegram plugin poll forwarding", () => {
-    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
-      jsonResult({
-        ok: true,
-        forwarded: {
-          to: params.to ?? null,
-          pollQuestion: params.pollQuestion ?? null,
-          pollOption: params.pollOption ?? null,
-          pollDurationSeconds: params.pollDurationSeconds ?? null,
-          pollPublic: params.pollPublic ?? null,
-          threadId: params.threadId ?? null,
-        },
-      }),
-    );
-
-    const telegramPollPlugin = createPollForwardingPlugin({
-      pluginId: "telegram",
-      label: "Telegram",
-      blurb: "Telegram poll forwarding test plugin.",
-      handleAction,
-    });
-
-    beforeEach(() => {
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "telegram",
-            source: "test",
-            plugin: telegramPollPlugin,
-          },
-        ]),
-      );
-      handleAction.mockClear();
-    });
-
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-      vi.clearAllMocks();
-    });
-
-    it("forwards telegram poll params through plugin dispatch", async () => {
-      const result = await runMessageAction({
-        cfg: {
-          channels: {
-            telegram: {
-              botToken: "tok",
-            },
-          },
-        } as OpenClawConfig,
-        action: "poll",
-        params: {
-          channel: "telegram",
-          target: "telegram:123",
-          pollQuestion: "Lunch?",
-          pollOption: ["Pizza", "Sushi"],
-          pollDurationSeconds: 120,
-          pollPublic: true,
-          threadId: "42",
-        },
-        dryRun: false,
-      });
-
-      expect(result.kind).toBe("poll");
-      expect(result.handledBy).toBe("plugin");
-      expect(handleAction).toHaveBeenCalledWith(
-        expect.objectContaining({
-          action: "poll",
-          channel: "telegram",
-          params: expect.objectContaining({
-            to: "telegram:123",
-            pollQuestion: "Lunch?",
-            pollOption: ["Pizza", "Sushi"],
-            pollDurationSeconds: 120,
-            pollPublic: true,
-            threadId: "42",
-          }),
-        }),
-      );
-      expect(result.payload).toMatchObject({
-        ok: true,
-        forwarded: {
-          to: "telegram:123",
-          pollQuestion: "Lunch?",
-          pollOption: ["Pizza", "Sushi"],
-          pollDurationSeconds: 120,
-          pollPublic: true,
-          threadId: "42",
-        },
-      });
-    });
-  });
-
-  describe("plugin-owned poll semantics", () => {
-    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
-      jsonResult({
-        ok: true,
-        forwarded: {
-          to: params.to ?? null,
-          pollQuestion: params.pollQuestion ?? null,
-          pollOption: params.pollOption ?? null,
-          pollDurationSeconds: params.pollDurationSeconds ?? null,
-          pollPublic: params.pollPublic ?? null,
-        },
-      }),
-    );
-
-    const discordPollPlugin = createPollForwardingPlugin({
-      pluginId: "discord",
-      label: "Discord",
-      blurb: "Discord plugin-owned poll test plugin.",
-      handleAction,
-    });
-
-    beforeEach(() => {
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "discord",
-            source: "test",
-            plugin: discordPollPlugin,
-          },
-        ]),
-      );
-      handleAction.mockClear();
-    });
-
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-      vi.clearAllMocks();
-    });
-
-    it("lets non-telegram plugins own extra poll fields", async () => {
-      const result = await runMessageAction({
-        cfg: {
-          channels: {
-            discord: {
-              token: "tok",
-            },
-          },
-        } as OpenClawConfig,
-        action: "poll",
-        params: {
-          channel: "discord",
-          target: "channel:123",
-          pollQuestion: "Lunch?",
-          pollOption: ["Pizza", "Sushi"],
-          pollDurationSeconds: 120,
-          pollPublic: true,
-        },
-        dryRun: false,
-      });
-
-      expect(result.kind).toBe("poll");
-      expect(result.handledBy).toBe("plugin");
-      expect(handleAction).toHaveBeenCalledWith(
-        expect.objectContaining({
-          action: "poll",
-          channel: "discord",
-          params: expect.objectContaining({
-            to: "channel:123",
-            pollQuestion: "Lunch?",
-            pollOption: ["Pizza", "Sushi"],
-            pollDurationSeconds: 120,
-            pollPublic: true,
-          }),
-        }),
-      );
-    });
-  });
-
-  describe("components parsing", () => {
-    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
-      jsonResult({
-        ok: true,
-        components: params.components ?? null,
-      }),
-    );
-
-    const componentsPlugin: ChannelPlugin = {
-      id: "discord",
-      meta: {
-        id: "discord",
-        label: "Discord",
-        selectionLabel: "Discord",
-        docsPath: "/channels/discord",
-        blurb: "Discord components send test plugin.",
-      },
-      capabilities: { chatTypes: ["direct"] },
-      config: createAlwaysConfiguredPluginConfig({}),
-      actions: {
-        describeMessageTool: () => ({ actions: ["send"] }),
-        supportsAction: ({ action }) => action === "send",
-        handleAction,
-      },
-    };
-
-    beforeEach(() => {
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "discord",
-            source: "test",
-            plugin: componentsPlugin,
-          },
-        ]),
-      );
-      handleAction.mockClear();
-    });
-
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-      vi.clearAllMocks();
-    });
-
-    it("parses components JSON strings before plugin dispatch", async () => {
-      const components = {
-        text: "hello",
-        buttons: [{ label: "A", customId: "a" }],
-      };
-      const result = await runMessageAction({
-        cfg: {} as OpenClawConfig,
-        action: "send",
-        params: {
-          channel: "discord",
-          target: "channel:123",
-          message: "hi",
-          components: JSON.stringify(components),
-        },
-        dryRun: false,
-      });
-
-      expect(result.kind).toBe("send");
-      expect(handleAction).toHaveBeenCalled();
-      expect(result.payload).toMatchObject({ ok: true, components });
-    });
-
-    it("throws on invalid components JSON strings", async () => {
-      await expect(
-        runMessageAction({
-          cfg: {} as OpenClawConfig,
-          action: "send",
-          params: {
-            channel: "discord",
-            target: "channel:123",
-            message: "hi",
-            components: "{not-json}",
-          },
-          dryRun: false,
-        }),
-      ).rejects.toThrow(/--components must be valid JSON/);
-
-      expect(handleAction).not.toHaveBeenCalled();
-    });
-  });
-
-  describe("accountId defaults", () => {
-    const handleAction = vi.fn(async () => jsonResult({ ok: true }));
-    const accountPlugin: ChannelPlugin = {
-      id: "discord",
-      meta: {
-        id: "discord",
-        label: "Discord",
-        selectionLabel: "Discord",
-        docsPath: "/channels/discord",
-        blurb: "Discord test plugin.",
-      },
-      capabilities: { chatTypes: ["direct"] },
-      config: {
-        listAccountIds: () => ["default"],
-        resolveAccount: () => ({}),
-      },
-      actions: {
-        describeMessageTool: () => ({ actions: ["send"] }),
-        handleAction,
-      },
-    };
-
-    beforeEach(() => {
-      setActivePluginRegistry(
-        createTestRegistry([
-          {
-            pluginId: "discord",
-            source: "test",
-            plugin: accountPlugin,
-          },
-        ]),
-      );
-      handleAction.mockClear();
-    });
-
-    afterEach(() => {
-      setActivePluginRegistry(createTestRegistry([]));
-      vi.clearAllMocks();
-    });
 
     it.each([
-      {
-        name: "uses defaultAccountId override",
-        args: {
-          cfg: {} as OpenClawConfig,
-          defaultAccountId: "ops",
-        },
-        expectedAccountId: "ops",
+      { action: "thread-create" as const, dryRun: false, blocked: true },
+      { action: "channel-info" as const, dryRun: false, blocked: false },
+      { action: "thread-create" as const, dryRun: true, blocked: false },
+    ])(
+      "fences writes while permitting authorized reads and dry runs ($action, dryRun=$dryRun)",
+      async ({ action, dryRun, blocked }) => {
+        const beforeDeliveryAttempt = vi.fn(async () => {
+          throw new Error("occurrence delivery fence unavailable");
+        });
+        const pending = runMessageAction({
+          cfg: createEnabledMessageActionConfig("actionhub"),
+          action,
+          params: { channel: "actionhub", target: "actionhub:current", name: "report" },
+          dryRun,
+          defaultAccountId: "default",
+          messageActionAuthorization: {
+            requesterAccountId: "default",
+            toolContext: {
+              currentChannelId: "channel:current",
+              currentChannelProvider: "actionhub",
+              currentChatType: "channel",
+            },
+            deliveryAttempt: { beforeAttempt: beforeDeliveryAttempt, assertCurrent: () => {} },
+            scheduled: { policy: { version: 1, mode: "trusted" }, assertCurrent: () => {} },
+          },
+        });
+        if (blocked) {
+          await expect(pending).rejects.toThrow("occurrence delivery fence unavailable");
+          expect(beforeDeliveryAttempt).toHaveBeenCalledOnce();
+          expect(handleAction).not.toHaveBeenCalled();
+        } else {
+          await expect(pending).resolves.toMatchObject({ dryRun });
+          expect(beforeDeliveryAttempt).not.toHaveBeenCalled();
+          expect(handleAction).toHaveBeenCalledTimes(dryRun ? 0 : 1);
+        }
       },
-      {
-        name: "falls back to agent binding account",
-        args: {
-          cfg: {
-            bindings: [
-              { agentId: "agent-b", match: { channel: "discord", accountId: "account-b" } },
-            ],
-          } as OpenClawConfig,
-          agentId: "agent-b",
-        },
-        expectedAccountId: "account-b",
-      },
-    ])("$name", async ({ args, expectedAccountId }) => {
-      await runMessageAction({
-        ...args,
-        action: "send",
-        params: {
-          channel: "discord",
-          target: "channel:123",
-          message: "hi",
+    );
+
+    it("resolves broadcasts with the operation-local plugin", async () => {
+      const resolveTarget = vi.fn(async ({ input }: { input: string }) => ({
+        to: `user:${input}`,
+        kind: "user" as const,
+      }));
+      const handleScopedAction = vi.fn(async () => jsonResult({ ok: true }));
+      const scopedPlugin = createActionPlugin("operation-local", {
+        actions: ["send"],
+        gatewayActions: [],
+        messaging: { targetResolver: { looksLikeId: () => true, resolveTarget } },
+        handleAction: handleScopedAction,
+      });
+      setActivePluginRegistry(createTestRegistry([]));
+      mocks.resolveOutboundChannelPlugin.mockReturnValue(scopedPlugin);
+      mocks.executeSendAction.mockResolvedValue({
+        handledBy: "core",
+        payload: { ok: true },
+        sendResult: {
+          channel: "operation-local",
+          to: "user:plugin-alias",
+          via: "direct",
+          mediaUrl: null,
         },
       });
+      const result = await runBroadcast("operation-local", "plugin-alias", { dryRun: true });
+      expectBroadcastRows(result, [
+        { channel: "operation-local", to: "user:plugin-alias", ok: true },
+      ]);
+      expect(resolveTarget).toHaveBeenCalledWith(
+        expect.objectContaining({ input: "plugin-alias", normalized: "plugin-alias" }),
+      );
+      expect(handleScopedAction).not.toHaveBeenCalled();
+    });
 
-      expect(handleAction).toHaveBeenCalled();
-      const ctx = (handleAction.mock.calls as unknown as Array<[unknown]>)[0]?.[0] as
-        | {
-            accountId?: string | null;
-            params: Record<string, unknown>;
-          }
-        | undefined;
-      if (!ctx) {
-        throw new Error("expected action context");
+    it.each(["upload-file", "read"] as const)(
+      "rejects unsupported %s before effects",
+      async (action) => {
+        const channel = action === "read" ? "sendonly" : "actionhub";
+        if (action === "read") {
+          setTestPlugin(
+            createChannelTestPluginBase({
+              id: channel,
+              config: createAlwaysConfiguredPluginConfig({}),
+            }),
+            channel,
+          );
+        } else {
+          mocks.loadWebMedia.mockRejectedValue(new Error("media must not load"));
+        }
+        await expect(
+          runMessageAction({
+            cfg: action === "read" ? {} : createEnabledMessageActionConfig(channel),
+            action,
+            params:
+              action === "read"
+                ? { channel, target: "channel:peer", messageId: "task-1", limit: 1 }
+                : { channel, target: "other-conversation", media: "https://example.com/pic.png" },
+            conversationReadOrigin: action === "read" ? "direct-operator" : "delegated",
+            dryRun: false,
+          }),
+        ).rejects.toThrow(`Message action ${action} not supported for channel ${channel}.`);
+        expectUncalled(handleAction, mocks.loadWebMedia);
+      },
+    );
+
+    it("rejects directory-only external aliases before lookup", async () => {
+      const looksLikeId = vi.fn(() => false);
+      const resolveTarget = vi.fn(async () => ({
+        to: "actionhub:current",
+        kind: "group" as const,
+      }));
+      const entries = [{ kind: "group" as const, id: "actionhub:current", name: "current-room" }];
+      const listGroups = vi.fn(async () => entries);
+      const listGroupsLive = vi.fn(async () => entries);
+      registerActionHubResolver({ looksLikeId, resolveTarget }, { listGroups, listGroupsLive });
+      await expect(
+        runDelegated("actionhub", "pin", { target: "current-room", messageId: "om_123" }),
+      ).rejects.toThrow(accountError);
+      expectUncalled(looksLikeId, resolveTarget, listGroups, listGroupsLive, handleAction);
+    });
+
+    it("authorizes Gateway dry runs before target lookup", async () => {
+      const looksLikeId = vi.fn(() => true);
+      registerExternalPlugin(
+        createActionPlugin("gatewaychat", {
+          actions: ["react"],
+          capabilities: { chatTypes: ["direct"], reactions: true },
+          messaging: { targetResolver: { looksLikeId } },
+          handleAction: vi.fn(async () => jsonResult({ ok: true, local: true })),
+        }),
+      );
+      await expect(
+        runDelegated(
+          "gatewaychat",
+          "react",
+          { target: "room:current", messageId: "message-1", emoji: "eyes" },
+          {
+            defaultAccountId: "other",
+            dryRun: true,
+            gateway: {
+              clientName: GATEWAY_CLIENT_NAMES.GATEWAY_CLIENT,
+              mode: GATEWAY_CLIENT_MODES.BACKEND,
+            },
+          },
+        ),
+      ).rejects.toThrow(accountError);
+      expectUncalled(looksLikeId, mocks.callGatewayLeastPrivilege);
+    });
+
+    it("preserves suppressed send outcomes and their payloads", async () => {
+      const nestedPayload = { ok: true, nested: "payload" };
+      const sendResult = {
+        channel: "gatewaychat",
+        to: "user-123",
+        via: "direct",
+        mediaUrl: null,
+        deliveryStatus: "suppressed",
+        suppressionReason: "cancelled_by_message_sending_hook",
+      } satisfies MessageSendResult;
+      registerGatewaySender();
+      mocks.executeSendAction.mockResolvedValue({
+        handledBy: "core",
+        payload: nestedPayload,
+        sendResult,
+      });
+      const result = await runBroadcast("gatewaychat");
+      expect(result.kind).toBe("broadcast");
+      expect(result).toHaveProperty("payload.results", [
+        {
+          channel: "gatewaychat",
+          to: "user-123",
+          ok: false,
+          error: "Broadcast send suppressed: cancelled_by_message_sending_hook.",
+          payload: nestedPayload,
+          result: sendResult,
+        },
+      ]);
+    });
+
+    it("retains partial delivery from Gateway errors", async () => {
+      registerGatewaySender();
+      mocks.callGatewayLeastPrivilege.mockRejectedValue(
+        Object.assign(new Error("second payload failed"), { sentBeforeError: true }),
+      );
+      const result = await runBroadcast("gatewaychat", "user-123", {
+        gateway: { clientName: "cli", mode: "cli" },
+      });
+      expectBroadcastRows(result, [
+        {
+          channel: "gatewaychat",
+          to: "user-123",
+          ok: false,
+          sentBeforeError: true,
+          error: "second payload failed",
+        },
+      ]);
+    });
+  });
+
+  describe("ordinary target preparation currentness", () => {
+    const channel = "directorychat";
+    const cfg = createEnabledMessageActionConfig(channel);
+    type Directory = NonNullable<ChannelPlugin["directory"]>;
+    const listPeers = vi.fn<NonNullable<Directory["listPeers"]>>();
+    const listPeersLive = vi.fn<NonNullable<Directory["listPeersLive"]>>();
+    const resolveTarget = vi.fn<NonNullable<TargetResolver["resolveTarget"]>>();
+    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
+      jsonResult({ ok: true, to: params.to }),
+    );
+    const basePlugin = createActionPlugin(channel, {
+      actions: ["pin", "send"],
+      gatewayActions: [],
+      handleAction,
+      messaging: {
+        targetResolver: {
+          looksLikeId: (value) => value.startsWith("user:resolved-"),
+          resolveTarget,
+        },
+      },
+    });
+    const plugin: ChannelPlugin = {
+      ...basePlugin,
+      directory: { listPeers, listPeersLive },
+      actions: { ...basePlugin.actions, providerOwnedReadGates: ["pin"] },
+    };
+    const entry = (name: string) => ({ kind: "user" as const, id: `user:resolved-${name}`, name });
+    const runLookup = (
+      name: string,
+      assertCurrent?: () => void,
+      action: "pin" | "broadcast" = "pin",
+      abortSignal?: AbortSignal,
+    ) =>
+      runMessageAction({
+        cfg,
+        action,
+        params: {
+          channel,
+          accountId: "default",
+          ...(action === "broadcast"
+            ? { targets: ["user:resolved-First", `user:${name}`], message: "hello" }
+            : { target: `user:${name}`, messageId: "message-1" }),
+        },
+        requesterAccountId: "default",
+        toolContext: {
+          currentChannelProvider: channel,
+          currentChannelId: `user:resolved-${name}`,
+          currentChatType: "direct",
+        },
+        assertDirectAdapterHandoff: assertCurrent,
+        abortSignal,
+      });
+    beforeEach(() => {
+      listPeers.mockReset().mockResolvedValue([]);
+      listPeersLive.mockReset().mockResolvedValue([entry("Alpha")]);
+      resolveTarget.mockReset().mockImplementation(async ({ input }) => ({
+        to: input.startsWith("user:resolved-")
+          ? input
+          : `user:resolved-${input.replace(/^user:/, "")}`,
+        kind: "user",
+      }));
+      handleAction.mockClear();
+      resetDirectoryCache();
+      setTestPlugin(plugin, channel, "bundled");
+    });
+    afterEach(() => resetDirectoryCache());
+
+    it("stops broadcast directory preparation when its signal is canceled", async () => {
+      const { entered, release } = createLookupGate();
+      const caller = new AbortController();
+      const requests: string[] = [];
+      listPeersLive.mockImplementationOnce(async ({ query, accountId }) => {
+        const assertCurrent = captureChannelReadAuthority();
+        entered.resolve();
+        await release.promise;
+        assertCurrent?.();
+        requests.push(`${accountId}:${query}`);
+        return [entry("Alpha")];
+      });
+      const pending = runLookup("Alpha", undefined, "broadcast", caller.signal);
+      await entered.promise;
+      caller.abort(new Error("caller retired during directory preparation"));
+      release.resolve();
+      expectBroadcastRows(await pending, [
+        { ok: true, to: "user:resolved-First" },
+        { ok: false, to: "user:Alpha", attempted: false },
+      ]);
+      expect(requests).toEqual([]);
+      expect(handleAction).toHaveBeenCalledOnce();
+    });
+
+    it("isolates a retired caller from concurrent directory preparation", async () => {
+      const first = createLookupGate();
+      const second = createLookupGate();
+      const caller = new AbortController();
+      const canceled = new Error("first caller retired");
+      const requests: string[] = [];
+      listPeersLive.mockImplementation(async ({ query }) => {
+        const assertCurrent = captureChannelReadAuthority();
+        const gate = query === "Alpha" ? first : second;
+        gate.entered.resolve();
+        await gate.release.promise;
+        assertCurrent?.();
+        requests.push(query ?? "");
+        return [entry(query ?? "")];
+      });
+      const retired = runLookup("Alpha", () => caller.signal.throwIfAborted()).catch(
+        (error: unknown) => error,
+      );
+      await first.entered.promise;
+      const active = runLookup("Beta", () => {});
+      await second.entered.promise;
+      caller.abort(canceled);
+      first.release.resolve();
+      second.release.resolve();
+      const retiredResult = await retired;
+      expect(requests).toEqual(["Beta"]);
+      expect(retiredResult).toMatchObject({
+        code: "OPENCLAW_PLATFORM_MESSAGE_NOT_DISPATCHED",
+        cause: canceled,
+      });
+      expect(await active).toMatchObject({
+        kind: "action",
+        payload: { ok: true, to: "user:resolved-Beta" },
+      });
+      expect(handleAction).toHaveBeenCalledOnce();
+    });
+
+    it.each(["cached directory", "live directory"] as const)(
+      "checks the caller after a %s miss before the next lookup",
+      async (stage) => {
+        const { entered, release } = createLookupGate();
+        const caller = new AbortController();
+        const canceled = new Error("caller retired during directory miss");
+        const heldLookup = stage === "cached directory" ? listPeers : listPeersLive;
+        const nextLookup = stage === "cached directory" ? listPeersLive : resolveTarget;
+        heldLookup.mockImplementationOnce(async () => {
+          entered.resolve();
+          await release.promise;
+          return [];
+        });
+        const pending = runLookup("Alpha", () => caller.signal.throwIfAborted()).catch(
+          (error: unknown) => error,
+        );
+        await entered.promise;
+        caller.abort(canceled);
+        release.resolve();
+        expect(await pending).toMatchObject({
+          code: "OPENCLAW_PLATFORM_MESSAGE_NOT_DISPATCHED",
+          cause: canceled,
+        });
+        expectUncalled(nextLookup, handleAction);
+      },
+    );
+  });
+
+  it.each([
+    { valid: true, authored: "a" },
+    { valid: false, authored: "a" },
+    // Marking is not inferred from the value, so an authored mark round-trips.
+    { valid: true, authored: "::a" },
+  ])("validates and marks presentation JSON once (%j)", async ({ valid, authored }) => {
+    const handleAction = vi.fn(async ({ params }: { params: Record<string, unknown> }) =>
+      jsonResult({ ok: true, presentation: params.presentation ?? null }),
+    );
+    const componentsPlugin: ChannelPlugin = {
+      ...createChannelTestPluginBase({
+        id: "componentchat",
+        config: createAlwaysConfiguredPluginConfig({}),
+      }),
+      actions: {
+        describeMessageTool: () => ({ actions: ["send"], capabilities: ["presentation"] }),
+        supportsAction: ({ action }) => action === "send",
+        handleAction,
+      },
+    };
+    setTestPlugin(componentsPlugin, "componentchat");
+    const buttons = (value: string) => ({
+      blocks: [{ type: "buttons", buttons: [{ label: "A", value }] }],
+    });
+    const presentation = buttons(authored);
+    const pending = runMessageAction({
+      cfg: {},
+      action: "send",
+      dryRun: false,
+      params: {
+        channel: "componentchat",
+        target: "channel:123",
+        message: "hi",
+        presentation: valid ? JSON.stringify(presentation) : "{not-json}",
+      },
+    });
+    if (valid) {
+      const result = await pending;
+      // Message-action callbacks reach the channel marked once as the conversation agent's.
+      expect(result.payload).toEqual(
+        expect.objectContaining({ ok: true, presentation: buttons(`::${authored}`) }),
+      );
+    } else {
+      await expect(pending).rejects.toThrow(/--presentation must be valid JSON/);
+      expect(handleAction).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([{ candidateChannels: ["accountchat"] }, { candidateChannels: [] }])(
+    "rejects invalid broadcast account plans (%j)",
+    async ({ candidateChannels }) => {
+      const handleAction = vi.fn(async () => jsonResult({ ok: true }));
+      const listGroupsLive = vi.fn(async () => [
+        { id: "channel:resolved", name: "resolved", kind: "group" as const },
+      ]);
+      setTestPlugin(
+        {
+          ...createChannelTestPluginBase({
+            id: "accountchat",
+            config: {
+              listAccountIds: () => ["default", "ops", "disabled"],
+              resolveAccount: (_cfg, accountId) => ({ enabled: accountId !== "disabled" }),
+            },
+          }),
+          directory: { listGroupsLive },
+          actions: { describeMessageTool: () => ({ actions: ["send"] }), handleAction },
+        },
+        "accountchat",
+      );
+      const pending = runMessageAction({
+        cfg: {},
+        action: "broadcast",
+        params: { targets: ["resolved"], accountId: "missing", message: "hi" },
+        broadcastAccountPlan: { accountId: "missing", candidateChannels, secretChannels: [] },
+      });
+      if (candidateChannels.length) {
+        expectBroadcastRows(await pending, [
+          { channel: "accountchat", ok: false, error: expect.stringContaining("Unknown account") },
+        ]);
+      } else {
+        await expect(pending).rejects.toThrow("Broadcast requires at least one configured channel");
       }
-      expect(ctx.accountId).toBe(expectedAccountId);
-      expect(ctx.params.accountId).toBe(expectedAccountId);
+      expectUncalled(listGroupsLive, handleAction);
+    },
+  );
+
+  describe("media preparation", () => {
+    const workspacePlugin = createWorkspaceMediaTestPlugin();
+    beforeEach(resetMessageActionMediaMocks);
+    it("validates targets before staging send buffers", async () => {
+      setTestPlugin(workspacePlugin, "workspace");
+
+      await withOpenClawTestState(
+        { layout: "state-only", prefix: "msg-runner-state-" },
+        async ({ stateDir }) => {
+          await expect(
+            runMessageAction({
+              cfg: workspaceConfig,
+              action: "send",
+              params: {
+                channel: "workspace",
+                target: "",
+                buffer: Buffer.from("orphan bytes").toString("base64"),
+                filename: "orphan.txt",
+                contentType: "text/plain",
+              },
+            }),
+          ).rejects.toThrow(/target/i);
+
+          expect(mocks.executeSendAction).not.toHaveBeenCalled();
+          await expect(fs.readdir(path.join(stateDir, "media", "outbound"))).rejects.toThrow();
+        },
+      );
+    });
+
+    it("keeps sandbox attachments off the host reader", async () => {
+      const handleAction = vi.fn(async () => jsonResult({ ok: true }));
+      const uploadPlugin: ChannelPlugin = {
+        ...workspacePlugin,
+        messaging: {
+          normalizeTarget: (raw) => raw.trim() || undefined,
+          targetResolver: { looksLikeId: (raw) => raw.trim().length > 0 },
+        },
+        actions: {
+          describeMessageTool: () => ({ actions: ["upload-file"] }),
+          supportsAction: ({ action }) => action === "upload-file",
+          handleAction,
+        },
+      };
+      setTestPlugin(uploadPlugin, "workspace");
+      const hostReadFile = vi.fn(async () => Buffer.from("host workspace"));
+      vi.mocked(mocks.loadWebMedia).mockImplementation(async (_mediaUrl, maxBytesOrOptions) => {
+        const options =
+          typeof maxBytesOrOptions === "object" && maxBytesOrOptions !== null
+            ? maxBytesOrOptions
+            : undefined;
+        expect(options?.readFile).not.toBe(hostReadFile);
+        return {
+          buffer: Buffer.from("sandbox mirror"),
+          contentType: "text/plain",
+          fileName: "chart.txt",
+          kind: "document",
+        };
+      });
+
+      await runMessageAction({
+        cfg: workspaceConfig,
+        action: "upload-file",
+        params: {
+          channel: "workspace",
+          target: "room-1",
+          media: "/sandbox/chart.txt",
+        },
+        sandboxRoot: "/host-mirror",
+        sandboxContainerWorkdir: "/sandbox",
+        mediaAccess: { localRoots: ["/host-mirror"], readFile: hostReadFile },
+      });
+
+      expect(mocks.loadWebMedia).toHaveBeenCalled();
+      expect(hostReadFile).not.toHaveBeenCalled();
+      expect(handleAction).toHaveBeenCalled();
     });
   });
 });

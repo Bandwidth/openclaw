@@ -1,174 +1,188 @@
 import type { Command } from "commander";
+import type { StartupConfigPreflightOptions } from "../../commands/startup-config-preflight.js";
 import { setVerbose } from "../../globals.js";
-import { isTruthyEnvValue } from "../../infra/env.js";
-import { routeLogsToStderr } from "../../logging/console.js";
 import type { LogLevel } from "../../logging/levels.js";
-import { loggingState } from "../../logging/state.js";
 import { defaultRuntime } from "../../runtime.js";
-import { getCommandPathWithRootOptions, getVerboseFlag, hasHelpOrVersion } from "../argv.js";
-import { emitCliBanner } from "../banner.js";
-import { resolveCliName } from "../cli-name.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+import { resolveCliArgvInvocation } from "../argv-invocation.js";
+import { getVerboseFlag, isHelpOrVersionInvocation } from "../argv.js";
+import { CLI_NAME } from "../cli-name.js";
 import {
-  resolvePluginInstallInvalidConfigPolicy,
-  resolvePluginInstallPreactionRequest,
-} from "../plugin-install-config-policy.js";
+  applyCliExecutionStartupPresentation,
+  ensureCliExecutionBootstrap,
+} from "../command-execution-startup.js";
+import { resolveCliCommandPathPolicy } from "../command-path-policy.js";
+import { resolveCliStartupPolicy } from "../command-startup-policy.js";
+import { throwExpectedCliError } from "../expected-cli-error.js";
+import { shouldPreserveGatewayProcessArgv } from "../gateway-run-argv.js";
+import { applyResolvedCommandOutputMode } from "../json-output-mode.js";
+import { isModelsPlainMachineOutput } from "../models-output-mode.js";
+import { getCommanderCommandPath, hasCommanderOptionToken } from "./commander-parse-facts.js";
 import { isCommandJsonOutputMode } from "./json-mode.js";
+import { isParentDefaultHelpAction } from "./parent-default-help.js";
 
-function setProcessTitleForCommand(actionCommand: Command) {
-  let current: Command = actionCommand;
-  while (current.parent && current.parent.parent) {
-    current = current.parent;
+const HELP_OR_VERSION_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
+
+function isBareParentDefaultHelpInvocation(actionCommand: Command, argv: string[]): boolean {
+  if (!isParentDefaultHelpAction(actionCommand)) {
+    return false;
   }
-  const name = current.name();
-  const cliName = resolveCliName();
-  if (!name || name === cliName) {
+  const { commandPath } = resolveCliArgvInvocation(argv);
+  const [primary, extra] = commandPath;
+  if (extra !== undefined || !primary) {
+    return false;
+  }
+  return primary === actionCommand.name() || actionCommand.aliases().includes(primary);
+}
+
+async function runStateStoreGuard(commandPath: string[]): Promise<void> {
+  if (resolveCliCommandPathPolicy(commandPath).stateStoreGuard !== "run") {
     return;
   }
-  process.title = `${cliName}-${name}`;
+  let outcome: import("../state-dir-gateway-check.js").CliGatewayStateDirOutcome;
+  try {
+    const { checkCliGatewayStateDir } = await import("../state-dir-gateway-check.js");
+    outcome = await checkCliGatewayStateDir({ command: `openclaw ${commandPath.join(" ")}` });
+  } catch (error) {
+    // A cancelled guard read is the CLI stopping, not a guard failure to diagnose.
+    getAsyncWorkSignal()?.throwIfAborted();
+    const { formatErrorMessage } = await import("../../infra/errors.js");
+    const { logDebug } = await import("../../logger.js");
+    logDebug(`state-store guard unavailable: ${formatErrorMessage(error)}`);
+    return;
+  }
+  if (outcome.kind === "warn") {
+    defaultRuntime.log(outcome.message);
+  } else if (outcome.kind === "refuse") {
+    throwExpectedCliError(outcome.message);
+  }
 }
 
-// Commands that need channel plugins loaded
-const PLUGIN_REQUIRED_COMMANDS = new Set([
-  "message",
-  "channels",
-  "directory",
-  "agents",
-  "configure",
-  "status",
-  "health",
-]);
-const CONFIG_GUARD_BYPASS_COMMANDS = new Set(["backup", "doctor", "completion", "secrets"]);
-let configGuardModulePromise: Promise<typeof import("./config-guard.js")> | undefined;
-let pluginRegistryModulePromise: Promise<typeof import("../plugin-registry.js")> | undefined;
-
-function shouldBypassConfigGuard(commandPath: string[]): boolean {
-  const [primary, secondary] = commandPath;
-  if (!primary) {
-    return false;
-  }
-  if (CONFIG_GUARD_BYPASS_COMMANDS.has(primary)) {
-    return true;
-  }
-  if (primary === "config" && (secondary === "validate" || secondary === "schema")) {
-    return true;
-  }
-  return false;
-}
-
-function loadConfigGuardModule() {
-  configGuardModulePromise ??= import("./config-guard.js");
-  return configGuardModulePromise;
-}
-
-function loadPluginRegistryModule() {
-  pluginRegistryModulePromise ??= import("../plugin-registry.js");
-  return pluginRegistryModulePromise;
-}
-
-function resolvePluginRegistryScope(commandPath: string[]): "channels" | "all" {
-  return commandPath[0] === "status" || commandPath[0] === "health" ? "channels" : "all";
-}
-
-function shouldLoadPluginsForCommand(commandPath: string[], jsonOutputMode: boolean): boolean {
-  const [primary, secondary] = commandPath;
-  if (!primary || !PLUGIN_REQUIRED_COMMANDS.has(primary)) {
-    return false;
-  }
-  if ((primary === "status" || primary === "health") && jsonOutputMode) {
-    return false;
-  }
-  // Setup wizard and channels add should stay manifest-first and load selected plugins on demand.
-  if (primary === "onboard" || (primary === "channels" && secondary === "add")) {
-    return false;
-  }
-  return true;
-}
-function shouldAllowInvalidConfigForAction(actionCommand: Command, commandPath: string[]): boolean {
-  return (
-    resolvePluginInstallInvalidConfigPolicy(
-      resolvePluginInstallPreactionRequest({
-        actionCommand,
-        commandPath,
-        argv: process.argv,
-      }),
-    ) === "recover-matrix-only"
-  );
-}
-
-function getRootCommand(command: Command): Command {
-  let current = command;
-  while (current.parent) {
-    current = current.parent;
-  }
-  return current;
-}
-
-function getCliLogLevel(actionCommand: Command): LogLevel | undefined {
-  const root = getRootCommand(actionCommand);
-  if (typeof root.getOptionValueSource !== "function") {
-    return undefined;
-  }
-  if (root.getOptionValueSource("logLevel") !== "cli") {
-    return undefined;
-  }
-  const logLevel = root.opts<Record<string, unknown>>().logLevel;
-  return typeof logLevel === "string" ? (logLevel as LogLevel) : undefined;
-}
-
+/** Register global pre-action bootstrap hooks for every non-help command invocation. */
 export function registerPreActionHooks(program: Command, programVersion: string) {
   program.hook("preAction", async (_thisCommand, actionCommand) => {
-    setProcessTitleForCommand(actionCommand);
+    // Present ordinary commands as `openclaw`. Foreground Gateways can retain
+    // their original Linux command line for installation ownership checks.
+    if (process.title !== CLI_NAME && !shouldPreserveGatewayProcessArgv(process.argv)) {
+      process.title = CLI_NAME;
+    }
     const argv = process.argv;
-    if (hasHelpOrVersion(argv)) {
+    const helpOrVersionWasOptionValue = hasCommanderOptionToken(
+      actionCommand,
+      argv,
+      HELP_OR_VERSION_FLAGS,
+      "value",
+    );
+    if (
+      (isHelpOrVersionInvocation(argv) && !helpOrVersionWasOptionValue) ||
+      isBareParentDefaultHelpInvocation(actionCommand, argv)
+    ) {
       return;
     }
-    const commandPath = getCommandPathWithRootOptions(argv, 2);
-    const jsonOutputMode = isCommandJsonOutputMode(actionCommand, argv);
-    if (jsonOutputMode) {
-      routeLogsToStderr();
-    }
-    const hideBanner =
-      isTruthyEnvValue(process.env.OPENCLAW_HIDE_BANNER) ||
-      commandPath[0] === "update" ||
-      commandPath[0] === "completion" ||
-      (commandPath[0] === "plugins" && commandPath[1] === "update");
-    if (!hideBanner) {
-      emitCliBanner(programVersion);
-    }
-    const verbose = getVerboseFlag(argv, { includeDebug: true });
+    const commandPath = getCommanderCommandPath(actionCommand);
+    const nativeUpdateExecutorCheck =
+      commandPath.length === 2 &&
+      (commandPath[0] === "gateway" || commandPath[0] === "daemon") &&
+      ["install", "restart", "stop"].includes(commandPath[1] ?? "") &&
+      actionCommand.args.length === 0 &&
+      actionCommand.getOptionValueSource("updateExecutor") === "cli" &&
+      actionCommand.getOptionValue("updateExecutor") === "check";
+    const jsonOutputMode =
+      nativeUpdateExecutorCheck || isCommandJsonOutputMode(actionCommand, argv);
+    const machineOutputMode = jsonOutputMode || isModelsPlainMachineOutput(argv, actionCommand);
+    applyResolvedCommandOutputMode(jsonOutputMode, machineOutputMode);
+    const startupPolicy = resolveCliStartupPolicy({
+      argv,
+      options: actionCommand.opts(),
+      commandPath,
+      jsonOutputMode,
+      machineOutputMode,
+      env: process.env,
+      nativeUpdateExecutorCheck,
+    });
+    await applyCliExecutionStartupPresentation({
+      startupPolicy,
+      version: programVersion,
+    });
+    const verbose = getVerboseFlag(argv);
     setVerbose(verbose);
-    const cliLogLevel = getCliLogLevel(actionCommand);
+    let cliLogLevel: LogLevel | undefined;
+    if (actionCommand.getOptionValueSourceWithGlobals("logLevel") === "cli") {
+      const logLevel = actionCommand.optsWithGlobals<{ logLevel?: unknown }>().logLevel;
+      cliLogLevel = typeof logLevel === "string" ? (logLevel as LogLevel) : undefined;
+    }
     if (cliLogLevel) {
       process.env.OPENCLAW_LOG_LEVEL = cliLogLevel;
     }
     if (!verbose) {
       process.env.NODE_NO_WARNINGS ??= "1";
     }
-    if (shouldBypassConfigGuard(commandPath)) {
+    // Capability discovery precedes staged-update admission and must not migrate live state.
+    const [primary, secondary, extra] = commandPath;
+    if (
+      nativeUpdateExecutorCheck ||
+      (primary === "config" &&
+        extra === undefined &&
+        secondary !== "get" &&
+        secondary !== "set" &&
+        secondary !== "patch" &&
+        secondary !== "unset" &&
+        secondary !== "file" &&
+        secondary !== "schema" &&
+        secondary !== "validate")
+    ) {
       return;
     }
-    const allowInvalid = shouldAllowInvalidConfigForAction(actionCommand, commandPath);
-    const { ensureConfigReady } = await loadConfigGuardModule();
-    await ensureConfigReady({
+    await runStateStoreGuard(commandPath);
+    if (startupPolicy.skipConfigGuard) {
+      // Config validation and plugin activation are independent startup policies.
+      // A cold config read must not suppress a plugin runtime explicitly required by the command.
+      await ensureCliExecutionBootstrap({
+        runtime: defaultRuntime,
+        commandPath,
+        startupPolicy,
+      });
+      return;
+    }
+    let beforeStatePreparation: StartupConfigPreflightOptions["beforeStatePreparation"];
+    let allowInvalid = primary === "update";
+    if (primary === "plugins" && secondary === "install") {
+      // Only installation can recover an invalid config from the requested plugin's metadata.
+      const { allowsPluginInstallConfigRecovery } =
+        await import("../plugin-install-config-policy.js");
+      allowInvalid = allowsPluginInstallConfigRecovery(actionCommand);
+    }
+    const isGatewayRun =
+      commandPath[0] === "gateway" &&
+      (commandPath.length === 1 || (commandPath.length === 2 && commandPath[1] === "run"));
+    if (isGatewayRun) {
+      const { prepareGatewayRunBootstrap, recheckGatewayRunBootstrap } =
+        await import("../gateway-cli/pre-bootstrap.js");
+      const { resolveGatewayRunOptions } = await import("../gateway-cli/run-options.js");
+      const opts = resolveGatewayRunOptions(actionCommand.opts(), actionCommand);
+      allowInvalid ||= opts.allowUnconfigured === true;
+      const shouldBootstrap = await prepareGatewayRunBootstrap({ opts, runtime: defaultRuntime });
+      if (!shouldBootstrap) {
+        return;
+      }
+      beforeStatePreparation = (snapshot) =>
+        recheckGatewayRunBootstrap({
+          opts,
+          runtime: defaultRuntime,
+          ...(snapshot ? { snapshot } : {}),
+        });
+    }
+    await ensureCliExecutionBootstrap({
       runtime: defaultRuntime,
       commandPath,
-      ...(allowInvalid ? { allowInvalid: true } : {}),
-      ...(jsonOutputMode ? { suppressDoctorStdout: true } : {}),
+      startupPolicy,
+      allowInvalid,
+      ...(beforeStatePreparation ? { beforeStatePreparation } : {}),
     });
-    // Load plugins for commands that need channel access.
-    // When --json output is active, temporarily route logs to stderr so plugin
-    // registration messages don't corrupt the JSON payload on stdout.
-    if (shouldLoadPluginsForCommand(commandPath, jsonOutputMode)) {
-      const { ensurePluginRegistryLoaded } = await loadPluginRegistryModule();
-      const prev = loggingState.forceConsoleToStderr;
-      if (jsonOutputMode) {
-        loggingState.forceConsoleToStderr = true;
-      }
-      try {
-        ensurePluginRegistryLoaded({ scope: resolvePluginRegistryScope(commandPath) });
-      } finally {
-        loggingState.forceConsoleToStderr = prev;
-      }
+    if (beforeStatePreparation) {
+      const { reloadTrustedGatewayRunEnvironment } =
+        await import("../gateway-cli/pre-bootstrap.js");
+      await reloadTrustedGatewayRunEnvironment({ runtime: defaultRuntime });
     }
   });
 }

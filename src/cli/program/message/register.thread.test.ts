@@ -1,89 +1,78 @@
-import { Command } from "commander";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MessageCliHelpers } from "./helpers.js";
-import { registerMessageThreadCommands } from "./register.thread.js";
+import { beforeEach, describe, expect, it } from "vitest";
+import { setActivePluginRegistry } from "../../../plugins/runtime.js";
+import {
+  createChannelTestPluginBase,
+  createTestRegistry,
+} from "../../../test-utils/channel-plugins.js";
+import { createMessageCliProgram, messageCliMocks } from "./command.test-support.js";
 
-function createHelpers(runMessageAction: MessageCliHelpers["runMessageAction"]): MessageCliHelpers {
-  return {
-    withMessageBase: (command) => command.option("--channel <channel>", "Channel"),
-    withMessageTarget: (command) => command.option("-t, --target <dest>", "Target"),
-    withRequiredMessageTarget: (command) => command.requiredOption("-t, --target <dest>", "Target"),
-    runMessageAction,
-  };
-}
+type ActionRequest = { action: string; args: Record<string, unknown> };
 
 describe("registerMessageThreadCommands", () => {
-  const runMessageAction = vi.fn(
-    async (_action: string, _opts: Record<string, unknown>) => undefined,
-  );
-
   beforeEach(() => {
-    runMessageAction.mockClear();
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "topic-chat",
+          source: "test",
+          plugin: {
+            ...createChannelTestPluginBase({ id: "topic-chat", label: "Topic chat" }),
+            actions: {
+              resolveCliActionRequest: ({ action, args }: ActionRequest) => {
+                const { threadName, ...rest } = args;
+                return action === "thread-create"
+                  ? { action: "topic-create", args: { ...rest, name: threadName } }
+                  : null;
+              },
+            },
+          },
+        },
+        {
+          pluginId: "plain-chat",
+          source: "test",
+          plugin: createChannelTestPluginBase({ id: "plain-chat", label: "Plain chat" }),
+        },
+      ]),
+    );
+    messageCliMocks.command.mockClear();
   });
 
-  it("routes Telegram thread create to topic-create with Telegram params", async () => {
-    const message = new Command().exitOverride();
-    registerMessageThreadCommands(message, createHelpers(runMessageAction));
-
-    await message.parseAsync(
-      [
-        "thread",
-        "create",
-        "--channel",
-        " Telegram ",
-        "-t",
-        "-1001234567890",
-        "--thread-name",
-        "Build Updates",
-        "-m",
-        "hello",
-      ],
-      { from: "user" },
-    );
-
-    expect(runMessageAction).toHaveBeenCalledWith(
-      "topic-create",
-      expect.objectContaining({
-        channel: " Telegram ",
-        target: "-1001234567890",
-        name: "Build Updates",
-        message: "hello",
-      }),
-    );
-    const telegramCall = runMessageAction.mock.calls.at(0);
-    expect(telegramCall?.[1]).not.toHaveProperty("threadName");
-  });
-
-  it("keeps non-Telegram thread create on thread-create params", async () => {
-    const message = new Command().exitOverride();
-    registerMessageThreadCommands(message, createHelpers(runMessageAction));
-
-    await message.parseAsync(
-      [
-        "thread",
-        "create",
-        "--channel",
-        "discord",
-        "-t",
-        "channel:123",
-        "--thread-name",
-        "Build Updates",
-        "-m",
-        "hello",
-      ],
-      { from: "user" },
-    );
-
-    expect(runMessageAction).toHaveBeenCalledWith(
-      "thread-create",
-      expect.objectContaining({
-        channel: "discord",
-        target: "channel:123",
-        threadName: "Build Updates",
-        message: "hello",
-      }),
-    );
-    const discordCall = runMessageAction.mock.calls.at(0);
-    expect(discordCall?.[1]).not.toHaveProperty("name");
-  });
+  it.each([
+    [" topic-chat ", "room-1", "topic-create", true],
+    [undefined, "topic-chat:room-1", "topic-create", false],
+    ["plain-chat", "topic-chat:room-1", "thread-create", false],
+    [undefined, "plain-chat:room-1", "thread-create", false],
+    ["topic-chat", "plain-chat:room-1", "topic-create", false],
+    ["plain-chat", "channel:123", "thread-create", true],
+  ])(
+    "routes channel %s and target %s to %s (message: %s)",
+    async (channel, target, action, withMessage) => {
+      await createMessageCliProgram("topic-chat|plain-chat").parseAsync(
+        [
+          "message",
+          "thread",
+          "create",
+          ...(channel ? ["--channel", channel] : []),
+          withMessage ? "-t" : "--target",
+          target,
+          "--thread-name",
+          "Build Updates",
+          ...(withMessage ? ["-m", "hello"] : []),
+        ],
+        { from: "user" },
+      );
+      const call = messageCliMocks.command.mock.calls[0]?.[0];
+      const remapped = action === "topic-create";
+      expect(call).toMatchObject({
+        action,
+        target,
+        [remapped ? "name" : "threadName"]: "Build Updates",
+      });
+      expect(call?.channel).toBe(channel);
+      expect(call).not.toHaveProperty(remapped ? "threadName" : "name");
+      if (withMessage) {
+        expect(call?.message).toBe("hello");
+      }
+    },
+  );
 });

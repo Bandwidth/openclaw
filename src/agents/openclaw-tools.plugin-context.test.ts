@@ -1,304 +1,119 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AnyAgentTool } from "./tools/common.js";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { resolveMemoryAudienceFromEntry } from "../plugins/memory-audience.js";
+import { fakeSessionOwner } from "../plugins/memory-audience.test-support.js";
+import {
+  resolveOpenClawPluginToolInputs,
+  type OpenClawPluginToolOptions,
+} from "./openclaw-tools.plugin-context.js";
 
-const { resolvePluginToolsMock } = vi.hoisted(() => ({
-  resolvePluginToolsMock: vi.fn((params?: unknown) => {
-    void params;
-    return [];
-  }),
-}));
+vi.mock("../config/sessions/session-delivery-generation.js", async () => {
+  const { fakeSessionGenerationModule } =
+    await import("../plugins/memory-audience.test-support.js");
+  return fakeSessionGenerationModule;
+});
 
-vi.mock("../plugins/tools.js", () => ({
-  resolvePluginTools: resolvePluginToolsMock,
-  copyPluginToolMeta: vi.fn(),
-  getPluginToolMeta: vi.fn(() => undefined),
-}));
+function resolve(options: OpenClawPluginToolOptions) {
+  return resolveOpenClawPluginToolInputs({
+    options: { config: {}, ...options },
+    resolvedConfig: options.config,
+  }).context;
+}
 
-let createOpenClawTools: typeof import("./openclaw-tools.js").createOpenClawTools;
-let createOpenClawCodingTools: typeof import("./pi-tools.js").createOpenClawCodingTools;
-
-describe("createOpenClawTools plugin context", () => {
-  beforeEach(async () => {
-    resolvePluginToolsMock.mockClear();
-    vi.resetModules();
-    ({ createOpenClawTools } = await import("./openclaw-tools.js"));
-    ({ createOpenClawCodingTools } = await import("./pi-tools.js"));
+it("forwards one host-minted memory audience and its currency assertion", async () => {
+  const sessionId = randomUUID();
+  const sessionKey = "agent:main:direct:owner";
+  const entry = { sessionId, updatedAt: 1, chatType: "direct" as const };
+  fakeSessionOwner.rows.set(sessionKey, entry);
+  onTestFinished(() => {
+    fakeSessionOwner.rows.delete(sessionKey);
   });
-
-  it("forwards trusted requester sender identity to plugin tool context", () => {
-    createOpenClawTools({
-      config: {} as never,
-      requesterSenderId: "trusted-sender",
+  const resolution = await resolveMemoryAudienceFromEntry(
+    {
+      agentId: "main",
+      sessionKey,
+      sessionId,
       senderIsOwner: true,
+      storePath: "/tmp/openclaw-tools/main.sqlite",
+    },
+    entry,
+  );
+  const memoryAudience = resolution.status === "granted" ? resolution.audience : undefined;
+  if (resolution.status === "granted") {
+    onTestFinished(resolution.release);
+  }
+  expect(memoryAudience).toBeDefined();
+  const result = resolve({ memoryAudience, agentSessionKey: sessionKey });
+
+  expect(result.memoryAudience).toBe(memoryAudience);
+  result.assertMemoryAudienceCurrent!();
+  expect(() => resolve({ memoryAudience, agentSessionKey: "agent:main:other" })).toThrow(
+    "memory audience is bound to a different session",
+  );
+
+  fakeSessionOwner.rows.set(sessionKey, { ...entry, lifecycleRevision: randomUUID() });
+  expect(() => result.assertMemoryAudienceCurrent!()).toThrow(
+    "memory audience is no longer current",
+  );
+});
+
+it.each([
+  [" local ", " model ", "local", "model", "local/model"],
+  ["openrouter", "openrouter/auto", "openrouter", "openrouter/auto", "openrouter/auto"],
+])(
+  "normalizes active model metadata for %s/%s",
+  (modelProvider, inputId, provider, modelId, modelRef) => {
+    expect(resolve({ modelProvider, modelId: inputId }).activeModel).toStrictEqual({
+      provider,
+      modelId,
+      modelRef,
     });
+  },
+);
 
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        context: expect.objectContaining({
-          requesterSenderId: "trusted-sender",
-          senderIsOwner: true,
-        }),
-      }),
-    );
+it("uses requester agent override for synthetic embedded session keys", () => {
+  const recallWorkspace = path.join(process.cwd(), "tmp-recall-workspace");
+  const config = {
+    agents: {
+      defaults: { workspace: path.join(process.cwd(), "tmp-default-workspace") },
+      entries: { main: {}, recall: { workspace: recallWorkspace } },
+    },
+  } as never;
+  const result = resolve({
+    config,
+    agentSessionKey: "explicit:user-session:active-memory:abc123",
+    requesterAgentIdOverride: "recall",
   });
 
-  it("forwards ephemeral sessionId to plugin tool context", () => {
-    createOpenClawTools({
-      config: {} as never,
-      agentSessionKey: "agent:main:telegram:direct:12345",
-      sessionId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    });
+  expect(result).toMatchObject({ agentId: "recall", workspaceDir: recallWorkspace });
+});
 
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        context: expect.objectContaining({
-          sessionKey: "agent:main:telegram:direct:12345",
-          sessionId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-        }),
-      }),
-    );
+it("keeps the routable conversation target ahead of the native channel id", () => {
+  const result = resolve({
+    agentChannel: "slack",
+    currentMessagingTarget: "user:U123",
+    currentChannelId: "D123",
   });
 
-  it("infers the default agent workspace for plugin tools when workspaceDir is omitted", () => {
-    const workspaceDir = path.join(process.cwd(), "tmp-main-workspace");
-    createOpenClawTools({
-      config: {
-        agents: {
-          defaults: { workspace: workspaceDir },
-          list: [{ id: "main", default: true }],
-        },
-      } as never,
-      agentSessionKey: "main",
-    });
+  expect(result.deliveryContext?.to).toBe("user:U123");
+});
 
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        context: expect.objectContaining({
-          agentId: "main",
-          workspaceDir,
-        }),
-      }),
-    );
-  });
+it.each([
+  { approvalReviewerDeviceIds: ["device-reviewer"] },
+  { approvalReviewerDeviceId: "device-reviewer" },
+])("carries host-selected approval reviewers into plugin tools: %j", (options) => {
+  expect(resolve(options).approvalReviewerDeviceIds).toEqual(["device-reviewer"]);
+});
 
-  it("infers the session agent workspace for plugin tools when workspaceDir is omitted", () => {
-    const supportWorkspace = path.join(process.cwd(), "tmp-support-workspace");
-    createOpenClawTools({
-      config: {
-        agents: {
-          defaults: { workspace: path.join(process.cwd(), "tmp-default-workspace") },
-          list: [
-            { id: "main", default: true },
-            { id: "support", workspace: supportWorkspace },
-          ],
-        },
-      } as never,
-      agentSessionKey: "agent:support:main",
-    });
-
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        context: expect.objectContaining({
-          agentId: "support",
-          workspaceDir: supportWorkspace,
-        }),
-      }),
-    );
-  });
-
-  it("forwards browser session wiring to plugin tool context", () => {
-    createOpenClawTools({
-      config: {} as never,
-      sandboxBrowserBridgeUrl: "http://127.0.0.1:9999",
-      allowHostBrowserControl: true,
-    });
-
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        context: expect.objectContaining({
-          browser: {
-            sandboxBridgeUrl: "http://127.0.0.1:9999",
-            allowHostControl: true,
-          },
-        }),
-      }),
-    );
-  });
-
-  it("forwards gateway subagent binding for plugin tools", () => {
-    createOpenClawTools({
-      config: {} as never,
-      allowGatewaySubagentBinding: true,
-    });
-
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        allowGatewaySubagentBinding: true,
-      }),
-    );
-  });
-
-  it("forwards gateway subagent binding through coding tools", () => {
-    createOpenClawCodingTools({
-      config: {} as never,
-      allowGatewaySubagentBinding: true,
-    });
-
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        allowGatewaySubagentBinding: true,
-      }),
-    );
-  });
-
-  it("forwards ambient deliveryContext to plugin tool context", () => {
-    createOpenClawTools({
-      config: {} as never,
-      agentChannel: "slack",
-      agentTo: "channel:C123",
-      agentAccountId: "work",
-      agentThreadId: "1710000000.000100",
-    });
-
-    expect(resolvePluginToolsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        context: expect.objectContaining({
-          deliveryContext: {
-            channel: "slack",
-            to: "channel:C123",
-            accountId: "work",
-            threadId: "1710000000.000100",
-          },
-        }),
-      }),
-    );
-  });
-
-  it("does not inject ambient thread defaults into plugin tools", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const sharedTool: AnyAgentTool = {
-      name: "plugin-thread-default",
-      label: "plugin-thread-default",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          threadId: { type: "string" },
-        },
-      },
-      execute: executeMock,
-    };
-    resolvePluginToolsMock.mockImplementation(() => [sharedTool] as never);
-
-    const first = createOpenClawTools({
-      config: {} as never,
-      agentThreadId: "111.222",
-    }).find((tool) => tool.name === "plugin-thread-default");
-    const second = createOpenClawTools({
-      config: {} as never,
-      agentThreadId: "333.444",
-    }).find((tool) => tool.name === "plugin-thread-default");
-
-    expect(first).toBeDefined();
-    expect(second).toBeDefined();
-    expect(first).toBe(sharedTool);
-    expect(second).toBe(sharedTool);
-
-    await first?.execute("call-1", {});
-    await second?.execute("call-2", {});
-
-    expect(executeMock).toHaveBeenNthCalledWith(1, "call-1", {});
-    expect(executeMock).toHaveBeenNthCalledWith(2, "call-2", {});
-  });
-
-  it("does not inject messageThreadId defaults for missing params objects", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const tool: AnyAgentTool = {
-      name: "plugin-message-thread-default",
-      label: "plugin-message-thread-default",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          messageThreadId: { type: "number" },
-        },
-      },
-      execute: executeMock,
-    };
-    resolvePluginToolsMock.mockReturnValue([tool] as never);
-
-    const wrapped = createOpenClawTools({
-      config: {} as never,
-      agentThreadId: "77",
-    }).find((candidate) => candidate.name === tool.name);
-
-    await wrapped?.execute("call-1", undefined);
-
-    expect(executeMock).toHaveBeenCalledWith("call-1", undefined);
-  });
-
-  it("does not infer string thread ids for tools that declare thread parameters", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const tool: AnyAgentTool = {
-      name: "plugin-string-thread-default",
-      label: "plugin-string-thread-default",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          threadId: { type: "string" },
-        },
-      },
-      execute: executeMock,
-    };
-    resolvePluginToolsMock.mockReturnValue([tool] as never);
-
-    const wrapped = createOpenClawTools({
-      config: {} as never,
-      agentThreadId: "77",
-    }).find((candidate) => candidate.name === tool.name);
-
-    await wrapped?.execute("call-1", {});
-
-    expect(executeMock).toHaveBeenCalledWith("call-1", {});
-  });
-
-  it("preserves explicit thread params when ambient defaults exist", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const tool: AnyAgentTool = {
-      name: "plugin-thread-override",
-      label: "plugin-thread-override",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          threadId: { type: "string" },
-        },
-      },
-      execute: executeMock,
-    };
-    resolvePluginToolsMock.mockReturnValue([tool] as never);
-
-    const wrapped = createOpenClawTools({
-      config: {} as never,
-      agentThreadId: "111.222",
-    }).find((candidate) => candidate.name === tool.name);
-
-    await wrapped?.execute("call-1", { threadId: "explicit" });
-
-    expect(executeMock).toHaveBeenCalledWith("call-1", { threadId: "explicit" });
+it("forwards the run id and host-stamped input provenance to plugin tools", () => {
+  const inputProvenance = {
+    kind: "internal_system" as const,
+    sourceTool: "exec",
+    runId: "owner-run",
+  };
+  expect(resolve({ runId: "wake-run", inputProvenance })).toMatchObject({
+    runId: "wake-run",
+    inputProvenance,
   });
 });

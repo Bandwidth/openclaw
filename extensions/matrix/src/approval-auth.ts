@@ -1,24 +1,18 @@
-import {
-  createResolvedApproverActionAuthAdapter,
-  resolveApprovalApprovers,
-} from "openclaw/plugin-sdk/approval-runtime";
-import { resolveMatrixAccount } from "./matrix/accounts.js";
-import { normalizeMatrixUserId } from "./matrix/monitor/allowlist.js";
-import type { CoreConfig } from "./types.js";
+import { createChannelApprovalAuth } from "openclaw/plugin-sdk/approval-auth-runtime";
+import { normalizeMatrixApproverId } from "./approval-ids.js";
+import { resolveDefaultMatrixAccountId, resolveMatrixAccountConfig } from "./matrix/accounts.js";
 
-function normalizeMatrixApproverId(value: string | number): string | undefined {
-  const normalized = normalizeMatrixUserId(String(value));
-  return normalized || undefined;
-}
-
-export const matrixApprovalAuth = createResolvedApproverActionAuthAdapter({
+const matrixApproval = createChannelApprovalAuth({
   channelLabel: "Matrix",
-  resolveApprovers: ({ cfg, accountId }) => {
-    const account = resolveMatrixAccount({ cfg: cfg as CoreConfig, accountId });
-    return resolveApprovalApprovers({
-      allowFrom: account.config.dm?.allowFrom,
-      normalizeApprover: normalizeMatrixApproverId,
+  resolveInputs: ({ cfg, accountId }) => {
+    const account = resolveMatrixAccountConfig({
+      cfg,
+      accountId: accountId ?? resolveDefaultMatrixAccountId(cfg),
     });
+    return { allowFrom: account.dm?.allowFrom };
   },
-  normalizeSenderId: (value) => normalizeMatrixApproverId(value),
+  normalizeApprover: normalizeMatrixApproverId,
 });
+
+export const getMatrixApprovalAuthApprovers = matrixApproval.resolveApprovers;
+export const matrixApprovalAuth = matrixApproval.approvalAuth;

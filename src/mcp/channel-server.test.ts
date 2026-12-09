@@ -1,523 +1,450 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
-import { testState } from "../gateway/test-helpers.mocks.js";
-import {
-  createGatewaySuiteHarness,
-  installGatewayTestHooks,
-  writeSessionStore,
-} from "../gateway/test-helpers.server.js";
-import { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
-import { createOpenClawChannelMcpServer, OpenClawChannelBridge } from "./channel-server.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { OpenClawChannelBridge } from "./channel-bridge.js";
+import { serveOpenClawChannelMcp } from "./channel-server.js";
+import type { SessionMessagePayload } from "./channel-shared.js";
 
-installGatewayTestHooks({ scope: "suite" });
+const transportState = vi.hoisted((): { next?: InMemoryTransport } => ({}));
+// mock-isolation: Channel fixtures read empty config without starting a config owner.
+vi.mock("../config/config.js", () => ({
+  captureRuntimeConfigAsyncReader: () => async () => ({}),
+}));
 
-const ClaudeChannelNotificationSchema = z.object({
-  method: z.literal("notifications/claude/channel"),
-  params: z.object({
-    content: z.string(),
-    meta: z.record(z.string(), z.string()),
+vi.mock("@modelcontextprotocol/server/stdio", () => ({
+  StdioServerTransport: vi.fn(function () {
+    if (!transportState.next) {
+      throw new Error("MCP test transport was not prepared");
+    }
+    return transportState.next;
   }),
-});
+}));
 
-const ClaudePermissionNotificationSchema = z.object({
-  method: z.literal("notifications/claude/channel/permission"),
-  params: z.object({
-    request_id: z.string(),
-    behavior: z.enum(["allow", "deny"]),
-  }),
-});
-
-const cleanupDirs: string[] = [];
-
+const route = { channel: "telegram", to: "-100123", accountId: "acct-1" };
+const inlineImage = {
+  type: "image",
+  source: { type: "base64", media_type: "image/png", data: "abc" },
+};
+const resources: { close: () => Promise<void> }[] = [];
 afterEach(async () => {
-  await Promise.all(
-    cleanupDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
+  await Promise.all(resources.splice(0).map((resource) => resource.close()));
+  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
-async function createSessionStoreFile(): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-mcp-channel-"));
-  cleanupDirs.push(dir);
-  const storePath = path.join(dir, "sessions.json");
-  testState.sessionStorePath = storePath;
-  return storePath;
+function createBridge() {
+  const bridge = new OpenClawChannelBridge({}, { claudeChannelMode: "off", verbose: false });
+  resources.push(bridge);
+  return bridge;
 }
 
-async function seedSession(params: {
-  storePath: string;
-  sessionKey: string;
-  sessionId: string;
-  route: {
-    channel: string;
-    to: string;
-    accountId?: string;
-    threadId?: string | number;
-  };
-  entryOverrides?: Record<string, unknown>;
-  transcriptMessages: Array<{ id: string; message: Record<string, unknown> }>;
-}) {
-  const transcriptPath = path.join(path.dirname(params.storePath), `${params.sessionId}.jsonl`);
-  await writeSessionStore({
-    entries: {
-      [params.sessionKey.split(":").at(-1) ?? "main"]: {
-        sessionId: params.sessionId,
-        sessionFile: transcriptPath,
-        updatedAt: Date.now(),
-        lastChannel: params.route.channel,
-        lastTo: params.route.to,
-        lastAccountId: params.route.accountId,
-        lastThreadId: params.route.threadId,
-        ...params.entryOverrides,
-      },
-    },
-    storePath: params.storePath,
-  });
-  await fs.writeFile(
-    transcriptPath,
-    [
-      JSON.stringify({ type: "session", version: 1, id: params.sessionId }),
-      ...params.transcriptMessages.map((entry) => JSON.stringify(entry)),
-    ].join("\n"),
-    "utf-8",
-  );
-  return transcriptPath;
+function receiveMessage(bridge: OpenClawChannelBridge, payload: SessionMessagePayload) {
+  return (
+    bridge as unknown as {
+      handleSessionMessageEvent: (payload: SessionMessagePayload) => Promise<void>;
+    }
+  ).handleSessionMessageEvent(payload);
 }
 
-async function connectMcp(params: {
-  gatewayUrl: string;
-  gatewayToken: string;
-  claudeChannelMode?: "auto" | "on" | "off";
-}) {
-  const serverHarness = await createOpenClawChannelMcpServer({
-    gatewayUrl: params.gatewayUrl,
-    gatewayToken: params.gatewayToken,
-    claudeChannelMode: params.claudeChannelMode ?? "auto",
+function call(client: Client, name: string, args: Record<string, unknown> = {}) {
+  return client.callTool({ name, arguments: args });
+}
+
+function gatewayResponses(responses: Record<string, unknown>) {
+  return vi.fn(async (method: string) => {
+    if (!(method in responses)) {
+      throw new Error(`unexpected gateway method ${method}`);
+    }
+    return responses[method];
   });
-  const client = new Client({ name: "mcp-test-client", version: "1.0.0" });
+}
+
+const channelParams = z.object({ content: z.string(), meta: z.record(z.string(), z.string()) });
+
+const permissionParams = z.object({
+  request_id: z.string(),
+  behavior: z.enum(["allow", "deny"]),
+});
+
+function notifications<T>(client: Client, method: string, params: z.ZodType<T>) {
+  const received: T[] = [];
+  client.setNotificationHandler(method, { params }, (value) => {
+    received.push(value);
+  });
+  return received;
+}
+
+async function connectMcpWithoutGateway(claudeChannelMode: "on" | "off" = "off") {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await serverHarness.server.connect(serverTransport);
+  transportState.next = serverTransport;
+  const started = createDeferredCore<OpenClawChannelBridge>();
+  const startSpy = vi
+    .spyOn(OpenClawChannelBridge.prototype, "start")
+    .mockImplementation(async function (this: OpenClawChannelBridge) {
+      started.resolve(this);
+    });
+  const serving = serveOpenClawChannelMcp({
+    claudeChannelMode,
+    verbose: false,
+  });
+  void serving.catch(started.reject);
+  const bridge = await started.promise;
+  startSpy.mockRestore();
+  const client = new Client({ name: "mcp-test-client", version: "1.0.0" });
   await client.connect(clientTransport);
-  await serverHarness.start();
-  return {
+  const mcp = {
     client,
-    bridge: serverHarness.bridge,
+    bridge,
+    receive: receiveMessage.bind(null, bridge),
+    call: call.bind(null, client),
     close: async () => {
       await client.close();
-      await serverHarness.close();
+      await serverTransport.close();
+      await serving;
     },
   };
+  resources.push(mcp);
+  return mcp;
+}
+
+function userMessage(
+  text: unknown,
+  overrides: Partial<SessionMessagePayload> = {},
+): SessionMessagePayload {
+  return {
+    sessionKey: "agent:main:main",
+    senderIsOwner: true,
+    lastChannel: "imessage",
+    lastTo: "+15551234567",
+    message: { role: "user", content: text, timestamp: Date.now() },
+    ...overrides,
+  };
+}
+
+function attachReadyGateway(
+  bridge: OpenClawChannelBridge,
+  gatewayRequest: ReturnType<typeof vi.fn>,
+) {
+  const bridgeInternals = bridge as unknown as {
+    gateway: { request: typeof gatewayRequest; stopAndWait: () => Promise<void> };
+  };
+  bridgeInternals.gateway = {
+    request: gatewayRequest,
+    stopAndWait: async () => {},
+  };
+  vi.spyOn(bridge, "waitUntilReady").mockResolvedValue();
+}
+
+async function flushMcpNotifications() {
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 describe("openclaw channel mcp server", () => {
-  test("lists conversations, reads messages, and waits for events", async () => {
-    const storePath = await createSessionStoreFile();
-    const sessionKey = "agent:main:main";
-    await seedSession({
-      storePath,
-      sessionKey,
-      sessionId: "sess-main",
-      route: {
-        channel: "telegram",
-        to: "-100123",
-        accountId: "acct-1",
-        threadId: 42,
+  test("returns conversation and message payloads in primary MCP content", async () => {
+    const sessionKey = "agent:main:telegram:direct:1";
+    const mcp = await connectMcpWithoutGateway();
+    const delivery = { channel: "telegram", to: "123", accountId: "one", threadId: "topic" };
+    const fallback = { to: "+15551230000", accountId: "two", threadId: 42 };
+    const transcript = [
+      { id: "msg-1", role: "assistant", content: "transcript" },
+      {
+        __openclaw: { id: "attachment" },
+        role: "assistant",
+        content: [{ type: "text", text: "attached image" }, inlineImage],
       },
-      transcriptMessages: [
-        {
-          id: "msg-1",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "hello from transcript" }],
-            timestamp: Date.now(),
-          },
+    ];
+    const gatewayRequest = gatewayResponses({
+      "sessions.list": {
+        sessions: [
+          { key: sessionKey, deliveryContext: delivery, lastMessagePreview: "hello" },
+          { key: "agent:main:main", channel: "imessage", deliveryContext: fallback },
+        ],
+      },
+      "sessions.get": { messages: transcript },
+    });
+    attachReadyGateway(mcp.bridge, gatewayRequest);
+
+    const conversations = (await mcp.call("conversations_list", {})) as {
+      content?: Array<{ type: string; text?: string }>;
+      structuredContent?: { conversations: unknown[] };
+    };
+    expect(conversations.content?.[0]?.text).toContain(`"sessionKey": "${sessionKey}"`);
+    expect(conversations.content?.[0]?.text).toContain(`"lastMessagePreview": "hello"`);
+    expect(conversations.structuredContent?.conversations).toMatchObject([
+      { sessionKey, ...delivery },
+      { sessionKey: "agent:main:main", channel: "imessage", ...fallback },
+    ]);
+
+    const messages = (await mcp.call("messages_read", { session_key: sessionKey })) as {
+      content?: Array<{ type: string; text?: string }>;
+    };
+    expect(messages.content?.[0]?.text).toContain(`"id": "msg-1"`);
+    expect(messages.content?.[0]?.text).toContain("transcript");
+    expect(messages).toHaveProperty("structuredContent.messages", transcript);
+  });
+
+  test.each([
+    { content: "text-only transcript content", attachments: [] },
+    {
+      content: [{ type: "text", text: "attached image" }, inlineImage],
+      attachments: [inlineImage],
+    },
+  ])(
+    "fetches canonical media and $attachments without scanning recent history",
+    async ({ content, attachments }) => {
+      const mcp = await connectMcpWithoutGateway();
+      const media = {
+        url: "media://inbound/photo.png",
+        contentType: "image/png",
+        kind: "image",
+        fileName: "photo.png",
+        sizeBytes: 123,
+      };
+      const gatewayRequest = gatewayResponses({
+        "chat.message.get": {
+          ok: true,
+          message: { id: "media-1", role: "user", content, __openclaw: { media: [media] } },
         },
-        {
-          id: "msg-attachment",
-          message: {
-            role: "assistant",
-            content: [
-              { type: "text", text: "attached image" },
-              {
-                type: "image",
-                source: {
-                  type: "base64",
-                  media_type: "image/png",
-                  data: "abc",
-                },
-              },
-            ],
-            timestamp: Date.now() + 1,
-          },
-        },
-      ],
+      });
+      attachReadyGateway(mcp.bridge, gatewayRequest);
+
+      const result = await mcp.call("attachments_fetch", {
+        session_key: "agent:main:main",
+        message_id: "media-1",
+      });
+
+      expect(result.structuredContent).toHaveProperty("attachments", [
+        ...attachments,
+        { type: "openclaw_media", media: { ...media, transcribed: false } },
+      ]);
+      expect(gatewayRequest).toHaveBeenCalledWith("chat.message.get", {
+        sessionKey: "agent:main:main",
+        messageId: "media-1",
+      });
+      expect(gatewayRequest).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test("emits Claude channel and permission notifications", async () => {
+    const sessionKey = "agent:main:main";
+    const mcp = await connectMcpWithoutGateway("on");
+    const channels = notifications(mcp.client, "notifications/claude/channel", channelParams);
+    const permissions = notifications(
+      mcp.client,
+      "notifications/claude/channel/permission",
+      permissionParams,
+    );
+
+    await mcp.receive(
+      userMessage([{ type: "text", text: "hello Claude" }], { messageId: "msg-user-1" }),
+    );
+
+    await flushMcpNotifications();
+    const meta = { session_key: sessionKey, channel: "imessage", to: "+15551234567" };
+    expect(channels).toMatchObject([
+      {
+        content: "hello Claude",
+        meta: { ...meta, message_id: "msg-user-1" },
+      },
+    ]);
+
+    await mcp.client.notification({
+      method: "notifications/claude/channel/permission_request",
+      params: {
+        request_id: "abcde",
+        tool_name: "Bash",
+        description: "run npm test",
+        input_preview: '{"cmd":"npm test"}',
+      },
     });
 
-    const harness = await createGatewaySuiteHarness();
-    let mcp: Awaited<ReturnType<typeof connectMcp>> | null = null;
-    try {
-      mcp = await connectMcp({
-        gatewayUrl: `ws://127.0.0.1:${harness.port}`,
-        gatewayToken: "test-gateway-token-1234567890",
-      });
+    await mcp.receive(
+      userMessage([{ type: "text", text: "yes abcde" }], { messageId: "msg-user-2" }),
+    );
 
-      const listed = (await mcp.client.callTool({
-        name: "conversations_list",
-        arguments: {},
-      })) as {
-        structuredContent?: { conversations?: Array<Record<string, unknown>> };
-      };
-      expect(listed.structuredContent?.conversations).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
+    await flushMcpNotifications();
+    expect(permissions).toEqual([{ request_id: "abcde", behavior: "allow" }]);
+
+    await mcp.receive(
+      userMessage("plain turn", { messageId: "msg-user-3", senderIsOwner: undefined }),
+    );
+
+    await flushMcpNotifications();
+    expect(channels).toHaveLength(2);
+    expect(channels[1]).toMatchObject({
+      content: "plain turn",
+      meta: { session_key: sessionKey, message_id: "msg-user-3" },
+    });
+  });
+
+  test.each(["get", "send"] as const)(
+    "%s uses the described conversation route",
+    async (action) => {
+      const sessionKey = "agent:main:main";
+      const bridge = createBridge();
+      const preview = "Use `[[reply_to_current]]` literally.";
+      const gatewayRequest = vi.fn(async (method: string, _params: unknown) => {
+        if (method === "sessions.describe") {
+          return {
+            session: {
+              key: sessionKey,
+              deliveryContext: { ...route, threadId: 42 },
+              lastMessagePreview: preview,
+            },
+          };
+        }
+        if (action === "send" && method === "send") {
+          return { ok: true };
+        }
+        throw new Error(`unexpected gateway method ${method}`);
+      });
+      attachReadyGateway(bridge, gatewayRequest);
+      if (action === "get") {
+        expect(await bridge.getConversation(sessionKey)).toMatchObject({
+          sessionKey,
+          ...route,
+          threadId: 42,
+          lastMessagePreview: preview,
+        });
+      } else {
+        await bridge.sendMessage({ sessionKey, text: "reply from mcp" });
+      }
+      const expectedCalls: unknown[][] = [
+        [
+          "sessions.describe",
+          { key: sessionKey, includeDerivedTitles: true, includeLastMessage: true },
+        ],
+      ];
+      if (action === "send") {
+        expectedCalls.push([
+          "send",
+          {
+            ...route,
+            threadId: "42",
             sessionKey,
-            channel: "telegram",
-            to: "-100123",
-            accountId: "acct-1",
-            threadId: 42,
-          }),
-        ]),
-      );
+            message: "reply from mcp",
+            idempotencyKey: expect.any(String),
+          },
+        ]);
+      }
+      expect(gatewayRequest.mock.calls).toEqual(expectedCalls);
+    },
+  );
 
-      const read = (await mcp.client.callTool({
-        name: "messages_read",
-        arguments: { session_key: sessionKey, limit: 5 },
-      })) as {
-        structuredContent?: { messages?: Array<Record<string, unknown>> };
-      };
-      expect(read.structuredContent?.messages?.[0]).toMatchObject({
-        role: "assistant",
-        content: [{ type: "text", text: "hello from transcript" }],
+  test("rejects oversized limits and timeouts at the MCP input boundary", async () => {
+    const mcp = await connectMcpWithoutGateway();
+    attachReadyGateway(
+      mcp.bridge,
+      vi.fn(async () => ({ sessions: [], messages: [] })),
+    );
+    for (const request of [
+      { name: "conversations_list", arguments: { limit: 501 } },
+      { name: "messages_read", arguments: { session_key: "agent:main:main", limit: 201 } },
+      { name: "events_poll", arguments: { limit: 201 } },
+      { name: "events_wait", arguments: { timeout_ms: 3_000_000_000 } },
+    ]) {
+      const result = await mcp.client.callTool(request);
+      expect(result).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("Input validation error") }],
       });
-      expect(read.structuredContent?.messages?.[1]).toMatchObject({
-        __openclaw: {
-          id: "msg-attachment",
-        },
-      });
-
-      const attachments = (await mcp.client.callTool({
-        name: "attachments_fetch",
-        arguments: { session_key: sessionKey, message_id: "msg-attachment" },
-      })) as {
-        structuredContent?: { attachments?: Array<Record<string, unknown>> };
-        isError?: boolean;
-      };
-      expect(attachments.isError).not.toBe(true);
-      expect(attachments.structuredContent?.attachments).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            type: "image",
-          }),
-        ]),
-      );
-
-      const waitPromise = mcp.client.callTool({
-        name: "events_wait",
-        arguments: { session_key: sessionKey, after_cursor: 0, timeout_ms: 5_000 },
-      }) as Promise<{
-        structuredContent?: { event?: Record<string, unknown> };
-      }>;
-
-      emitSessionTranscriptUpdate({
-        sessionFile: path.join(path.dirname(storePath), "sess-main.jsonl"),
-        sessionKey,
-        messageId: "msg-2",
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "inbound live message" }],
-          timestamp: Date.now(),
-        },
-      });
-
-      const waited = await waitPromise;
-      expect(waited.structuredContent?.event).toMatchObject({
-        type: "message",
-        sessionKey,
-        messageId: "msg-2",
-        role: "user",
-        text: "inbound live message",
-      });
-    } finally {
-      await mcp?.close();
-      await harness.close();
     }
   });
 
-  test("sendMessage normalizes route metadata for gateway send", async () => {
-    const bridge = new OpenClawChannelBridge({} as never, {
-      claudeChannelMode: "off",
-      verbose: false,
-    });
-    const gatewayRequest = vi.fn().mockResolvedValue({ ok: true, channel: "telegram" });
-
-    (
-      bridge as unknown as {
-        gateway: { request: typeof gatewayRequest; stopAndWait: () => Promise<void> };
-        readySettled: boolean;
-        resolveReady: () => void;
-      }
-    ).gateway = {
-      request: gatewayRequest,
-      stopAndWait: async () => {},
-    };
-    (
-      bridge as unknown as {
-        readySettled: boolean;
-        resolveReady: () => void;
-      }
-    ).readySettled = true;
-    (
-      bridge as unknown as {
-        resolveReady: () => void;
-      }
-    ).resolveReady();
-
-    vi.spyOn(bridge, "getConversation").mockResolvedValue({
+  test("waits for queued events through the MCP tool", async () => {
+    const mcp = await connectMcpWithoutGateway();
+    await mcp.receive({
       sessionKey: "agent:main:main",
-      channel: "telegram",
-      to: "-100123",
-      accountId: "acct-1",
-      threadId: 42,
+      lastChannel: "telegram",
+      lastTo: "-100123",
+      lastAccountId: "acct-1",
+      lastThreadId: 42,
+      messageId: "msg-2",
+      messageSeq: 1,
+      message: { role: "user", content: [{ type: "text", text: "live message" }] },
     });
 
-    await bridge.sendMessage({
-      sessionKey: "agent:main:main",
-      text: "reply from mcp",
+    const waited = await mcp.call("events_wait", {
+      session_key: "agent:main:main",
+      after_cursor: 0,
+      timeout_ms: 250,
     });
-
-    expect(gatewayRequest).toHaveBeenCalledWith(
-      "send",
+    expect(waited.structuredContent).toHaveProperty(
+      "event",
       expect.objectContaining({
-        to: "-100123",
-        channel: "telegram",
-        accountId: "acct-1",
-        threadId: "42",
+        type: "message",
         sessionKey: "agent:main:main",
-        message: "reply from mcp",
+        messageId: "msg-2",
+        role: "user",
+        text: "live message",
       }),
     );
   });
 
-  test("lists routed sessions that only expose modern channel fields", async () => {
-    const bridge = new OpenClawChannelBridge({} as never, {
-      claudeChannelMode: "off",
-      verbose: false,
+  test("reports cursor gaps and wakes filtered waits as queue eviction occurs", async () => {
+    const mcp = await connectMcpWithoutGateway();
+    const pendingFilteredWait = mcp.call("events_wait", {
+      after_cursor: 0,
+      session_key: "filtered",
+      timeout_ms: 300_000,
     });
-    const gatewayRequest = vi.fn().mockResolvedValue({
-      sessions: [
-        {
-          key: "agent:main:channel-field",
-          channel: "telegram",
-          deliveryContext: {
-            to: "-100111",
-          },
-        },
-        {
-          key: "agent:main:origin-field",
-          origin: {
-            provider: "imessage",
-            accountId: "imessage-default",
-            threadId: "thread-7",
-          },
-          deliveryContext: {
-            to: "+15551230000",
-          },
-        },
-      ],
-    });
+    await mcp.call("events_poll", { after_cursor: 0, session_key: "filtered" });
+    for (let index = 1; index <= 1_001; index += 1) {
+      await mcp.receive({
+        sessionKey: "agent:main:main",
+        message: { role: "user", content: `event ${index}` },
+      });
+    }
 
-    (
-      bridge as unknown as {
-        gateway: { request: typeof gatewayRequest; stopAndWait: () => Promise<void> };
-        readySettled: boolean;
-        resolveReady: () => void;
-      }
-    ).gateway = {
-      request: gatewayRequest,
-      stopAndWait: async () => {},
-    };
-    (
-      bridge as unknown as {
-        readySettled: boolean;
-        resolveReady: () => void;
-      }
-    ).readySettled = true;
-    (
-      bridge as unknown as {
-        resolveReady: () => void;
-      }
-    ).resolveReady();
-
-    await expect(bridge.listConversations()).resolves.toEqual([
-      expect.objectContaining({
-        sessionKey: "agent:main:channel-field",
-        channel: "telegram",
-        to: "-100111",
-      }),
-      expect.objectContaining({
-        sessionKey: "agent:main:origin-field",
-        channel: "imessage",
-        to: "+15551230000",
-        accountId: "imessage-default",
-        threadId: "thread-7",
+    const filteredWait = await Promise.race([
+      pendingFilteredWait,
+      new Promise<undefined>((resolve) => {
+        setImmediate(() => resolve(undefined));
       }),
     ]);
+    expect(filteredWait?.structuredContent).toEqual({
+      event: null,
+      gap: { requested_after_cursor: 0, oldest_available_cursor: 2 },
+    });
+
+    const polled = await mcp.call("events_poll", { after_cursor: 0, limit: 1 });
+    expect(polled.structuredContent).toMatchObject({
+      gap: { requested_after_cursor: 0, oldest_available_cursor: 2 },
+      next_cursor: 2,
+    });
+
+    const filteredPoll = await mcp.call("events_poll", {
+      after_cursor: 0,
+      session_key: "filtered",
+    });
+    expect(filteredPoll.structuredContent).toEqual({
+      events: [],
+      gap: { requested_after_cursor: 0, oldest_available_cursor: 2 },
+      next_cursor: 1,
+    });
+
+    const waited = await mcp.call("events_wait", { after_cursor: 0, timeout_ms: 250 });
+    expect(waited.structuredContent).toMatchObject({
+      gap: { requested_after_cursor: 0, oldest_available_cursor: 2 },
+      event: { cursor: 2 },
+    });
   });
 
-  test("swallows notification send errors after channel replies are matched", async () => {
-    const bridge = new OpenClawChannelBridge({} as never, {
-      claudeChannelMode: "on",
-      verbose: false,
-    });
+  test("cancels an events_wait bridge waiter through the MCP request signal", async () => {
+    vi.useFakeTimers();
+    const mcp = await connectMcpWithoutGateway();
+    const timerBaseline = vi.getTimerCount();
+    const controller = new AbortController();
+    const waiting = mcp.client.callTool(
+      { name: "events_wait", arguments: { after_cursor: 0, timeout_ms: 300_000 } },
+      { signal: controller.signal },
+    );
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(timerBaseline));
 
-    (
-      bridge as unknown as {
-        pendingClaudePermissions: Map<string, Record<string, unknown>>;
-        server: { server: { notification: ReturnType<typeof vi.fn> } };
-      }
-    ).pendingClaudePermissions.set("abcde", {
-      toolName: "Bash",
-      description: "run npm test",
-      inputPreview: '{"cmd":"npm test"}',
-    });
-    (
-      bridge as unknown as {
-        server: { server: { notification: ReturnType<typeof vi.fn> } };
-      }
-    ).server = {
-      server: {
-        notification: vi.fn().mockRejectedValue(new Error("Not connected")),
-      },
-    };
-
-    await expect(
-      (
-        bridge as unknown as {
-          handleSessionMessageEvent: (payload: Record<string, unknown>) => Promise<void>;
-        }
-      ).handleSessionMessageEvent({
-        sessionKey: "agent:main:main",
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "yes abcde" }],
-        },
-      }),
-    ).resolves.toBeUndefined();
-  });
-
-  test("emits Claude channel and permission notifications", async () => {
-    const storePath = await createSessionStoreFile();
-    const sessionKey = "agent:main:main";
-    await seedSession({
-      storePath,
-      sessionKey,
-      sessionId: "sess-claude",
-      route: {
-        channel: "imessage",
-        to: "+15551234567",
-      },
-      transcriptMessages: [],
-    });
-
-    const harness = await createGatewaySuiteHarness();
-    let mcp: Awaited<ReturnType<typeof connectMcp>> | null = null;
-    try {
-      const channelNotifications: Array<{ content: string; meta: Record<string, string> }> = [];
-      const permissionNotifications: Array<{ request_id: string; behavior: "allow" | "deny" }> = [];
-
-      mcp = await connectMcp({
-        gatewayUrl: `ws://127.0.0.1:${harness.port}`,
-        gatewayToken: "test-gateway-token-1234567890",
-        claudeChannelMode: "on",
-      });
-      mcp.client.setNotificationHandler(ClaudeChannelNotificationSchema, ({ params }) => {
-        channelNotifications.push(params);
-      });
-      mcp.client.setNotificationHandler(ClaudePermissionNotificationSchema, ({ params }) => {
-        permissionNotifications.push(params);
-      });
-
-      emitSessionTranscriptUpdate({
-        sessionFile: path.join(path.dirname(storePath), "sess-claude.jsonl"),
-        sessionKey,
-        messageId: "msg-user-1",
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "hello Claude" }],
-          timestamp: Date.now(),
-        },
-      });
-
-      await vi.waitFor(() => {
-        expect(channelNotifications).toHaveLength(1);
-      });
-      expect(channelNotifications[0]).toMatchObject({
-        content: "hello Claude",
-        meta: expect.objectContaining({
-          session_key: sessionKey,
-          channel: "imessage",
-          to: "+15551234567",
-          message_id: "msg-user-1",
-        }),
-      });
-
-      await mcp.client.notification({
-        method: "notifications/claude/channel/permission_request",
-        params: {
-          request_id: "abcde",
-          tool_name: "Bash",
-          description: "run npm test",
-          input_preview: '{"cmd":"npm test"}',
-        },
-      });
-
-      emitSessionTranscriptUpdate({
-        sessionFile: path.join(path.dirname(storePath), "sess-claude.jsonl"),
-        sessionKey,
-        messageId: "msg-user-2",
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "yes abcde" }],
-          timestamp: Date.now(),
-        },
-      });
-
-      await vi.waitFor(() => {
-        expect(permissionNotifications).toHaveLength(1);
-      });
-      expect(permissionNotifications[0]).toEqual({
-        request_id: "abcde",
-        behavior: "allow",
-      });
-
-      emitSessionTranscriptUpdate({
-        sessionFile: path.join(path.dirname(storePath), "sess-claude.jsonl"),
-        sessionKey,
-        messageId: "msg-user-3",
-        message: {
-          role: "user",
-          content: "plain string user turn",
-          timestamp: Date.now(),
-        },
-      });
-
-      await vi.waitFor(() => {
-        expect(channelNotifications).toHaveLength(2);
-      });
-      expect(channelNotifications[1]).toMatchObject({
-        content: "plain string user turn",
-        meta: expect.objectContaining({
-          session_key: sessionKey,
-          message_id: "msg-user-3",
-        }),
-      });
-    } finally {
-      await mcp?.close();
-      await harness.close();
-    }
+    controller.abort("client cancelled");
+    await expect(waiting).rejects.toThrow();
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(timerBaseline));
   });
 });

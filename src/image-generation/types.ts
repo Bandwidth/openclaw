@@ -1,36 +1,30 @@
-import type { AuthProfileStore } from "../agents/auth-profiles.js";
-import type { OpenClawConfig } from "../config/config.js";
-
-export type GeneratedImageAsset = {
-  buffer: Buffer;
-  mimeType: string;
-  fileName?: string;
-  revisedPrompt?: string;
-  metadata?: Record<string, unknown>;
-};
+import type { MediaNormalizationEntry } from "../../packages/media-generation-core/src/normalization.js";
+import type { GeneratedImageAsset } from "./asset-types.js";
 
 export type ImageGenerationResolution = "1K" | "2K" | "4K";
 
-export type ImageGenerationSourceImage = {
-  buffer: Buffer;
-  mimeType: string;
-  fileName?: string;
-  metadata?: Record<string, unknown>;
+export type ImageGenerationQuality = "low" | "medium" | "high" | "xhigh" | "max" | "auto";
+
+export type ImageGenerationOutputFormat = "png" | "jpeg" | "webp";
+
+export type ImageGenerationBackground = "transparent" | "opaque" | "auto";
+
+export type ImageGenerationOpenAIBackground = ImageGenerationBackground;
+
+export type ImageGenerationOpenAIOptions = {
+  background?: ImageGenerationOpenAIBackground;
+  moderation?: "low" | "auto";
+  outputCompression?: number;
+  user?: string;
 };
 
-export type ImageGenerationRequest = {
-  provider: string;
-  model: string;
-  prompt: string;
-  cfg: OpenClawConfig;
-  agentDir?: string;
-  authStore?: AuthProfileStore;
-  timeoutMs?: number;
-  count?: number;
-  size?: string;
-  aspectRatio?: string;
-  resolution?: ImageGenerationResolution;
-  inputImages?: ImageGenerationSourceImage[];
+export type ImageGenerationProviderOptions = Record<string, unknown> & {
+  openai?: ImageGenerationOpenAIOptions;
+};
+
+export type ImageGenerationIgnoredOverride = {
+  key: "size" | "aspectRatio" | "resolution" | "quality" | "outputFormat" | "background";
+  value: string;
 };
 
 export type ImageGenerationResult = {
@@ -39,36 +33,41 @@ export type ImageGenerationResult = {
   metadata?: Record<string, unknown>;
 };
 
-export type ImageGenerationModeCapabilities = {
+type ImageGenerationModeCapabilities = {
   maxCount?: number;
   supportsSize?: boolean;
   supportsAspectRatio?: boolean;
   supportsResolution?: boolean;
 };
 
-export type ImageGenerationEditCapabilities = ImageGenerationModeCapabilities & {
-  enabled: boolean;
-  maxInputImages?: number;
-};
-
-export type ImageGenerationGeometryCapabilities = {
-  sizes?: string[];
-  aspectRatios?: string[];
-  resolutions?: ImageGenerationResolution[];
+export type ImageGenerationNormalization = {
+  size?: MediaNormalizationEntry<string>;
+  aspectRatio?: MediaNormalizationEntry<string>;
+  resolution?: MediaNormalizationEntry<ImageGenerationResolution>;
 };
 
 export type ImageGenerationProviderCapabilities = {
   generate: ImageGenerationModeCapabilities;
-  edit: ImageGenerationEditCapabilities;
-  geometry?: ImageGenerationGeometryCapabilities;
-};
-
-export type ImageGenerationProvider = {
-  id: string;
-  aliases?: string[];
-  label?: string;
-  defaultModel?: string;
-  models?: string[];
-  capabilities: ImageGenerationProviderCapabilities;
-  generateImage: (req: ImageGenerationRequest) => Promise<ImageGenerationResult>;
+  edit: ImageGenerationModeCapabilities & {
+    enabled: boolean;
+    maxInputImages?: number;
+    maxInputImagesByModel?: Readonly<Record<string, number>>;
+    maxInputImagesByModelPrefix?: Readonly<Record<string, number>>;
+  };
+  geometry?: {
+    sizes?: string[];
+    sizesByModel?: Record<string, string[]>;
+    aspectRatios?: string[];
+    aspectRatiosByModel?: Record<string, string[]>;
+    resolutions?: ImageGenerationResolution[];
+    resolutionsByModel?: Record<string, ImageGenerationResolution[]>;
+  };
+  output?: {
+    qualities?: ImageGenerationQuality[];
+    qualitiesByModel?: Record<string, ImageGenerationQuality[]>;
+    formats?: ImageGenerationOutputFormat[];
+    formatsByModel?: Record<string, ImageGenerationOutputFormat[]>;
+    backgrounds?: ImageGenerationBackground[];
+    backgroundsByModel?: Record<string, ImageGenerationBackground[]>;
+  };
 };

@@ -1,35 +1,52 @@
+// Onboard channels e2e tests cover setup wizard adapters, plugin install hooks, and channel picker behavior.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createExitThrowingRuntime, createWizardPrompter } from "../../test/helpers/auth-wizard.js";
 import type { ChannelPluginCatalogEntry } from "../channels/plugins/catalog.js";
+import type { ChannelSetupWizardAdapter } from "../channels/plugins/setup-wizard-types.js";
+import {
+  ensureChannelSetupPluginInstalled,
+  loadChannelSetupPluginRegistrySnapshotForChannel,
+} from "../commands/channel-setup/plugin-install.js";
 import type { OpenClawConfig } from "../config/config.js";
+import { makeCatalogEntry, makeMeta } from "../flows/channel-setup.test-helpers.js";
 import { createEmptyPluginRegistry } from "../plugins/registry.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
 import { createChannelTestPluginBase, createTestRegistry } from "../test-utils/channel-plugins.js";
 import type { WizardPrompter } from "../wizard/prompts.js";
-import {
-  ensureChannelSetupPluginInstalled,
-  loadChannelSetupPluginRegistrySnapshotForChannel,
-  reloadChannelSetupPluginRegistry,
-} from "./channel-setup/plugin-install.js";
-import { getChannelSetupWizardAdapter } from "./channel-setup/registry.js";
-import type { ChannelSetupWizardAdapter } from "./channel-setup/types.js";
-import { setupChannels } from "./onboard-channels.js";
-import { createExitThrowingRuntime, createWizardPrompter } from "./test-wizard-helpers.js";
 
 const catalogMocks = vi.hoisted(() => ({
   listChannelPluginCatalogEntries: vi.fn(),
 }));
 
 const manifestRegistryMocks = vi.hoisted(() => ({
-  loadPluginManifestRegistry: vi.fn(() => ({ plugins: [], diagnostics: [] })),
+  loadPluginManifestRegistryCore: vi.fn(() => ({ plugins: [], diagnostics: [] })),
 }));
 
 function createPrompter(overrides: Partial<WizardPrompter>): WizardPrompter {
-  return createWizardPrompter(
-    {
-      progress: vi.fn(() => ({ update: vi.fn(), stop: vi.fn() })),
-      ...overrides,
-    },
-    { defaultSelect: "__done__" },
+  return createWizardPrompter(overrides, { defaultSelect: "__done__" });
+}
+
+function registerDiscord(
+  setupWizard: ChannelSetupWizardAdapter,
+  config?: Parameters<typeof createChannelTestPluginBase>[0]["config"],
+  chatTypes: ("direct" | "group")[] = ["direct"],
+) {
+  setActivePluginRegistry(
+    createTestRegistry([
+      {
+        pluginId: "discord",
+        source: "test",
+        plugin: {
+          ...createChannelTestPluginBase({
+            id: "discord",
+            label: "Discord",
+            capabilities: { chatTypes },
+            config,
+          }),
+          setupWizard,
+        },
+      },
+    ]),
   );
 }
 
@@ -44,7 +61,10 @@ function createUnexpectedPromptGuards() {
   };
 }
 
-type SetupChannelsOptions = Parameters<typeof setupChannels>[3];
+type SetupChannels = typeof import("../flows/channel-setup.js").setupChannels;
+let setupChannels: SetupChannels;
+
+type SetupChannelsOptions = Parameters<SetupChannels>[3];
 
 function runSetupChannels(
   cfg: OpenClawConfig,
@@ -57,210 +77,21 @@ function runSetupChannels(
   });
 }
 
-function createQuickstartTelegramSelect(options?: {
-  configuredAction?: "skip";
-  strictUnexpected?: boolean;
-}) {
-  return vi.fn(async ({ message }: { message: string }) => {
-    if (message === "Select channel (QuickStart)") {
-      return "telegram";
-    }
-    if (options?.configuredAction && message.includes("already configured")) {
-      return options.configuredAction;
-    }
-    if (options?.strictUnexpected) {
-      throw new Error(`unexpected select prompt: ${message}`);
-    }
-    return "__done__";
+function createMSTeamsCatalogEntry(): ChannelPluginCatalogEntry {
+  return makeCatalogEntry("external-chat", "External Chat", {
+    pluginId: "@openclaw/external-chat-plugin",
+    meta: makeMeta("external-chat", "External Chat", {
+      blurb: "external chat channel",
+    }),
   });
 }
 
-function createUnexpectedQuickstartPrompter(select: WizardPrompter["select"]) {
-  const { multiselect, text } = createUnexpectedPromptGuards();
-  return {
-    prompter: createPrompter({ select, multiselect, text }),
-    multiselect,
-    text,
-  };
-}
-
-function createTelegramCfg(botToken: string, enabled?: boolean): OpenClawConfig {
-  return {
-    channels: {
-      telegram: {
-        botToken,
-        ...(typeof enabled === "boolean" ? { enabled } : {}),
-      },
-    },
-  } as OpenClawConfig;
-}
-
-function createMSTeamsCatalogEntry(): ChannelPluginCatalogEntry {
-  return {
-    id: "msteams",
-    pluginId: "@openclaw/msteams-plugin",
-    meta: {
-      id: "msteams",
-      label: "Microsoft Teams",
-      selectionLabel: "Microsoft Teams",
-      docsPath: "/channels/msteams",
-      blurb: "teams channel",
-    },
-    install: {
-      npmSpec: "@openclaw/msteams",
-    },
-  };
-}
-
-function setMinimalOnboardingRegistryForTests(): void {
-  setActivePluginRegistry(
-    createTestRegistry([
-      {
-        pluginId: "telegram",
-        source: "test",
-        plugin: {
-          ...createChannelTestPluginBase({
-            id: "telegram",
-            label: "Telegram",
-            capabilities: { chatTypes: ["direct", "group"] },
-          }),
-          setup: {
-            applyAccountConfig: ({
-              cfg,
-              input,
-            }: {
-              cfg: OpenClawConfig;
-              input: { token?: string };
-            }) =>
-              ({
-                ...cfg,
-                channels: {
-                  ...cfg.channels,
-                  telegram: {
-                    ...(cfg.channels?.telegram as Record<string, unknown> | undefined),
-                    ...(input.token ? { botToken: input.token } : {}),
-                  },
-                },
-              }) as OpenClawConfig,
-          },
-          setupWizard: {
-            channel: "telegram",
-            status: {
-              configuredLabel: "configured",
-              unconfiguredLabel: "not configured",
-              resolveConfigured: ({ cfg }: { cfg: OpenClawConfig }) =>
-                Boolean(cfg.channels?.telegram?.botToken),
-            },
-            credentials: [
-              {
-                inputKey: "token",
-                providerHint: "BotFather",
-                credentialLabel: "Telegram bot token",
-                envPrompt: "Use TELEGRAM_BOT_TOKEN from env?",
-                keepPrompt: "Keep current Telegram bot token?",
-                inputPrompt: "Enter Telegram bot token",
-                inspect: ({ cfg }: { cfg: OpenClawConfig }) => ({
-                  accountConfigured: Boolean(cfg.channels?.telegram?.botToken),
-                  hasConfiguredValue: Boolean(cfg.channels?.telegram?.botToken),
-                }),
-              },
-            ],
-          },
-        },
-      },
-      {
-        pluginId: "whatsapp",
-        source: "test",
-        plugin: {
-          ...createChannelTestPluginBase({
-            id: "whatsapp",
-            label: "WhatsApp",
-            capabilities: { chatTypes: ["direct", "group"] },
-          }),
-          setup: {
-            applyAccountConfig: ({
-              cfg,
-              input,
-            }: {
-              cfg: OpenClawConfig;
-              input: { account?: string; name?: string };
-            }) =>
-              ({
-                ...cfg,
-                channels: {
-                  ...cfg.channels,
-                  whatsapp: {
-                    ...(cfg.channels?.whatsapp as Record<string, unknown> | undefined),
-                    ...(input.account ? { account: input.account } : {}),
-                    ...(input.name ? { name: input.name } : {}),
-                    linked: false,
-                  },
-                },
-              }) as OpenClawConfig,
-          },
-          setupWizard: {
-            channel: "whatsapp",
-            status: {
-              configuredLabel: "configured",
-              unconfiguredLabel: "not linked",
-              resolveConfigured: ({ cfg }: { cfg: OpenClawConfig }) =>
-                Boolean((cfg.channels?.whatsapp as { account?: string } | undefined)?.account),
-              resolveSelectionHint: async ({ cfg }: { cfg: OpenClawConfig }) =>
-                (cfg.channels?.whatsapp as { account?: string } | undefined)?.account
-                  ? "configured"
-                  : "not linked",
-            },
-            credentials: [],
-            textInputs: [
-              {
-                inputKey: "account",
-                message: "Your personal WhatsApp number",
-                required: true,
-                applySet: ({ cfg, value }: { cfg: OpenClawConfig; value: string }) =>
-                  ({
-                    ...cfg,
-                    channels: {
-                      ...cfg.channels,
-                      whatsapp: {
-                        ...(cfg.channels?.whatsapp as Record<string, unknown> | undefined),
-                        account: value,
-                      },
-                    },
-                  }) as OpenClawConfig,
-              },
-            ],
-          },
-        },
-      },
-    ]),
-  );
-}
-
-type ChannelSetupWizardAdapterPatch = Partial<
-  Pick<
-    ChannelSetupWizardAdapter,
-    | "afterConfigWritten"
-    | "configure"
-    | "configureInteractive"
-    | "configureWhenConfigured"
-    | "getStatus"
-  >
->;
-
-type PatchedSetupAdapterFields = {
-  afterConfigWritten?: ChannelSetupWizardAdapter["afterConfigWritten"];
-  configure?: ChannelSetupWizardAdapter["configure"];
-  configureInteractive?: ChannelSetupWizardAdapter["configureInteractive"];
-  configureWhenConfigured?: ChannelSetupWizardAdapter["configureWhenConfigured"];
-  getStatus?: ChannelSetupWizardAdapter["getStatus"];
-};
-
 function createMSTeamsPluginRegistryEntry(params?: { includeSetupWizard?: boolean }) {
   return {
-    pluginId: "@openclaw/msteams-plugin",
+    pluginId: "@openclaw/external-chat-plugin",
     source: "test",
     plugin: {
-      id: "msteams",
+      id: "external-chat",
       meta: createMSTeamsCatalogEntry().meta,
       capabilities: { chatTypes: ["direct"] as const },
       config: {
@@ -270,7 +101,7 @@ function createMSTeamsPluginRegistryEntry(params?: { includeSetupWizard?: boolea
       ...(params?.includeSetupWizard
         ? {
             setupWizard: {
-              channel: "msteams",
+              channel: "external-chat",
               status: {
                 configuredLabel: "configured",
                 unconfiguredLabel: "installed",
@@ -289,9 +120,9 @@ function createMSTeamsPluginRegistryEntry(params?: { includeSetupWizard?: boolea
 
 function mockMSTeamsRegistrySnapshot(params?: { includeSetupWizard?: boolean }) {
   vi.mocked(loadChannelSetupPluginRegistrySnapshotForChannel).mockImplementation(
-    ({ channel }: { channel: string }) => {
+    async ({ channel }: { channel: string }) => {
       const registry = createEmptyPluginRegistry();
-      if (channel === "msteams") {
+      if (channel === "external-chat") {
         if (params?.includeSetupWizard) {
           registry.channelSetups.push(createMSTeamsPluginRegistryEntry(params) as never);
         } else {
@@ -303,197 +134,46 @@ function mockMSTeamsRegistrySnapshot(params?: { includeSetupWizard?: boolean }) 
   );
 }
 
-function patchTelegramAdapter(overrides: ChannelSetupWizardAdapterPatch) {
-  const adapter = getChannelSetupWizardAdapter("telegram");
-  if (!adapter) {
-    throw new Error("missing setup adapter for telegram");
-  }
-
-  const patch = {
-    ...overrides,
-    getStatus:
-      overrides.getStatus ??
-      vi.fn(async ({ cfg }: { cfg: OpenClawConfig }) => ({
-        channel: "telegram",
-        configured: Boolean(cfg.channels?.telegram?.botToken),
-        statusLines: [],
-      })),
+vi.mock("../channels/plugins/catalog.js", async () => {
+  const actual = await vi.importActual<typeof import("../channels/plugins/catalog.js")>(
+    "../channels/plugins/catalog.js",
+  );
+  const listRawChannelPluginCatalogEntries = (
+    ...args: Parameters<typeof actual.listRawChannelPluginCatalogEntries>
+  ) => {
+    const implementation = catalogMocks.listChannelPluginCatalogEntries.getMockImplementation();
+    if (implementation) {
+      return catalogMocks.listChannelPluginCatalogEntries(...args);
+    }
+    return actual.listRawChannelPluginCatalogEntries(...args);
   };
-  const previous: PatchedSetupAdapterFields = {};
-
-  if (Object.prototype.hasOwnProperty.call(patch, "getStatus")) {
-    previous.getStatus = adapter.getStatus;
-    adapter.getStatus = patch.getStatus ?? adapter.getStatus;
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, "afterConfigWritten")) {
-    previous.afterConfigWritten = adapter.afterConfigWritten;
-    adapter.afterConfigWritten = patch.afterConfigWritten;
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, "configure")) {
-    previous.configure = adapter.configure;
-    adapter.configure = patch.configure ?? adapter.configure;
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, "configureInteractive")) {
-    previous.configureInteractive = adapter.configureInteractive;
-    adapter.configureInteractive = patch.configureInteractive;
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, "configureWhenConfigured")) {
-    previous.configureWhenConfigured = adapter.configureWhenConfigured;
-    adapter.configureWhenConfigured = patch.configureWhenConfigured;
-  }
-
-  return () => {
-    if (Object.prototype.hasOwnProperty.call(patch, "getStatus")) {
-      adapter.getStatus = previous.getStatus!;
-    }
-    if (Object.prototype.hasOwnProperty.call(patch, "afterConfigWritten")) {
-      adapter.afterConfigWritten = previous.afterConfigWritten;
-    }
-    if (Object.prototype.hasOwnProperty.call(patch, "configure")) {
-      adapter.configure = previous.configure!;
-    }
-    if (Object.prototype.hasOwnProperty.call(patch, "configureInteractive")) {
-      adapter.configureInteractive = previous.configureInteractive;
-    }
-    if (Object.prototype.hasOwnProperty.call(patch, "configureWhenConfigured")) {
-      adapter.configureWhenConfigured = previous.configureWhenConfigured;
-    }
-  };
-}
-
-function createUnexpectedConfigureCall(message: string) {
-  return vi.fn(async () => {
-    throw new Error(message);
-  });
-}
-
-async function expectQuickstartPickerSkipsWithoutRuntime() {
-  const select = vi.fn(async ({ message }: { message: string }) => {
-    if (message === "Select channel (QuickStart)") {
-      return "__skip__";
-    }
-    return "__done__";
-  });
-  const { multiselect, text } = createUnexpectedPromptGuards();
-  const prompter = createPrompter({
-    select: select as unknown as WizardPrompter["select"],
-    multiselect,
-    text,
-  });
-
-  await expect(
-    runSetupChannels({} as OpenClawConfig, prompter, {
-      quickstartDefaults: true,
-    }),
-  ).resolves.toEqual({} as OpenClawConfig);
-
-  expect(select).toHaveBeenCalledWith(
-    expect.objectContaining({ message: "Select channel (QuickStart)" }),
-  );
-  expect(multiselect).not.toHaveBeenCalled();
-}
-
-async function runConfiguredTelegramSetup(params: {
-  strictUnexpected?: boolean;
-  configureWhenConfigured: NonNullable<
-    Parameters<typeof patchTelegramAdapter>[0]["configureWhenConfigured"]
-  >;
-  configureErrorMessage: string;
-}) {
-  const select = createQuickstartTelegramSelect({ strictUnexpected: params.strictUnexpected });
-  const selection = vi.fn();
-  const onAccountId = vi.fn();
-  const configure = createUnexpectedConfigureCall(params.configureErrorMessage);
-  const restore = patchTelegramAdapter({
-    configureInteractive: undefined,
-    configureWhenConfigured: params.configureWhenConfigured,
-    configure,
-  });
-  const { prompter } = createUnexpectedQuickstartPrompter(
-    select as unknown as WizardPrompter["select"],
-  );
-
-  try {
-    const cfg = await runSetupChannels(createTelegramCfg("old-token"), prompter, {
-      quickstartDefaults: true,
-      onSelection: selection,
-      onAccountId,
-    });
-    return { cfg, selection, onAccountId, configure };
-  } finally {
-    restore();
-  }
-}
-
-async function runQuickstartTelegramSetupWithInteractive(params: {
-  configureInteractive: NonNullable<
-    Parameters<typeof patchTelegramAdapter>[0]["configureInteractive"]
-  >;
-  configure?: NonNullable<Parameters<typeof patchTelegramAdapter>[0]["configure"]>;
-}) {
-  const select = createQuickstartTelegramSelect();
-  const selection = vi.fn();
-  const onAccountId = vi.fn();
-  const restore = patchTelegramAdapter({
-    configureInteractive: params.configureInteractive,
-    ...(params.configure ? { configure: params.configure } : {}),
-  });
-  const { prompter } = createUnexpectedQuickstartPrompter(
-    select as unknown as WizardPrompter["select"],
-  );
-
-  try {
-    const cfg = await runSetupChannels({} as OpenClawConfig, prompter, {
-      quickstartDefaults: true,
-      onSelection: selection,
-      onAccountId,
-    });
-    return { cfg, selection, onAccountId };
-  } finally {
-    restore();
-  }
-}
-
-vi.mock("node:fs/promises", () => ({
-  default: {
-    access: vi.fn(async () => {
-      throw new Error("ENOENT");
-    }),
-  },
-}));
-
-vi.mock("../channel-web.js", () => ({
-  loginWeb: vi.fn(async () => {}),
-}));
-
-vi.mock("../channels/plugins/catalog.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../channels/plugins/catalog.js")>();
   return {
     ...actual,
-    listChannelPluginCatalogEntries: ((...args) => {
-      const implementation = catalogMocks.listChannelPluginCatalogEntries.getMockImplementation();
-      if (implementation) {
-        return catalogMocks.listChannelPluginCatalogEntries(...args);
-      }
-      return actual.listChannelPluginCatalogEntries(...args);
-    }) as typeof actual.listChannelPluginCatalogEntries,
+    listRawChannelPluginCatalogEntries,
   };
 });
 
-vi.mock("../plugins/manifest-registry.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../plugins/manifest-registry.js")>();
+vi.mock("../plugins/manifest-registry.js", async () => {
+  const actual = await vi.importActual<typeof import("../plugins/manifest-registry.js")>(
+    "../plugins/manifest-registry.js",
+  );
   return {
     ...actual,
-    loadPluginManifestRegistry: manifestRegistryMocks.loadPluginManifestRegistry,
+    loadPluginManifestRegistryCore: manifestRegistryMocks.loadPluginManifestRegistryCore,
   };
 });
+
+// mock-isolation: Channel setup exercises the synthetic plugin catalog, not bundled plugin loading.
+vi.mock("../channels/plugins/bundled.js", () => ({
+  getBundledChannelSetupPlugin: () => undefined,
+}));
 
 vi.mock("./onboard-helpers.js", () => ({
   detectBinary: vi.fn(async () => false),
 }));
 
-vi.mock("./channel-setup/plugin-install.js", async (importOriginal) => {
-  const actual = await importOriginal();
+vi.mock("../commands/channel-setup/plugin-install.js", async () => {
+  const actual = await vi.importActual("../commands/channel-setup/plugin-install.js");
   return {
     ...(actual as Record<string, unknown>),
     ensureChannelSetupPluginInstalled: vi.fn(async ({ cfg }: { cfg: OpenClawConfig }) => ({
@@ -501,17 +181,19 @@ vi.mock("./channel-setup/plugin-install.js", async (importOriginal) => {
       installed: true,
     })),
     // Allow tests to simulate an empty plugin registry during setup.
-    loadChannelSetupPluginRegistrySnapshotForChannel: vi.fn(() => createEmptyPluginRegistry()),
-    reloadChannelSetupPluginRegistry: vi.fn(() => {}),
+    loadChannelSetupPluginRegistrySnapshotForChannel: vi.fn(async () =>
+      createEmptyPluginRegistry(),
+    ),
   };
 });
 
 describe("setupChannels", () => {
-  beforeEach(() => {
-    setMinimalOnboardingRegistryForTests();
+  beforeEach(async () => {
+    ({ setupChannels } = await import("../flows/channel-setup.js"));
     catalogMocks.listChannelPluginCatalogEntries.mockReset();
-    manifestRegistryMocks.loadPluginManifestRegistry.mockReset();
-    manifestRegistryMocks.loadPluginManifestRegistry.mockReturnValue({
+    catalogMocks.listChannelPluginCatalogEntries.mockReturnValue([]);
+    manifestRegistryMocks.loadPluginManifestRegistryCore.mockReset();
+    manifestRegistryMocks.loadPluginManifestRegistryCore.mockReturnValue({
       plugins: [],
       diagnostics: [],
     });
@@ -519,115 +201,187 @@ describe("setupChannels", () => {
     vi.mocked(ensureChannelSetupPluginInstalled).mockImplementation(async ({ cfg }) => ({
       cfg,
       installed: true,
+      status: "installed",
     }));
     vi.mocked(loadChannelSetupPluginRegistrySnapshotForChannel).mockClear();
-    vi.mocked(reloadChannelSetupPluginRegistry).mockClear();
-  });
-  it("QuickStart uses single-select (no multiselect) and doesn't prompt for Telegram token when WhatsApp is chosen", async () => {
-    const select = vi.fn(async () => "whatsapp");
-    const multiselect = vi.fn(async () => {
-      throw new Error("unexpected multiselect");
-    });
-    const text = vi.fn(async ({ message }: { message: string }) => {
-      if (message.includes("Enter Telegram bot token")) {
-        throw new Error("unexpected Telegram token prompt");
-      }
-      if (message.includes("Your personal WhatsApp number")) {
-        return "+15555550123";
-      }
-      throw new Error(`unexpected text prompt: ${message}`);
-    });
-
-    const prompter = createPrompter({
-      select: select as unknown as WizardPrompter["select"],
-      multiselect,
-      text: text as unknown as WizardPrompter["text"],
-    });
-
-    await runSetupChannels({} as OpenClawConfig, prompter, {
-      quickstartDefaults: true,
-      forceAllowFromChannels: ["whatsapp"],
-    });
-
-    expect(select).toHaveBeenCalledWith(
-      expect.objectContaining({ message: "Select channel (QuickStart)" }),
-    );
-    expect(multiselect).not.toHaveBeenCalled();
   });
 
-  it("renders the QuickStart channel picker without requiring the LINE runtime", async () => {
-    await expectQuickstartPickerSkipsWithoutRuntime();
-  });
-
-  it("renders the QuickStart channel picker without requiring the Matrix runtime", async () => {
-    await expectQuickstartPickerSkipsWithoutRuntime();
-  });
-
-  it("continues Telegram setup when the plugin registry is empty", async () => {
-    // Simulate missing registry entries (the scenario reported in #25545).
-    setActivePluginRegistry(createEmptyPluginRegistry());
-    // Avoid accidental env-token configuration changing the prompt path.
-    process.env.TELEGRAM_BOT_TOKEN = "";
-
-    const note = vi.fn(async (_message?: string, _title?: string) => {});
-    const select = vi.fn(async ({ message }: { message: string }) => {
-      if (message === "Select channel (QuickStart)") {
-        return "telegram";
-      }
-      return "__done__";
-    });
-    const text = vi.fn(async () => "123:token");
-
-    const prompter = createPrompter({
-      note,
-      select: select as unknown as WizardPrompter["select"],
-      text: text as unknown as WizardPrompter["text"],
-    });
-
-    await runSetupChannels({} as OpenClawConfig, prompter, {
-      quickstartDefaults: true,
-    });
-
-    // The new flow should not stop setup with a hard "plugin not available" note.
-    const sawHardStop = note.mock.calls.some((call) => {
-      const message = call[0];
-      const title = call[1];
-      return (
-        title === "Channel setup" && String(message).trim() === "telegram plugin not available."
+  it.each<[string, boolean, boolean, string[] | undefined, string[] | undefined]>([
+    ["explicitly confirmed", true, true, undefined, ["discord:123456789012345678"]],
+    ["skipped", false, false, undefined, undefined],
+    ["declined at confirmation", true, false, undefined, undefined],
+    ["already configured", true, true, ["telegram:existing-owner"], ["telegram:existing-owner"]],
+  ])(
+    "keeps Discord guild-only owner setup %s",
+    async (_name, configureOwner, confirmOwner, owners, expected) => {
+      const channels: OpenClawConfig["channels"] = {
+        discord: {
+          enabled: true,
+          dm: { enabled: false },
+          allowFrom: ["987654321098765432"],
+          guilds: { "234567890123456789": { users: ["987654321098765432"] } },
+        },
+      };
+      const configure = async ({ cfg }: { cfg: OpenClawConfig }) => ({ cfg, accountId: "default" });
+      registerDiscord(
+        {
+          channel: "discord",
+          getStatus: async () => ({ channel: "discord", configured: true, statusLines: [] }),
+          configure,
+          configureInteractive: configure,
+        },
+        undefined,
+        ["direct", "group"],
       );
-    });
-    expect(sawHardStop).toBe(false);
-    expect(loadChannelSetupPluginRegistrySnapshotForChannel).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channel: "telegram",
-        pluginId: "telegram",
-      }),
-    );
-    expect(reloadChannelSetupPluginRegistry).not.toHaveBeenCalled();
-  });
+      const prompter = createPrompter({
+        select: vi.fn(async ({ message, options }: Parameters<WizardPrompter["select"]>[0]) => {
+          if (message === "Set up administration from your own chat account?") {
+            const label = configureOwner ? "Set up my operator account" : "Skip for now";
+            const option = options.find((entry) => entry.label === label);
+            if (!option) {
+              throw new Error(`missing owner setup choice: ${label}`);
+            }
+            return option.value;
+          }
+          throw new Error(`unexpected selection: ${message}`);
+        }) as WizardPrompter["select"],
+        text: vi.fn(async () => "123456789012345678"),
+        confirm: vi.fn(async () => confirmOwner),
+      });
+      const next = await runSetupChannels(
+        { channels, commands: { restart: false, ownerAllowFrom: owners } },
+        prompter,
+        {
+          initialSelection: ["discord"],
+          finishAfterInitialSelection: true,
+          skipDmPolicyPrompt: true,
+        },
+      );
 
-  it("shows explicit dmScope config command in channel primer", async () => {
-    const note = vi.fn(async (_message?: string, _title?: string) => {});
-    const select = vi.fn(async () => "__done__");
-    const { multiselect, text } = createUnexpectedPromptGuards();
+      expect(next.commands?.ownerAllowFrom).toEqual(expected);
+      expect(next.commands?.restart).toBe(false);
+      expect(next.channels).toEqual(channels);
+      if (!owners) {
+        const setupPrompt = vi
+          .mocked(prompter.select)
+          .mock.calls.find(
+            ([prompt]) => prompt.message === "Set up administration from your own chat account?",
+          )?.[0];
+        expect(
+          setupPrompt?.options.find((option) => option.value === setupPrompt.initialValue)?.label,
+        ).toBe("Skip for now");
+      }
+      if (owners || !configureOwner) {
+        expect(prompter.text).not.toHaveBeenCalled();
+        expect(prompter.confirm).not.toHaveBeenCalled();
+      } else {
+        expect(prompter.text).toHaveBeenCalledWith(
+          expect.objectContaining({
+            message: "Your personal Discord user ID (not a bot, server, or channel ID)",
+          }),
+        );
+        expect(vi.mocked(prompter.text).mock.calls[0]?.[0].initialValue).toBeUndefined();
+        expect(prompter.confirm).toHaveBeenCalledWith({
+          message:
+            "This is my account: allow discord:123456789012345678 to administer this installation?",
+          initialValue: false,
+        });
+      }
+    },
+  );
 
-    const prompter = createPrompter({
-      note,
-      select: select as unknown as WizardPrompter["select"],
-      multiselect,
-      text,
-    });
+  it.each(["incomplete", "removed", "disabled", "account-disabled", "unverifiable"] as const)(
+    "offers owner setup only for final configured channels: %s",
+    async (outcome) => {
+      let setupReturned = false;
+      const setupWizard: ChannelSetupWizardAdapter = {
+        channel: "discord",
+        getStatus: async ({ cfg }) => {
+          if (setupReturned && outcome === "unverifiable") {
+            throw new Error("controlled status failure");
+          }
+          return {
+            channel: "discord",
+            configured: Boolean(cfg.channels?.discord?.token),
+            statusLines: [],
+          };
+        },
+        configure: async ({ cfg }) => {
+          setupReturned = true;
+          return {
+            cfg: {
+              ...cfg,
+              channels: {
+                ...cfg.channels,
+                discord: {
+                  ...cfg.channels?.discord,
+                  ...(outcome === "incomplete" ? {} : { token: "synthetic-token" }),
+                  ...(outcome === "account-disabled"
+                    ? { accounts: { secondary: { enabled: false } } }
+                    : {}),
+                },
+              },
+            },
+            accountId: outcome === "account-disabled" ? "secondary" : "default",
+          };
+        },
+      };
+      registerDiscord(setupWizard, {
+        resolveAccount: (cfg, accountId) =>
+          cfg.channels?.discord?.accounts?.[accountId ?? "default"] ?? cfg.channels?.discord ?? {},
+        deleteAccount: ({ cfg }) => {
+          const channels = { ...cfg.channels };
+          delete channels.discord;
+          return { ...cfg, channels };
+        },
+        setAccountEnabled: ({ cfg, enabled }) => ({
+          ...cfg,
+          channels: {
+            ...cfg.channels,
+            discord: { ...cfg.channels?.discord, enabled },
+          },
+        }),
+      });
+      const choices = [
+        "discord",
+        ...(outcome === "removed" || outcome === "disabled" ? ["discord"] : []),
+        "__done__",
+      ];
+      const prompter = createPrompter({
+        select: vi.fn(async ({ message, options }: Parameters<WizardPrompter["select"]>[0]) => {
+          if (message === "Select a channel") {
+            return choices.shift();
+          }
+          if (message === "Discord already configured. What do you want to do?") {
+            return outcome === "removed" ? "delete" : "disable";
+          }
+          if (message === "Set up administration from your own chat account?") {
+            return options.find((option) => option.label === "Set up my operator account")?.value;
+          }
+          throw new Error(`unexpected selection: ${message}`);
+        }) as WizardPrompter["select"],
+        text: vi.fn(async () => "123456789012345678"),
+        confirm: vi.fn(async () => true),
+      });
+      const next = await runSetupChannels(
+        { channels: { discord: { enabled: true, allowFrom: ["987654321098765432"] } } },
+        prompter,
+        { allowDisable: true, skipDmPolicyPrompt: true },
+      );
 
-    await runSetupChannels({} as OpenClawConfig, prompter);
-
-    const sawPrimer = note.mock.calls.some(
-      ([message, title]) =>
-        title === "How channels work" &&
-        String(message).includes('config set session.dmScope "per-channel-peer"'),
-    );
-    expect(sawPrimer).toBe(true);
-    expect(multiselect).not.toHaveBeenCalled();
-  });
+      expect(next.commands?.ownerAllowFrom).toBeUndefined();
+      expect(next.channels?.discord?.token).toBe(
+        ["incomplete", "removed"].includes(outcome) ? undefined : "synthetic-token",
+      );
+      expect(prompter.text).not.toHaveBeenCalled();
+      if (outcome === "unverifiable") {
+        expect(prompter.note).toHaveBeenCalledWith(
+          expect.stringContaining("controlled status failure"),
+          "Channel status",
+        );
+      }
+    },
+  );
 
   it("keeps configured external plugin channels visible when the active registry starts empty", async () => {
     setActivePluginRegistry(createEmptyPluginRegistry());
@@ -636,10 +390,12 @@ describe("setupChannels", () => {
     const select = vi.fn(async ({ message, options }: { message: string; options: unknown[] }) => {
       if (message === "Select a channel") {
         const entries = options as Array<{ value: string; hint?: string }>;
-        const msteams = entries.find((entry) => entry.value === "msteams");
-        expect(msteams).toBeDefined();
-        expect(msteams?.hint ?? "").not.toContain("plugin");
-        expect(msteams?.hint ?? "").not.toContain("install");
+        const msteams = entries.find((entry) => entry.value === "external-chat");
+        if (msteams === undefined) {
+          throw new Error("expected Teams catalog entry");
+        }
+        expect(msteams.hint ?? "").not.toContain("plugin");
+        expect(msteams.hint ?? "").not.toContain("install");
         return "__done__";
       }
       return "__done__";
@@ -654,13 +410,13 @@ describe("setupChannels", () => {
     await runSetupChannels(
       {
         channels: {
-          msteams: {
+          "external-chat": {
             tenantId: "tenant-1",
           },
         },
         plugins: {
           entries: {
-            "@openclaw/msteams-plugin": { enabled: true },
+            "@openclaw/external-chat-plugin": { enabled: true },
           },
         },
       } as OpenClawConfig,
@@ -669,32 +425,24 @@ describe("setupChannels", () => {
 
     expect(loadChannelSetupPluginRegistrySnapshotForChannel).toHaveBeenCalledWith(
       expect.objectContaining({
-        channel: "msteams",
-        pluginId: "@openclaw/msteams-plugin",
+        channel: "external-chat",
+        pluginId: "@openclaw/external-chat-plugin",
       }),
     );
     expect(multiselect).not.toHaveBeenCalled();
   });
 
   it("treats installed external plugin channels as installed without reinstall prompts", async () => {
-    setActivePluginRegistry(createEmptyPluginRegistry());
+    setActivePluginRegistry(
+      createTestRegistry([createMSTeamsPluginRegistryEntry({ includeSetupWizard: true }) as never]),
+    );
     catalogMocks.listChannelPluginCatalogEntries.mockReturnValue([createMSTeamsCatalogEntry()]);
-    manifestRegistryMocks.loadPluginManifestRegistry.mockReturnValue({
-      plugins: [
-        {
-          id: "@openclaw/msteams-plugin",
-          channels: ["msteams"],
-        } as never,
-      ],
-      diagnostics: [],
-    });
-    mockMSTeamsRegistrySnapshot({ includeSetupWizard: true });
 
     let channelSelectionCount = 0;
     const select = vi.fn(async ({ message }: { message: string }) => {
       if (message === "Select a channel") {
         channelSelectionCount += 1;
-        return channelSelectionCount === 1 ? "msteams" : "__done__";
+        return channelSelectionCount === 1 ? "external-chat" : "__done__";
       }
       return "__done__";
     });
@@ -708,337 +456,7 @@ describe("setupChannels", () => {
     await runSetupChannels({} as OpenClawConfig, prompter);
 
     expect(ensureChannelSetupPluginInstalled).not.toHaveBeenCalled();
-    expect(loadChannelSetupPluginRegistrySnapshotForChannel).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channel: "msteams",
-        pluginId: "@openclaw/msteams-plugin",
-      }),
-    );
+    expect(loadChannelSetupPluginRegistrySnapshotForChannel).not.toHaveBeenCalled();
     expect(multiselect).not.toHaveBeenCalled();
-  });
-
-  it("uses scoped plugin accounts when disabling a configured external channel", async () => {
-    setActivePluginRegistry(createEmptyPluginRegistry());
-    const setAccountEnabled = vi.fn(
-      ({
-        cfg,
-        accountId,
-        enabled,
-      }: {
-        cfg: OpenClawConfig;
-        accountId: string;
-        enabled: boolean;
-      }) => ({
-        ...cfg,
-        channels: {
-          ...cfg.channels,
-          msteams: {
-            ...(cfg.channels?.msteams as Record<string, unknown> | undefined),
-            accounts: {
-              ...(cfg.channels?.msteams as { accounts?: Record<string, unknown> } | undefined)
-                ?.accounts,
-              [accountId]: {
-                ...(
-                  cfg.channels?.msteams as
-                    | {
-                        accounts?: Record<string, Record<string, unknown>>;
-                      }
-                    | undefined
-                )?.accounts?.[accountId],
-                enabled,
-              },
-            },
-          },
-        },
-      }),
-    );
-    vi.mocked(loadChannelSetupPluginRegistrySnapshotForChannel).mockImplementation(
-      ({ channel }: { channel: string }) => {
-        const registry = createEmptyPluginRegistry();
-        if (channel === "msteams") {
-          registry.channels.push({
-            pluginId: "msteams",
-            source: "test",
-            plugin: {
-              id: "msteams",
-              meta: {
-                id: "msteams",
-                label: "Microsoft Teams",
-                selectionLabel: "Microsoft Teams",
-                docsPath: "/channels/msteams",
-                blurb: "teams channel",
-              },
-              capabilities: { chatTypes: ["direct"] },
-              config: {
-                listAccountIds: (cfg: OpenClawConfig) =>
-                  Object.keys(
-                    (cfg.channels?.msteams as { accounts?: Record<string, unknown> } | undefined)
-                      ?.accounts ?? {},
-                  ),
-                resolveAccount: (cfg: OpenClawConfig, accountId: string) =>
-                  (
-                    cfg.channels?.msteams as
-                      | {
-                          accounts?: Record<string, Record<string, unknown>>;
-                        }
-                      | undefined
-                  )?.accounts?.[accountId] ?? { accountId },
-                setAccountEnabled,
-              },
-              setupWizard: {
-                channel: "msteams",
-                status: {
-                  configuredLabel: "configured",
-                  unconfiguredLabel: "needs setup",
-                  resolveConfigured: ({ cfg }: { cfg: OpenClawConfig }) =>
-                    Boolean((cfg.channels?.msteams as { tenantId?: string } | undefined)?.tenantId),
-                  resolveStatusLines: async () => [],
-                  resolveSelectionHint: async () => "configured",
-                },
-                credentials: [],
-              },
-              outbound: { deliveryMode: "direct" },
-            },
-          } as never);
-        }
-        return registry;
-      },
-    );
-
-    let channelSelectionCount = 0;
-    const select = vi.fn(async ({ message, options }: { message: string; options: unknown[] }) => {
-      if (message === "Select a channel") {
-        channelSelectionCount += 1;
-        return channelSelectionCount === 1 ? "msteams" : "__done__";
-      }
-      if (message.includes("already configured")) {
-        return "disable";
-      }
-      if (message === "Microsoft Teams account") {
-        const accountOptions = options as Array<{ value: string; label: string }>;
-        expect(accountOptions.map((option) => option.value)).toEqual(["default", "work"]);
-        return "work";
-      }
-      return "__done__";
-    });
-    const { multiselect, text } = createUnexpectedPromptGuards();
-    const prompter = createPrompter({
-      select: select as unknown as WizardPrompter["select"],
-      multiselect,
-      text,
-    });
-
-    const next = await runSetupChannels(
-      {
-        channels: {
-          msteams: {
-            tenantId: "tenant-1",
-            accounts: {
-              default: { enabled: true },
-              work: { enabled: true },
-            },
-          },
-        },
-        plugins: {
-          entries: {
-            msteams: { enabled: true },
-          },
-        },
-      } as OpenClawConfig,
-      prompter,
-      { allowDisable: true },
-    );
-
-    expect(loadChannelSetupPluginRegistrySnapshotForChannel).toHaveBeenCalledWith(
-      expect.objectContaining({ channel: "msteams" }),
-    );
-    expect(setAccountEnabled).toHaveBeenCalledWith(
-      expect.objectContaining({ accountId: "work", enabled: false }),
-    );
-    expect(
-      (
-        next.channels?.msteams as
-          | {
-              accounts?: Record<string, { enabled?: boolean }>;
-            }
-          | undefined
-      )?.accounts?.work?.enabled,
-    ).toBe(false);
-    expect(multiselect).not.toHaveBeenCalled();
-  });
-
-  it("prompts for configured channel action and skips configuration when told to skip", async () => {
-    const select = createQuickstartTelegramSelect({
-      configuredAction: "skip",
-      strictUnexpected: true,
-    });
-    const { prompter, multiselect, text } = createUnexpectedQuickstartPrompter(
-      select as unknown as WizardPrompter["select"],
-    );
-
-    await runSetupChannels(createTelegramCfg("token"), prompter, {
-      quickstartDefaults: true,
-    });
-
-    expect(select).toHaveBeenCalledWith(
-      expect.objectContaining({ message: "Select channel (QuickStart)" }),
-    );
-    expect(select).toHaveBeenCalledWith(
-      expect.objectContaining({ message: expect.stringContaining("already configured") }),
-    );
-    expect(multiselect).not.toHaveBeenCalled();
-    expect(text).not.toHaveBeenCalled();
-  });
-
-  it("adds disabled hint to channel selection when a channel is disabled", async () => {
-    let selectionCount = 0;
-    const select = vi.fn(async ({ message }: { message: string; options: unknown[] }) => {
-      if (message === "Select a channel") {
-        selectionCount += 1;
-        return selectionCount === 1 ? "telegram" : "__done__";
-      }
-      if (message.includes("already configured")) {
-        return "skip";
-      }
-      return "__done__";
-    });
-    const multiselect = vi.fn(async () => {
-      throw new Error("unexpected multiselect");
-    });
-    const prompter = createPrompter({
-      select: select as unknown as WizardPrompter["select"],
-      multiselect,
-      text: vi.fn(async () => "") as unknown as WizardPrompter["text"],
-    });
-
-    await runSetupChannels(createTelegramCfg("token", false), prompter);
-
-    expect(select).toHaveBeenCalledWith(expect.objectContaining({ message: "Select a channel" }));
-    const channelSelectCall = select.mock.calls.find(
-      ([params]) => (params as { message?: string }).message === "Select a channel",
-    );
-    const telegramOption = (
-      channelSelectCall?.[0] as { options?: Array<{ value: string; hint?: string }> } | undefined
-    )?.options?.find((opt) => opt.value === "telegram");
-    expect(telegramOption?.hint).toContain("disabled");
-    expect(multiselect).not.toHaveBeenCalled();
-  });
-
-  it("uses configureInteractive skip without mutating selection/account state", async () => {
-    const configureInteractive = vi.fn(async () => "skip" as const);
-    const { cfg, selection, onAccountId } = await runQuickstartTelegramSetupWithInteractive({
-      configureInteractive,
-    });
-
-    expect(configureInteractive).toHaveBeenCalledWith(
-      expect.objectContaining({ configured: false, label: expect.any(String) }),
-    );
-    expect(selection).toHaveBeenCalledWith([]);
-    expect(onAccountId).not.toHaveBeenCalled();
-    expect(cfg.channels?.telegram?.botToken).toBeUndefined();
-  });
-
-  it("applies configureInteractive result cfg/account updates", async () => {
-    const configureInteractive = vi.fn(async ({ cfg }: { cfg: OpenClawConfig }) => ({
-      cfg: {
-        ...cfg,
-        channels: {
-          ...cfg.channels,
-          telegram: { ...cfg.channels?.telegram, botToken: "new-token" },
-        },
-      } as OpenClawConfig,
-      accountId: "acct-1",
-    }));
-    const configure = createUnexpectedConfigureCall(
-      "configure should not be called when configureInteractive is present",
-    );
-    const { cfg, selection, onAccountId } = await runQuickstartTelegramSetupWithInteractive({
-      configureInteractive,
-      configure,
-    });
-
-    expect(configureInteractive).toHaveBeenCalledTimes(1);
-    expect(configure).not.toHaveBeenCalled();
-    expect(selection).toHaveBeenCalledWith(["telegram"]);
-    expect(onAccountId).toHaveBeenCalledWith("telegram", "acct-1");
-    expect(cfg.channels?.telegram?.botToken).toBe("new-token");
-  });
-
-  it("uses configureWhenConfigured when channel is already configured", async () => {
-    const configureWhenConfigured = vi.fn(async ({ cfg }: { cfg: OpenClawConfig }) => ({
-      cfg: {
-        ...cfg,
-        channels: {
-          ...cfg.channels,
-          telegram: { ...cfg.channels?.telegram, botToken: "updated-token" },
-        },
-      } as OpenClawConfig,
-      accountId: "acct-2",
-    }));
-    const { cfg, selection, onAccountId, configure } = await runConfiguredTelegramSetup({
-      configureWhenConfigured,
-      configureErrorMessage:
-        "configure should not be called when configureWhenConfigured handles updates",
-    });
-
-    expect(configureWhenConfigured).toHaveBeenCalledTimes(1);
-    expect(configureWhenConfigured).toHaveBeenCalledWith(
-      expect.objectContaining({ configured: true, label: expect.any(String) }),
-    );
-    expect(configure).not.toHaveBeenCalled();
-    expect(selection).toHaveBeenCalledWith(["telegram"]);
-    expect(onAccountId).toHaveBeenCalledWith("telegram", "acct-2");
-    expect(cfg.channels?.telegram?.botToken).toBe("updated-token");
-  });
-
-  it("respects configureWhenConfigured skip without mutating selection or account state", async () => {
-    const configureWhenConfigured = vi.fn(async () => "skip" as const);
-    const { cfg, selection, onAccountId, configure } = await runConfiguredTelegramSetup({
-      strictUnexpected: true,
-      configureWhenConfigured,
-      configureErrorMessage: "configure should not run when configureWhenConfigured handles skip",
-    });
-
-    expect(configureWhenConfigured).toHaveBeenCalledWith(
-      expect.objectContaining({ configured: true, label: expect.any(String) }),
-    );
-    expect(configure).not.toHaveBeenCalled();
-    expect(selection).toHaveBeenCalledWith([]);
-    expect(onAccountId).not.toHaveBeenCalled();
-    expect(cfg.channels?.telegram?.botToken).toBe("old-token");
-  });
-
-  it("prefers configureInteractive over configureWhenConfigured when both hooks exist", async () => {
-    const select = createQuickstartTelegramSelect({ strictUnexpected: true });
-    const selection = vi.fn();
-    const onAccountId = vi.fn();
-    const configureInteractive = vi.fn(async () => "skip" as const);
-    const configureWhenConfigured = vi.fn(async () => {
-      throw new Error("configureWhenConfigured should not run when configureInteractive exists");
-    });
-    const restore = patchTelegramAdapter({
-      configureInteractive,
-      configureWhenConfigured,
-    });
-    const { prompter } = createUnexpectedQuickstartPrompter(
-      select as unknown as WizardPrompter["select"],
-    );
-
-    try {
-      await runSetupChannels(createTelegramCfg("old-token"), prompter, {
-        quickstartDefaults: true,
-        onSelection: selection,
-        onAccountId,
-      });
-
-      expect(configureInteractive).toHaveBeenCalledWith(
-        expect.objectContaining({ configured: true, label: expect.any(String) }),
-      );
-      expect(configureWhenConfigured).not.toHaveBeenCalled();
-      expect(selection).toHaveBeenCalledWith([]);
-      expect(onAccountId).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
   });
 });

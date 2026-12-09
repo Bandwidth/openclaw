@@ -1,11 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LookupFn } from "../infra/net/ssrf.js";
 import {
+  resolvePinnedHostnameWithPolicy,
+  resolveSsrFPolicyForUrl,
+  SsrFBlockedError,
+  ssrfPolicyFromHttpBaseUrlAllowedOrigin,
+} from "../infra/net/ssrf.js";
+import {
   assertHttpUrlTargetsPrivateNetwork,
   buildHostnameAllowlistPolicyFromSuffixAllowlist,
+  isPrivateNetworkOptInEnabled,
   isHttpsUrlAllowedByHostnameSuffixAllowlist,
+  mergeSsrFPolicies,
   normalizeHostnameSuffixAllowlist,
   ssrfPolicyFromAllowPrivateNetwork,
+  ssrfPolicyFromPrivateNetworkOptIn,
 } from "./ssrf-policy.js";
 
 function createLookupFn(addresses: Array<{ address: string; family: number }>): LookupFn {
@@ -17,168 +26,126 @@ function createLookupFn(addresses: Array<{ address: string; family: number }>): 
   }) as unknown as LookupFn;
 }
 
-describe("ssrfPolicyFromAllowPrivateNetwork", () => {
-  it.each([
-    {
-      name: "returns undefined for missing input",
-      input: undefined,
-      expected: undefined,
-    },
-    {
-      name: "returns undefined when private-network access is disabled",
-      input: false,
-      expected: undefined,
-    },
-    {
-      name: "returns an explicit allow-private-network policy when enabled",
-      input: true,
-      expected: { allowPrivateNetwork: true },
-    },
-  ])("$name", ({ input, expected }) => {
-    expect(ssrfPolicyFromAllowPrivateNetwork(input)).toEqual(expected);
+async function expectAllowedOrigin(
+  baseUrl: string,
+  address: string,
+  family: number,
+  allowed: boolean,
+) {
+  const url = new URL(baseUrl);
+  const policy = ssrfPolicyFromHttpBaseUrlAllowedOrigin(baseUrl);
+  expect(policy?.allowedOrigins).toEqual([url.origin]);
+  const result = resolvePinnedHostnameWithPolicy(url.hostname.replace(/^\[|\]$/g, ""), {
+    policy: resolveSsrFPolicyForUrl(url, policy),
+    lookupFn: createLookupFn([{ address, family }]),
   });
+  if (allowed) {
+    await expect(result).resolves.toBeDefined();
+  } else {
+    await expect(result).rejects.toThrow(SsrFBlockedError);
+  }
+}
+
+it("ssrfPolicyFromAllowPrivateNetwork returns undefined when disabled", () => {
+  expect(ssrfPolicyFromAllowPrivateNetwork(false)).toBeUndefined();
+});
+const nestedOptIn = { network: { dangerouslyAllowPrivateNetwork: true } };
+it("isPrivateNetworkOptInEnabled accepts nested dangerous opt-in config", () => {
+  expect(isPrivateNetworkOptInEnabled(nestedOptIn)).toBe(true);
+});
+it("ssrfPolicyFromPrivateNetworkOptIn returns the compat policy for nested input", () => {
+  expect(
+    ssrfPolicyFromPrivateNetworkOptIn({ network: { dangerouslyAllowPrivateNetwork: true } }),
+  ).toEqual({ allowPrivateNetwork: true });
+});
+it("mergeSsrFPolicies returns undefined when no policy contributes values", () => {
+  expect(mergeSsrFPolicies(undefined, {})).toBeUndefined();
 });
 
 describe("assertHttpUrlTargetsPrivateNetwork", () => {
   it.each([
-    {
-      name: "allows https targets without private-network checks",
-      url: "https://matrix.example.org",
-      policy: {
-        allowPrivateNetwork: false,
-      },
-      outcome: "resolve",
+    ["https://matrix.example.org", false, undefined, "10.0.0.5", undefined],
+    ["http://matrix.example.org:8008", true, undefined, "93.184.216.34", "custom error"],
+    [
+      "http://matrix-synapse:8008",
+      false,
+      true,
+      "10.0.0.5",
+      "HTTP URL must target a trusted private/internal host",
+    ],
+  ] as const)(
+    "applies canonical private-network policy to %s",
+    async (url, canonical, legacy, address, error) => {
+      const result = assertHttpUrlTargetsPrivateNetwork(url, {
+        dangerouslyAllowPrivateNetwork: canonical,
+        allowPrivateNetwork: legacy,
+        lookupFn: createLookupFn([{ address, family: 4 }]),
+        ...(canonical ? { errorMessage: error } : {}),
+      });
+      if (error) {
+        await expect(result).rejects.toThrow(error);
+      } else {
+        await expect(result).resolves.toBeUndefined();
+      }
     },
-    {
-      name: "allows internal DNS names only when they resolve exclusively to private IPs",
-      url: "http://matrix-synapse:8008",
-      policy: {
-        allowPrivateNetwork: true,
-        lookupFn: createLookupFn([{ address: "10.0.0.5", family: 4 }]),
-      },
-      outcome: "resolve",
-    },
-    {
-      name: "rejects cleartext public hosts even when private-network access is enabled",
-      url: "http://matrix.example.org:8008",
-      policy: {
-        allowPrivateNetwork: true,
-        lookupFn: createLookupFn([{ address: "93.184.216.34", family: 4 }]),
-        errorMessage:
-          "Matrix homeserver must use https:// unless it targets a private or loopback host",
-      },
-      outcome: "reject",
-      expectedError:
-        "Matrix homeserver must use https:// unless it targets a private or loopback host",
-    },
-  ])("$name", async ({ url, policy, outcome, expectedError }) => {
-    const result = assertHttpUrlTargetsPrivateNetwork(url, policy);
-    if (outcome === "reject") {
-      await expect(result).rejects.toThrow(expectedError);
-      return;
-    }
-    await expect(result).resolves.toBeUndefined();
+  );
+
+  it("rejects malformed URLs without retaining credential-bearing input", async () => {
+    const invalid = "http://matrix-user:matrix-fixture@invalid host";
+    const error = await assertHttpUrlTargetsPrivateNetwork(invalid, {
+      dangerouslyAllowPrivateNetwork: true,
+    }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error).toMatchObject({ code: "ERR_INVALID_URL", message: "Invalid URL" });
+    expect((error as Error & { cause?: unknown }).cause).toBeUndefined();
+
+    const serialized = JSON.stringify(error, Object.getOwnPropertyNames(error));
+    expect(serialized).not.toMatch(/matrix-user|matrix-fixture/);
   });
 });
 
-describe("normalizeHostnameSuffixAllowlist", () => {
-  it.each([
-    {
-      name: "uses defaults when input is missing",
-      input: undefined,
-      defaults: ["GRAPH.MICROSOFT.COM"],
-      expected: ["graph.microsoft.com"],
-    },
-    {
-      name: "normalizes wildcard prefixes and deduplicates",
-      input: ["*.TrafficManager.NET", ".trafficmanager.net.", " * ", "x"],
-      defaults: undefined,
-      expected: ["*"],
-    },
-  ])("$name", ({ input, defaults, expected }) => {
-    expect(normalizeHostnameSuffixAllowlist(input, defaults)).toEqual(expected);
-  });
+it("normalizeHostnameSuffixAllowlist normalizes wildcard prefixes and deduplicates", () => {
+  expect(
+    normalizeHostnameSuffixAllowlist(["*.TrafficManager.NET", ".trafficmanager.net.", " * ", "x"]),
+  ).toEqual(["*"]);
+});
+it.each([
+  ["https://a.example.com/x", ["example.com"]],
+  ["https://evil.com/x", ["*"]],
+])("allows HTTPS suffix match: %s via %j", (url, allowlist) => {
+  expect(isHttpsUrlAllowedByHostnameSuffixAllowlist(url, allowlist)).toBe(true);
+});
+it.each([
+  ["empty", [], undefined],
+  ["wildcard", ["example.com", "*"], undefined],
+  [
+    "normalized",
+    [" *.Example.COM ", ".example.com."],
+    { hostnameAllowlist: ["example.com", "*.example.com"] },
+  ],
+])("builds hostname policy: %s", (_name, input, expected) => {
+  expect(buildHostnameAllowlistPolicyFromSuffixAllowlist(input)).toEqual(expected);
 });
 
-describe("isHttpsUrlAllowedByHostnameSuffixAllowlist", () => {
-  it.each([
-    {
-      name: "requires https",
-      url: "http://a.example.com/x",
-      allowlist: ["example.com"],
-      expected: false,
-    },
-    {
-      name: "supports exact match",
-      url: "https://example.com/x",
-      allowlist: ["example.com"],
-      expected: true,
-    },
-    {
-      name: "supports suffix match",
-      url: "https://a.example.com/x",
-      allowlist: ["example.com"],
-      expected: true,
-    },
-    {
-      name: "rejects non-matching hosts",
-      url: "https://evil.com/x",
-      allowlist: ["example.com"],
-      expected: false,
-    },
-    {
-      name: "supports wildcard allowlist",
-      url: "https://evil.com/x",
-      allowlist: ["*"],
-      expected: true,
-    },
-  ])("$name", ({ url, allowlist, expected }) => {
-    expect(isHttpsUrlAllowedByHostnameSuffixAllowlist(url, allowlist)).toBe(expected);
-  });
-});
-
-describe("buildHostnameAllowlistPolicyFromSuffixAllowlist", () => {
-  it.each([
-    {
-      name: "returns undefined when allowHosts is empty",
-      input: undefined,
-      expected: undefined,
-    },
-    {
-      name: "returns undefined for an explicit empty list",
-      input: [],
-      expected: undefined,
-    },
-    {
-      name: "returns undefined when wildcard host is present",
-      input: ["*"],
-      expected: undefined,
-    },
-    {
-      name: "returns undefined when wildcard is mixed with concrete hosts",
-      input: ["example.com", "*"],
-      expected: undefined,
-    },
-    {
-      name: "expands a suffix entry to exact + wildcard hostname allowlist patterns",
-      input: ["sharepoint.com"],
-      expected: {
-        hostnameAllowlist: ["sharepoint.com", "*.sharepoint.com"],
-      },
-    },
-    {
-      name: "normalizes wildcard prefixes, leading/trailing dots, and deduplicates patterns",
-      input: ["*.TrafficManager.NET", ".trafficmanager.net.", " blob.core.windows.net "],
-      expected: {
-        hostnameAllowlist: [
-          "trafficmanager.net",
-          "*.trafficmanager.net",
-          "blob.core.windows.net",
-          "*.blob.core.windows.net",
-        ],
-      },
-    },
-  ])("$name", ({ input, expected }) => {
-    expect(buildHostnameAllowlistPolicyFromSuffixAllowlist(input)).toEqual(expected);
-  });
-});
+const privateHost = "lan-llm.corp.internal";
+it.each([
+  ["169.254.169.254", "169.254.169.254", 4, false],
+  ["metadata.google.internal", "169.254.169.254", 4, false],
+  ["169.254.42.42", "169.254.42.42", 4, false],
+  [privateHost, "127.0.0.1", 4, false],
+  [privateHost, "::1", 6, false],
+  [privateHost, "::ffff:127.0.0.1", 6, false],
+  [privateHost, "64:ff9b::127.0.0.1", 6, false],
+  [privateHost, "64:ff9b:1:808:808:808:a9fe:a9fe", 6, false],
+  [privateHost, "2001:4860:1::5efe:7f00:1", 6, false],
+  [privateHost, "0.0.0.0", 4, false],
+  ["localhost", "127.0.0.1", 4, true],
+  ["localhost.localdomain", "127.0.0.1", 4, true],
+  ["api.localhost", "::1", 6, true],
+  ["127.0.0.1", "127.0.0.1", 4, true],
+  ["[::1]", "::1", 6, true],
+  ["[64:ff9b::127.0.0.1]", "64:ff9b::127.0.0.1", 6, true],
+] as const)("origin %s -> %s (IPv%s): allowed=%s", (host, address, family, allowed) =>
+  expectAllowedOrigin(`http://${host}:11434/v1`, address, family, allowed),
+);

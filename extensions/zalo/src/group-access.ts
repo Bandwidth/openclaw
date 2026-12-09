@@ -1,49 +1,18 @@
-import {
-  evaluateSenderGroupAccess,
-  isNormalizedSenderAllowed,
-  resolveOpenProviderRuntimeGroupPolicy,
-  type GroupPolicy,
-  type SenderGroupAccessDecision,
-} from "./runtime-api.js";
+import type { StableChannelIngressIdentityParams } from "openclaw/plugin-sdk/channel-ingress-runtime";
+
+export { resolveOpenProviderRuntimeGroupPolicy as resolveZaloRuntimeGroupPolicy } from "openclaw/plugin-sdk/runtime-group-policy";
 
 const ZALO_ALLOW_FROM_PREFIX_RE = /^(zalo|zl):/i;
 
-export function isZaloSenderAllowed(senderId: string, allowFrom: string[]): boolean {
-  return isNormalizedSenderAllowed({
-    senderId,
-    allowFrom,
-    stripPrefixRe: ZALO_ALLOW_FROM_PREFIX_RE,
-  });
+function normalizeZaloAllowEntry(value: string): string {
+  return value.trim().replace(ZALO_ALLOW_FROM_PREFIX_RE, "").trim().toLowerCase();
 }
 
-export function resolveZaloRuntimeGroupPolicy(params: {
-  providerConfigPresent: boolean;
-  groupPolicy?: GroupPolicy;
-  defaultGroupPolicy?: GroupPolicy;
-}): {
-  groupPolicy: GroupPolicy;
-  providerMissingFallbackApplied: boolean;
-} {
-  return resolveOpenProviderRuntimeGroupPolicy({
-    providerConfigPresent: params.providerConfigPresent,
-    groupPolicy: params.groupPolicy,
-    defaultGroupPolicy: params.defaultGroupPolicy,
-  });
-}
-
-export function evaluateZaloGroupAccess(params: {
-  providerConfigPresent: boolean;
-  configuredGroupPolicy?: GroupPolicy;
-  defaultGroupPolicy?: GroupPolicy;
-  groupAllowFrom: string[];
-  senderId: string;
-}): SenderGroupAccessDecision {
-  return evaluateSenderGroupAccess({
-    providerConfigPresent: params.providerConfigPresent,
-    configuredGroupPolicy: params.configuredGroupPolicy,
-    defaultGroupPolicy: params.defaultGroupPolicy,
-    groupAllowFrom: params.groupAllowFrom,
-    senderId: params.senderId,
-    isSenderAllowed: isZaloSenderAllowed,
-  });
-}
+export const zaloIngressIdentity = {
+  key: "zalo-user-id",
+  // Bot API updates come from the secret-token webhook or token-authenticated polling.
+  authentication: "verified",
+  normalize: normalizeZaloAllowEntry,
+  sensitivity: "pii",
+  entryIdPrefix: "zalo-entry",
+} satisfies StableChannelIngressIdentityParams;

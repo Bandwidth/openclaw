@@ -1,121 +1,106 @@
-import { beforeAll, beforeEach, describe, it, vi } from "vitest";
-import {
-  expectAugmentedCodexCatalog,
-  expectCodexBuiltInSuppression,
-  expectCodexMissingAuthHint,
-  importProviderRuntimeCatalogModule,
-  loadBundledPluginPublicSurfaceSync,
-} from "../../../test/helpers/plugins/provider-catalog.js";
-import type { ProviderPlugin } from "../../../test/helpers/plugins/provider-catalog.js";
 import {
   registerProviderPlugin,
   requireRegisteredProvider,
-} from "../../../test/helpers/plugins/provider-registration.js";
+} from "openclaw/plugin-sdk/plugin-test-runtime";
+import {
+  expectAugmentedCodexCatalog,
+  expectedOpenaiPluginCodexCatalogEntriesWithGpt55 as expectedCatalog,
+  expectCodexMissingAuthHint,
+  importProviderRuntimeCatalogModule,
+  type ProviderPlugin,
+} from "openclaw/plugin-sdk/provider-test-contracts";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const PROVIDER_CATALOG_CONTRACT_TIMEOUT_MS = 300_000;
+const catalog = vi.hoisted(() => ({ providers: new Array<ProviderPlugin>() }));
 
-type ResolvePluginProviders = (params?: { onlyPluginIds?: string[] }) => ProviderPlugin[];
-type ResolveOwningPluginIdsForProvider = (params: { provider: string }) => string[] | undefined;
-type ResolveCatalogHookProviderPluginIds = (params: unknown) => string[];
-
-const resolvePluginProvidersMock = vi.hoisted(() => vi.fn<ResolvePluginProviders>(() => []));
-const resolveOwningPluginIdsForProviderMock = vi.hoisted(() =>
-  vi.fn<ResolveOwningPluginIdsForProvider>(() => undefined),
-);
-const resolveCatalogHookProviderPluginIdsMock = vi.hoisted(() =>
-  vi.fn<ResolveCatalogHookProviderPluginIds>((_) => [] as string[]),
-);
-
-vi.mock("../../../src/plugins/providers.js", () => ({
-  resolveOwningPluginIdsForProvider: (params: unknown) =>
-    resolveOwningPluginIdsForProviderMock(params as never),
-  resolveCatalogHookProviderPluginIds: (params: unknown) =>
-    resolveCatalogHookProviderPluginIdsMock(params as never),
-}));
-
-vi.mock("../../../src/plugins/providers.runtime.js", () => ({
-  resolvePluginProviders: (params: unknown) => resolvePluginProvidersMock(params as never),
-}));
+vi.mock("openclaw/plugin-sdk/provider-catalog-runtime", async () => {
+  const actual = await vi.importActual<
+    typeof import("openclaw/plugin-sdk/provider-catalog-runtime")
+  >("openclaw/plugin-sdk/provider-catalog-runtime");
+  return {
+    ...actual,
+    augmentModelCatalogWithProviderPlugins: async (params: {
+      context: Parameters<NonNullable<ProviderPlugin["augmentModelCatalog"]>>[0];
+    }) => {
+      const supplemental = [];
+      for (const provider of catalog.providers) {
+        supplemental.push(...((await provider.augmentModelCatalog?.(params.context)) ?? []));
+      }
+      return supplemental;
+    },
+  };
+});
 
 export function describeOpenAIProviderCatalogContract() {
-  let augmentModelCatalogWithProviderPlugins: Awaited<
-    ReturnType<typeof importProviderRuntimeCatalogModule>
-  >["augmentModelCatalogWithProviderPlugins"];
-  let resetProviderRuntimeHookCacheForTest: Awaited<
-    ReturnType<typeof importProviderRuntimeCatalogModule>
-  >["resetProviderRuntimeHookCacheForTest"];
-  let resolveProviderBuiltInModelSuppression: Awaited<
-    ReturnType<typeof importProviderRuntimeCatalogModule>
-  >["resolveProviderBuiltInModelSuppression"];
-  let openaiProviders: ProviderPlugin[];
-  let openaiProvider: ProviderPlugin;
+  const contractDepsPromise = (async () => {
+    vi.resetModules();
+    const { providers: openaiProviders } = await registerProviderPlugin({
+      plugin: (await import("../index.js")).default,
+      id: "openai",
+      name: "OpenAI",
+    });
+    const openaiProvider = requireRegisteredProvider(openaiProviders, "openai", "provider");
+    const { augmentModelCatalogWithProviderPlugins } = await importProviderRuntimeCatalogModule();
+    return { augmentModelCatalogWithProviderPlugins, openaiProviders, openaiProvider };
+  })();
 
-  describe(
-    "openai provider catalog contract",
-    { timeout: PROVIDER_CATALOG_CONTRACT_TIMEOUT_MS },
-    () => {
-      beforeAll(async () => {
-        vi.resetModules();
-        const openaiPlugin = loadBundledPluginPublicSurfaceSync<{
-          default: Parameters<typeof registerProviderPlugin>[0]["plugin"];
-        }>({
-          pluginId: "openai",
-          artifactBasename: "index.js",
-        });
-        openaiProviders = registerProviderPlugin({
-          plugin: openaiPlugin.default,
-          id: "openai",
-          name: "OpenAI",
-        }).providers;
-        openaiProvider = requireRegisteredProvider(openaiProviders, "openai", "provider");
-        ({
-          augmentModelCatalogWithProviderPlugins,
-          resetProviderRuntimeHookCacheForTest,
-          resolveProviderBuiltInModelSuppression,
-        } = await importProviderRuntimeCatalogModule());
-      });
+  describe("openai provider catalog contract", { timeout: 300_000 }, () => {
+    beforeEach(async () => {
+      catalog.providers = (await contractDepsPromise).openaiProviders;
+    });
 
-      beforeEach(() => {
-        resetProviderRuntimeHookCacheForTest();
+    it("keeps codex-only missing-auth hints wired through the provider runtime", async () => {
+      const { openaiProvider } = await contractDepsPromise;
+      expectCodexMissingAuthHint(
+        (params) => openaiProvider.buildMissingAuthMessage?.(params.context) ?? undefined,
+        "openai/gpt-6-astra",
+      );
+    });
 
-        resolvePluginProvidersMock.mockReset();
-        resolvePluginProvidersMock.mockImplementation((params?: { onlyPluginIds?: string[] }) => {
-          const onlyPluginIds = params?.onlyPluginIds;
-          if (!onlyPluginIds || onlyPluginIds.length === 0) {
-            return openaiProviders;
-          }
-          return onlyPluginIds.includes("openai") ? openaiProviders : [];
-        });
+    it("keeps bundled model augmentation wired through the provider runtime", async () => {
+      const { augmentModelCatalogWithProviderPlugins } = await contractDepsPromise;
+      await expectAugmentedCodexCatalog(augmentModelCatalogWithProviderPlugins, expectedCatalog);
+    });
 
-        resolveOwningPluginIdsForProviderMock.mockReset();
-        resolveOwningPluginIdsForProviderMock.mockImplementation((params) => {
-          switch (params.provider) {
-            case "azure-openai-responses":
-            case "openai":
-            case "openai-codex":
-              return ["openai"];
-            default:
-              return undefined;
-          }
-        });
+    it("stops catalog template searches after the preferred rows match", async () => {
+      const { openaiProvider } = await contractDepsPromise;
+      const preferredIds = ["gpt-5.4-pro", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano"];
+      const cost = { input: 2, output: 8, cacheRead: 1, cacheWrite: 0 };
+      let providerReads = 0;
+      const entries = Array.from({ length: 1_000 }, (_, index) => ({
+        get provider() {
+          providerReads += 1;
+          return "openai";
+        },
+        id: preferredIds[index] ?? `unrelated-${index}`,
+        name: `Catalog row ${index}`,
+        api: "openai-responses" as const,
+        baseUrl: "https://api.example/v1",
+        cost,
+      }));
+      const before = structuredClone(entries);
+      providerReads = 0;
 
-        resolveCatalogHookProviderPluginIdsMock.mockReset();
-        resolveCatalogHookProviderPluginIdsMock.mockReturnValue(["openai"]);
-      });
-
-      it("keeps codex-only missing-auth hints wired through the provider runtime", () => {
-        expectCodexMissingAuthHint(
-          (params) => openaiProvider.buildMissingAuthMessage?.(params.context) ?? undefined,
-        );
-      });
-
-      it("keeps built-in model suppression wired through the provider runtime", () => {
-        expectCodexBuiltInSuppression(resolveProviderBuiltInModelSuppression);
-      });
-
-      it("keeps bundled model augmentation wired through the provider runtime", async () => {
-        await expectAugmentedCodexCatalog(augmentModelCatalogWithProviderPlugins);
-      });
-    },
-  );
+      const result = await openaiProvider.augmentModelCatalog?.({ env: {}, entries });
+      const observedReads = providerReads;
+      expect(result).toEqual(
+        expectedCatalog.map((entry, index) =>
+          Object.assign(
+            {
+              ...entry,
+              api: "openai-responses",
+              baseUrl: "https://api.example/v1",
+              cost,
+              reasoning: true,
+              input: ["text", "image"],
+              contextWindow: index < 3 ? 1_050_000 : 400_000,
+            },
+            index === 0 ? { contextTokens: 272_000 } : {},
+          ),
+        ),
+      );
+      expect(entries).toEqual(before);
+      expect(observedReads).toBeLessThan(32);
+    });
+  });
 }

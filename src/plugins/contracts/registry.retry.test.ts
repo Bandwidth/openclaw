@@ -1,180 +1,140 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderPlugin, WebSearchProviderPlugin } from "../types.js";
-
-type MockPluginRecord = {
-  id: string;
-  status: "loaded" | "error";
-  error?: string;
-  providerIds: string[];
-  webSearchProviderIds: string[];
-};
-
-type MockRuntimeRegistry = {
-  plugins: MockPluginRecord[];
-  diagnostics: Array<{ pluginId?: string; message: string }>;
-  providers: Array<{ pluginId: string; provider: ProviderPlugin }>;
-  webSearchProviders: Array<{ pluginId: string; provider: WebSearchProviderPlugin }>;
-};
-
-function createMockRuntimeRegistry(params: {
-  plugin: MockPluginRecord;
-  providers?: Array<{ pluginId: string; provider: ProviderPlugin }>;
-  webSearchProviders?: Array<{ pluginId: string; provider: WebSearchProviderPlugin }>;
-  diagnostics?: Array<{ pluginId?: string; message: string }>;
-}): MockRuntimeRegistry {
-  return {
-    plugins: [params.plugin],
-    diagnostics: params.diagnostics ?? [],
-    providers: params.providers ?? [],
-    webSearchProviders: params.webSearchProviders ?? [],
-  };
-}
+import "../../test-utils/prepare-compiled-subprocesses.js";
+import type { PluginWebFetchProviderEntry, ProviderPlugin } from "../types.js";
 
 afterEach(() => {
   vi.resetModules();
   vi.restoreAllMocks();
 });
 
-describe("plugin contract registry scoped retries", () => {
-  it("retries provider loads after a transient plugin-scoped runtime error", async () => {
-    const loadBundledCapabilityRuntimeRegistry = vi
-      .fn()
-      .mockReturnValueOnce(
-        createMockRuntimeRegistry({
-          plugin: {
-            id: "xai",
-            status: "error",
-            error: "transient xai load failure",
-            providerIds: [],
-            webSearchProviderIds: [],
-          },
-          diagnostics: [{ pluginId: "xai", message: "transient xai load failure" }],
-        }),
-      )
-      .mockReturnValueOnce(
-        createMockRuntimeRegistry({
-          plugin: {
-            id: "xai",
-            status: "loaded",
-            providerIds: ["xai"],
-            webSearchProviderIds: ["grok"],
-          },
-          providers: [
-            {
-              pluginId: "xai",
-              provider: {
-                id: "xai",
-                label: "xAI",
-                docsPath: "/providers/xai",
-                auth: [],
-              } as ProviderPlugin,
-            },
-          ],
-        }),
-      );
+function mockRuntimeFallback() {
+  const loadBundledCapabilityRuntimeRegistry = vi.fn(() => {
+    throw new Error("public artifact should not hit bundled runtime registry");
+  });
+  // mock-isolation: public-artifact lookup must never initialize bundled provider runtimes.
+  vi.doMock("../bundled-capability-runtime.js", () => ({ loadBundledCapabilityRuntimeRegistry }));
+  return loadBundledCapabilityRuntimeRegistry;
+}
 
-    vi.doMock("../bundled-capability-runtime.js", () => ({
-      loadBundledCapabilityRuntimeRegistry,
+function makeProvider(label: string): ProviderPlugin {
+  return { id: "openai", label, auth: [] };
+}
+
+describe("plugin contract registry public artifacts", () => {
+  it("scopes provider load failures and prefers public artifacts over the runtime registry", async () => {
+    const loadBundledCapabilityRuntimeRegistry = mockRuntimeFallback();
+    let artifactsAvailable = false;
+    const resolveBundledExplicitProviderContractsFromPublicArtifacts = vi.fn(() =>
+      artifactsAvailable
+        ? [
+            { pluginId: "openai", provider: makeProvider("OpenAI") },
+            { pluginId: "openai", provider: makeProvider("OpenAI Codex") },
+          ]
+        : null,
+    );
+
+    vi.doMock("../provider-contract-public-artifacts.js", () => ({
+      resolveBundledExplicitProviderContractsFromPublicArtifacts,
     }));
 
-    const { resolveProviderContractProvidersForPluginIds } = await import("./registry.js");
+    const {
+      resolveProviderContractEntriesForPluginId,
+      resolveProviderContractProvidersForPluginIds,
+    } = await import("./registry.js");
+
+    expect(() => resolveProviderContractProvidersForPluginIds(["openai"])).toThrow(
+      "public artifact should not hit bundled runtime registry",
+    );
+    expect(loadBundledCapabilityRuntimeRegistry).toHaveBeenCalledTimes(1);
+
+    artifactsAvailable = true;
+    expect(
+      resolveProviderContractEntriesForPluginId("openai").map((entry) => entry.provider.label),
+    ).toEqual(["OpenAI", "OpenAI Codex"]);
 
     expect(
-      resolveProviderContractProvidersForPluginIds(["xai"]).map((provider) => provider.id),
-    ).toEqual(["xai"]);
-    expect(loadBundledCapabilityRuntimeRegistry).toHaveBeenCalledTimes(2);
+      resolveProviderContractProvidersForPluginIds(["openai", "openai"]).map(({ id, label }) => ({
+        id,
+        label,
+      })),
+    ).toEqual([{ id: "openai", label: "OpenAI Codex" }]);
+    expect(resolveBundledExplicitProviderContractsFromPublicArtifacts).toHaveBeenCalledTimes(3);
+    expect(loadBundledCapabilityRuntimeRegistry).toHaveBeenCalledTimes(1);
   });
 
-  it("retries web search provider loads after a transient plugin-scoped runtime error", async () => {
-    const loadBundledCapabilityRuntimeRegistry = vi
-      .fn()
-      .mockReturnValueOnce(
-        createMockRuntimeRegistry({
-          plugin: {
-            id: "xai",
-            status: "error",
-            error: "transient grok load failure",
-            providerIds: [],
-            webSearchProviderIds: [],
-          },
-          diagnostics: [{ pluginId: "xai", message: "transient grok load failure" }],
+  it("uses web search public artifacts before falling back to the bundled runtime registry", async () => {
+    const loadBundledCapabilityRuntimeRegistry = mockRuntimeFallback();
+    const resolveBundledExplicitWebSearchProvidersFromPublicArtifacts = vi.fn(() => [
+      {
+        pluginId: "google",
+        id: "gemini",
+        label: "Gemini",
+        hint: "Search with Gemini",
+        envVars: ["GEMINI_API_KEY"],
+        placeholder: "GEMINI_API_KEY",
+        signupUrl: "https://aistudio.google.com",
+        credentialPath: "plugins.entries.google.config.webSearch.apiKey",
+        requiresCredential: true,
+        getCredentialValue: () => undefined,
+        setCredentialValue() {},
+        createTool: () => ({
+          description: "search",
+          parameters: {},
+          execute: async () => ({}),
         }),
-      )
-      .mockReturnValueOnce(
-        createMockRuntimeRegistry({
-          plugin: {
-            id: "xai",
-            status: "loaded",
-            providerIds: ["xai"],
-            webSearchProviderIds: ["grok"],
-          },
-          webSearchProviders: [
-            {
-              pluginId: "xai",
-              provider: {
-                id: "grok",
-                label: "Grok Search",
-                hint: "Search the web with Grok",
-                envVars: ["XAI_API_KEY"],
-                placeholder: "XAI_API_KEY",
-                signupUrl: "https://x.ai",
-                credentialPath: "plugins.entries.xai.config.webSearch.apiKey",
-                requiresCredential: true,
-                getCredentialValue: () => undefined,
-                setCredentialValue() {},
-                createTool: () => ({
-                  description: "search",
-                  parameters: {},
-                  execute: async () => ({}),
-                }),
-              } as WebSearchProviderPlugin,
-            },
-          ],
-        }),
-      );
+      },
+    ]);
 
-    vi.doMock("../bundled-capability-runtime.js", () => ({
-      loadBundledCapabilityRuntimeRegistry,
+    vi.doMock("../web-provider-public-artifacts.explicit.js", () => ({
+      resolveBundledExplicitWebSearchProvidersFromPublicArtifacts,
     }));
 
     const { resolveWebSearchProviderContractEntriesForPluginId } = await import("./registry.js");
 
     expect(
-      resolveWebSearchProviderContractEntriesForPluginId("xai").map((entry) => entry.provider.id),
-    ).toEqual(["grok"]);
-    expect(loadBundledCapabilityRuntimeRegistry).toHaveBeenCalledTimes(2);
+      resolveWebSearchProviderContractEntriesForPluginId("google").map(
+        (entry) => entry.provider.id,
+      ),
+    ).toEqual(["gemini"]);
+    expect(resolveBundledExplicitWebSearchProvidersFromPublicArtifacts).toHaveBeenCalledTimes(1);
+    expect(loadBundledCapabilityRuntimeRegistry).not.toHaveBeenCalled();
   });
 
-  it("reuses the single registered provider contract for paired manifest alias ids", async () => {
-    const loadBundledCapabilityRuntimeRegistry = vi.fn().mockReturnValue(
-      createMockRuntimeRegistry({
-        plugin: {
-          id: "byteplus",
-          status: "loaded",
-          providerIds: ["byteplus"],
-          webSearchProviderIds: [],
-        },
-        providers: [
-          {
-            pluginId: "byteplus",
-            provider: {
-              id: "byteplus",
-              label: "BytePlus",
-              docsPath: "/providers/byteplus",
-              auth: [],
-            } as ProviderPlugin,
-          },
-        ],
-      }),
-    );
-
-    vi.doMock("../bundled-capability-runtime.js", () => ({
-      loadBundledCapabilityRuntimeRegistry,
+  it("uses web fetch public artifacts before falling back to the bundled runtime registry", async () => {
+    const loadBundledCapabilityRuntimeRegistry = mockRuntimeFallback();
+    const provider: PluginWebFetchProviderEntry = {
+      pluginId: "firecrawl",
+      id: "firecrawl",
+      label: "Firecrawl",
+      hint: "Fetch with Firecrawl",
+      envVars: ["FIRECRAWL_API_KEY"],
+      placeholder: "FIRECRAWL_API_KEY",
+      signupUrl: "https://firecrawl.dev",
+      credentialPath: "plugins.entries.firecrawl.config.webFetch.apiKey",
+      getCredentialValue: () => undefined,
+      setCredentialValue() {},
+      createTool: () => null,
+    };
+    const resolveBundledExplicitWebFetchProvidersFromPublicArtifacts = vi.fn<
+      () => PluginWebFetchProviderEntry[] | null
+    >(() => [provider]);
+    vi.doMock("../web-provider-public-artifacts.explicit.js", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../web-provider-public-artifacts.explicit.js")>()),
+      resolveBundledExplicitWebFetchProvidersFromPublicArtifacts,
     }));
 
-    const { requireProviderContractProvider } = await import("./registry.js");
+    const { resolveWebFetchProviderContractEntriesForPluginId } = await import("./registry.js");
+    expect(resolveBundledExplicitWebFetchProvidersFromPublicArtifacts).not.toHaveBeenCalled();
+    expect(loadBundledCapabilityRuntimeRegistry).not.toHaveBeenCalled();
+    expect(resolveWebFetchProviderContractEntriesForPluginId("firecrawl")).toEqual([
+      { pluginId: "firecrawl", provider, credentialValue: "firecrawl-test" },
+    ]);
+    expect(loadBundledCapabilityRuntimeRegistry).not.toHaveBeenCalled();
 
-    expect(requireProviderContractProvider("byteplus-plan").id).toBe("byteplus");
+    resolveBundledExplicitWebFetchProvidersFromPublicArtifacts.mockReturnValueOnce(null);
+    expect(() => resolveWebFetchProviderContractEntriesForPluginId("firecrawl")).toThrow(
+      "public artifact should not hit bundled runtime registry",
+    );
     expect(loadBundledCapabilityRuntimeRegistry).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,87 +1,78 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, expect, it, vi } from "vitest";
+import { withMockedWindowsPlatform } from "../test-utils/vitest-spies.js";
 import { startLazyPluginServiceModule } from "./lazy-service-module.js";
 
-function createAsyncHookMock() {
-  return vi.fn(async () => {});
-}
-
 function createLazyModuleLifecycle() {
-  const start = createAsyncHookMock();
-  const stop = createAsyncHookMock();
-  return {
-    start,
-    stop,
-    module: {
-      startDefault: start,
-      stopDefault: stop,
-    },
-  };
+  const start = vi.fn(async () => {});
+  const stop = vi.fn(async () => {});
+  return { start, stop, module: { startDefault: start, stopDefault: stop } };
 }
 
-async function expectLifecycleStarted(params: {
-  overrideEnvVar?: string;
-  loadDefaultModule?: () => Promise<Record<string, unknown>>;
-  loadOverrideModule?: (spec: string) => Promise<Record<string, unknown>>;
-  startExportNames: string[];
-  stopExportNames?: string[];
-}) {
+function startService(params: Partial<Parameters<typeof startLazyPluginServiceModule>[0]>) {
   return startLazyPluginServiceModule({
-    ...(params.overrideEnvVar ? { overrideEnvVar: params.overrideEnvVar } : {}),
-    loadDefaultModule: params.loadDefaultModule ?? (async () => createLazyModuleLifecycle().module),
-    ...(params.loadOverrideModule ? { loadOverrideModule: params.loadOverrideModule } : {}),
-    startExportNames: params.startExportNames,
-    ...(params.stopExportNames ? { stopExportNames: params.stopExportNames } : {}),
+    loadDefaultModule: async () => createLazyModuleLifecycle().module,
+    startExportNames: ["startDefault"],
+    ...params,
   });
 }
 
-describe("startLazyPluginServiceModule", () => {
-  afterEach(() => {
-    delete process.env.OPENCLAW_LAZY_SERVICE_SKIP;
-    delete process.env.OPENCLAW_LAZY_SERVICE_OVERRIDE;
-  });
-
-  it("starts the default module and returns its stop hook", async () => {
-    const lifecycle = createLazyModuleLifecycle();
-
-    const handle = await expectLifecycleStarted({
-      loadDefaultModule: async () => lifecycle.module,
-      startExportNames: ["startDefault"],
-      stopExportNames: ["stopDefault"],
-    });
-
-    expect(lifecycle.start).toHaveBeenCalledTimes(1);
-    expect(handle).not.toBeNull();
-    await handle?.stop();
-    expect(lifecycle.stop).toHaveBeenCalledTimes(1);
-  });
-
-  it("honors skip env before loading the module", async () => {
-    process.env.OPENCLAW_LAZY_SERVICE_SKIP = "1";
-    const loadDefaultModule = vi.fn(async () => createLazyModuleLifecycle().module);
-
-    const handle = await startLazyPluginServiceModule({
-      skipEnvVar: "OPENCLAW_LAZY_SERVICE_SKIP",
-      loadDefaultModule,
-      startExportNames: ["startDefault"],
-    });
-
-    expect(handle).toBeNull();
-    expect(loadDefaultModule).not.toHaveBeenCalled();
-  });
-
-  it("uses the override module when configured", async () => {
-    process.env.OPENCLAW_LAZY_SERVICE_OVERRIDE = "virtual:service";
-    const start = createAsyncHookMock();
-    const loadOverrideModule = vi.fn(async () => ({ startOverride: start }));
-
-    await expectLifecycleStarted({
-      overrideEnvVar: "OPENCLAW_LAZY_SERVICE_OVERRIDE",
-      loadDefaultModule: async () => ({ startDefault: createAsyncHookMock() }),
-      loadOverrideModule,
-      startExportNames: ["startOverride", "startDefault"],
-    });
-
-    expect(loadOverrideModule).toHaveBeenCalledWith("virtual:service");
-    expect(start).toHaveBeenCalledTimes(1);
-  });
+afterEach(() => {
+  delete process.env.OPENCLAW_LAZY_SERVICE_SKIP;
+  delete process.env.OPENCLAW_LAZY_SERVICE_OVERRIDE;
 });
+
+it("starts the default module and returns its stop hook", async () => {
+  const lifecycle = createLazyModuleLifecycle();
+
+  const handle = await startService({
+    loadDefaultModule: async () => lifecycle.module,
+    stopExportNames: ["stopDefault"],
+  });
+
+  expect(lifecycle.start).toHaveBeenCalledTimes(1);
+  await expectDefined(handle, "lazy service handle").stop();
+  expect(lifecycle.stop).toHaveBeenCalledTimes(1);
+});
+
+it("honors skip env before loading the module", async () => {
+  process.env.OPENCLAW_LAZY_SERVICE_SKIP = "1";
+  const loadDefaultModule = vi.fn(async () => createLazyModuleLifecycle().module);
+
+  const handle = await startService({
+    skipEnvVar: "OPENCLAW_LAZY_SERVICE_SKIP",
+    loadDefaultModule,
+  });
+
+  expect(handle).toBeNull();
+  expect(loadDefaultModule).not.toHaveBeenCalled();
+});
+
+it.each(["C:\\Users\\alice\\browser-service.mjs", "virtual:service"])(
+  "loads caller-owned override %s with optional validation",
+  async (specifier) => {
+    process.env.OPENCLAW_LAZY_SERVICE_OVERRIDE = specifier;
+    const start = vi.fn(async () => {});
+    const loadOverrideModule = vi.fn(async () => ({ startOverride: start }));
+    const validateOverrideSpecifier = specifier.startsWith("virtual:")
+      ? vi.fn((value: string) => `validated:${value}`)
+      : undefined;
+
+    const load = () =>
+      startService({
+        overrideEnvVar: "OPENCLAW_LAZY_SERVICE_OVERRIDE",
+        loadOverrideModule,
+        validateOverrideSpecifier,
+        startExportNames: ["startOverride"],
+      });
+    await (validateOverrideSpecifier ? load() : withMockedWindowsPlatform(load));
+
+    expect(loadOverrideModule).toHaveBeenCalledWith(
+      validateOverrideSpecifier ? `validated:${specifier}` : specifier,
+    );
+    expect(start).toHaveBeenCalledTimes(1);
+    if (validateOverrideSpecifier) {
+      expect(validateOverrideSpecifier).toHaveBeenCalledWith(specifier);
+    }
+  },
+);

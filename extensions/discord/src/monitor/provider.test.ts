@@ -1,715 +1,566 @@
 import { EventEmitter } from "node:events";
-import { RateLimitError } from "@buape/carbon";
-import { AcpRuntimeError } from "openclaw/plugin-sdk/acp-runtime";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
+import { IncognitoSessionSyncAccessError } from "openclaw/plugin-sdk/acp-runtime";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { createTestPluginServiceScheduler } from "openclaw/plugin-sdk/plugin-test-api";
+import {
+  createEmptyPluginRegistry,
+  setActivePluginRegistry,
+} from "openclaw/plugin-sdk/plugin-test-runtime";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { RateLimitError, RequestClient } from "../internal/rest.js";
+import { firstMockArg } from "../test-support/mock-calls.js";
 import {
   baseConfig,
   baseRuntime,
-  getFirstDiscordMessageHandlerParams,
   getProviderMonitorTestMocks,
   resetDiscordProviderMonitorMocks,
 } from "../test-support/provider.test-support.js";
+import * as voiceCommands from "../voice/command.js";
+import { DiscordGuildJoinIntroductionListener } from "./listeners.guild-join.js";
+import { formatDiscordDeployErrorDetails } from "./provider.deploy-errors.js";
+import type { runDiscordGatewayLifecycle } from "./provider.lifecycle.js";
 
 const {
   clientConstructorOptionsMock,
+  clientDeployCommandsMock,
   clientFetchUserMock,
   clientGetPluginMock,
-  clientHandleDeployRequestMock,
-  createDiscordAutoPresenceControllerMock,
   createDiscordMessageHandlerMock,
   createDiscordNativeCommandMock,
   createdBindingManagers,
-  createNoopThreadBindingManagerMock,
   createThreadBindingManagerMock,
   getAcpSessionStatusMock,
-  getPluginCommandSpecsMock,
-  isVerboseMock,
+  isNativeCommandsExplicitlyDisabledMock,
   listNativeCommandSpecsForConfigMock,
-  listSkillCommandsForAgentsMock,
   monitorLifecycleMock,
   reconcileAcpThreadBindingsOnStartupMock,
-  resolveDiscordAllowlistConfigMock,
   resolveDiscordAccountMock,
   resolveNativeCommandsEnabledMock,
-  resolveNativeSkillsEnabledMock,
-  shouldLogVerboseMock,
   voiceRuntimeModuleLoadedMock,
 } = getProviderMonitorTestMocks();
 
+const { voiceAutoJoinMock, probeDiscordApplicationIdMock } = vi.hoisted(() => ({
+  voiceAutoJoinMock: vi.fn(async () => undefined),
+  probeDiscordApplicationIdMock: vi.fn<typeof import("../probe.js").probeDiscordApplicationId>(),
+}));
+
 let monitorDiscordProvider: typeof import("./provider.js").monitorDiscordProvider;
-let providerTesting: typeof import("./provider.js").__testing;
 
-function createCompatRateLimitError(
-  response: Response,
-  body: { message: string; retry_after: number; global: boolean },
-  request?: Request,
-): RateLimitError {
-  const compatRequest =
-    request ??
-    new Request("https://discord.com/api/v10/applications/commands", {
-      method: "PUT",
-    });
-  const RateLimitErrorCtor = RateLimitError as unknown as new (
-    response: Response,
-    body: { message: string; retry_after: number; global: boolean },
-    request?: Request,
-  ) => RateLimitError;
-  return new RateLimitErrorCtor(response, body, compatRequest);
+function createAcpRuntimeError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
 }
 
-function createConfigWithDiscordAccount(overrides: Record<string, unknown> = {}): OpenClawConfig {
-  return {
-    channels: {
-      discord: {
-        accounts: {
-          default: {
-            token: "MTIz.abc.def",
-            ...overrides,
-          },
-        },
-      },
-    },
-  } as OpenClawConfig;
+type MockCallReader = { mock: { calls: unknown[][] } };
+
+function mockLog(mock: unknown): string {
+  return (mock as MockCallReader).mock.calls
+    .map(([message]) => (typeof message === "string" ? message : ""))
+    .join("\n");
 }
-
-vi.mock("openclaw/plugin-sdk/plugin-runtime", async () => {
-  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/plugin-runtime")>(
-    "openclaw/plugin-sdk/plugin-runtime",
-  );
-  return {
-    ...actual,
-    getPluginCommandSpecs: getPluginCommandSpecsMock,
-  };
-});
-
-vi.mock("../voice/manager.runtime.js", () => {
-  voiceRuntimeModuleLoadedMock();
-  return {
-    DiscordVoiceManager: class DiscordVoiceManager {},
-    DiscordVoiceReadyListener: class DiscordVoiceReadyListener {},
-  };
-});
 
 describe("monitorDiscordProvider", () => {
-  type ReconcileHealthProbeParams = {
-    cfg: OpenClawConfig;
-    accountId: string;
-    sessionKey: string;
-    binding: unknown;
-    session: unknown;
-  };
-
-  type ReconcileStartupParams = {
-    cfg: OpenClawConfig;
-    healthProbe?: (
-      params: ReconcileHealthProbeParams,
-    ) => Promise<{ status: string; reason?: string }>;
-  };
-
-  const getConstructedEventQueue = (): { listenerTimeout?: number } | undefined => {
-    expect(clientConstructorOptionsMock).toHaveBeenCalledTimes(1);
-    const opts = clientConstructorOptionsMock.mock.calls[0]?.[0] as {
-      eventQueue?: { listenerTimeout?: number };
+  const probe = (name: string, state = "idle", lastActivityAt = Date.now()) => {
+    const { healthProbe } = firstMockArg(
+      reconcileAcpThreadBindingsOnStartupMock,
+      "ACP startup reconciliation",
+    ) as {
+      healthProbe: (params: {
+        sessionKey: string;
+        session: { acp: { state: string; lastActivityAt: number } };
+      }) => Promise<{ status: string; reason?: string }>;
     };
-    return opts.eventQueue;
+    return healthProbe({
+      sessionKey: `agent:test:acp:${name}`,
+      session: { acp: { state, lastActivityAt } },
+    });
   };
-
-  const getConstructedClientOptions = (): {
-    eventQueue?: { listenerTimeout?: number };
-  } => {
-    expect(clientConstructorOptionsMock).toHaveBeenCalledTimes(1);
-    return (
-      (clientConstructorOptionsMock.mock.calls[0]?.[0] as {
-        eventQueue?: { listenerTimeout?: number };
-      }) ?? {}
-    );
-  };
-
-  const getHealthProbe = () => {
-    expect(reconcileAcpThreadBindingsOnStartupMock).toHaveBeenCalledTimes(1);
-    const firstCall = reconcileAcpThreadBindingsOnStartupMock.mock.calls.at(0) as
-      | [ReconcileStartupParams]
-      | undefined;
-    const reconcileParams = firstCall?.[0];
-    if (!reconcileParams?.healthProbe) {
-      throw new Error("healthProbe was not wired into ACP startup reconciliation");
-    }
-    return reconcileParams.healthProbe as NonNullable<ReconcileStartupParams["healthProbe"]>;
-  };
+  function configureAccount(
+    config: NonNullable<OpenClawConfig["channels"]>["discord"] = {},
+    token = "MTIz.abc.def",
+  ) {
+    resolveDiscordAccountMock.mockReturnValue({
+      accountId: "default",
+      token,
+      config: {
+        commands: { native: true, nativeSkills: false },
+        voice: { enabled: false },
+        agentComponents: { enabled: false },
+        execApprovals: { enabled: false },
+        ...config,
+      },
+    });
+  }
+  function expectStoppedBeforeLifecycle() {
+    expect(monitorLifecycleMock).not.toHaveBeenCalled();
+    expect(createdBindingManagers).toHaveLength(1);
+    expect(createdBindingManagers[0]?.stop).toHaveBeenCalledTimes(1);
+  }
+  function installGateway(isConnected = false) {
+    const gateway = { emitter: new EventEmitter(), disconnect: vi.fn(), isConnected };
+    clientGetPluginMock.mockImplementation((name) => (name === "gateway" ? gateway : undefined));
+    return gateway;
+  }
+  function pause() {
+    const entered = createDeferred<void>();
+    const ready = createDeferred<void>();
+    return {
+      entered: entered.promise,
+      release: ready.resolve,
+      wait: () => {
+        entered.resolve();
+        return ready.promise;
+      },
+    };
+  }
 
   beforeAll(async () => {
-    vi.doMock("../accounts.js", () => ({
+    vi.doMock("../accounts.js", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../accounts.js")>()),
       resolveDiscordAccount: (...args: Parameters<typeof resolveDiscordAccountMock>) =>
         resolveDiscordAccountMock(...args),
     }));
-    vi.doMock("../probe.js", () => ({
+    vi.doMock("../probe.js", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../probe.js")>()),
       fetchDiscordApplicationId: async () => "app-1",
+      probeDiscordApplicationId: probeDiscordApplicationIdMock,
     }));
     vi.doMock("../token.js", () => ({
       normalizeDiscordToken: (value?: string) => value,
     }));
-    ({ monitorDiscordProvider, __testing: providerTesting } = await import("./provider.js"));
+    ({ monitorDiscordProvider } = await import("./provider.js"));
   });
 
   beforeEach(() => {
     resetDiscordProviderMonitorMocks();
-    providerTesting.setFetchDiscordApplicationId(async () => "app-1");
-    providerTesting.setCreateDiscordNativeCommand(((
-      ...args: Parameters<typeof providerTesting.setCreateDiscordNativeCommand>[0] extends
-        | ((...inner: infer P) => unknown)
-        | undefined
-        ? P
-        : never
-    ) =>
-      createDiscordNativeCommandMock(
-        ...(args as Parameters<typeof createDiscordNativeCommandMock>),
-      )) as NonNullable<Parameters<typeof providerTesting.setCreateDiscordNativeCommand>[0]>);
-    providerTesting.setRunDiscordGatewayLifecycle((...args) =>
-      monitorLifecycleMock(...(args as Parameters<typeof monitorLifecycleMock>)),
-    );
-    providerTesting.setLoadDiscordVoiceRuntime(async () => {
+    voiceAutoJoinMock.mockClear();
+    probeDiscordApplicationIdMock.mockReset().mockResolvedValue({
+      kind: "resolved",
+      applicationId: "app-1",
+    });
+    vi.doMock("../voice/listeners.js", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../voice/listeners.js")>()),
+      DiscordVoiceGuildCreateListener: function DiscordVoiceGuildCreateListener() {},
+      DiscordVoiceReadyListener: function DiscordVoiceReadyListener() {},
+      DiscordVoiceResumedListener: function DiscordVoiceResumedListener() {},
+      DiscordVoiceStateUpdateListener: function DiscordVoiceStateUpdateListener() {},
+    }));
+    // mock-isolation: Keep media/worker initialization outside provider startup fixtures.
+    vi.doMock("../voice/voice-runtime.js", () => {
       voiceRuntimeModuleLoadedMock();
       return {
-        DiscordVoiceManager: class DiscordVoiceManager {},
-        DiscordVoiceReadyListener: class DiscordVoiceReadyListener {},
-      } as never;
+        DiscordVoiceManager: function DiscordVoiceManager() {
+          return { autoJoin: voiceAutoJoinMock };
+        },
+      };
     });
-    providerTesting.setLoadDiscordProviderSessionRuntime(
-      (async () =>
-        ({
-          getAcpSessionManager: () => ({
-            getSessionStatus: getAcpSessionStatusMock,
-          }),
-          isAcpRuntimeError: (error: unknown): error is { code: string } =>
-            error instanceof Error && "code" in error,
-          resolveThreadBindingIdleTimeoutMs: () => 24 * 60 * 60 * 1000,
-          resolveThreadBindingMaxAgeMs: () => 7 * 24 * 60 * 60 * 1000,
-          resolveThreadBindingsEnabled: () => true,
-          createDiscordMessageHandler: createDiscordMessageHandlerMock,
-          createNoopThreadBindingManager: createNoopThreadBindingManagerMock,
-          createThreadBindingManager: createThreadBindingManagerMock,
-          reconcileAcpThreadBindingsOnStartup: reconcileAcpThreadBindingsOnStartupMock,
-        }) as never) as NonNullable<
-        Parameters<typeof providerTesting.setLoadDiscordProviderSessionRuntime>[0]
-      >,
-    );
-    providerTesting.setCreateClient((options, handlers) => {
-      clientConstructorOptionsMock(options);
-      return {
-        options,
-        listeners: handlers.listeners ?? [],
-        rest: { put: vi.fn(async () => undefined) },
-        handleDeployRequest: async () => await clientHandleDeployRequestMock(),
-        fetchUser: async (target: string) => await clientFetchUserMock(target),
-        getPlugin: (name: string) => clientGetPluginMock(name),
-      } as never;
-    });
-    providerTesting.setGetPluginCommandSpecs((provider?: string) =>
-      getPluginCommandSpecsMock(provider),
-    );
-    providerTesting.setResolveDiscordAccount(
-      (...args) => resolveDiscordAccountMock(...args) as never,
-    );
-    providerTesting.setResolveNativeCommandsEnabled((...args) =>
-      resolveNativeCommandsEnabledMock(...args),
-    );
-    providerTesting.setResolveNativeSkillsEnabled((...args) =>
-      resolveNativeSkillsEnabledMock(...args),
-    );
-    providerTesting.setListNativeCommandSpecsForConfig((...args) =>
-      listNativeCommandSpecsForConfigMock(...args),
-    );
-    providerTesting.setListSkillCommandsForAgents(
-      (...args) => listSkillCommandsForAgentsMock(...args) as never,
-    );
-    providerTesting.setIsVerbose(() => isVerboseMock());
-    providerTesting.setShouldLogVerbose(() => shouldLogVerboseMock());
+    setActivePluginRegistry(createEmptyPluginRegistry());
   });
 
-  it("stops thread bindings when startup fails before lifecycle begins", async () => {
-    createDiscordNativeCommandMock.mockImplementation(() => {
-      throw new Error("native command boom");
+  function runProvider(overrides: Partial<Parameters<typeof monitorDiscordProvider>[0]> = {}) {
+    return monitorDiscordProvider({
+      scheduler: createTestPluginServiceScheduler(),
+      config: baseConfig(),
+      runtime: baseRuntime(),
+      ...overrides,
     });
+  }
 
-    await expect(
-      monitorDiscordProvider({
-        config: baseConfig(),
-        runtime: baseRuntime(),
-      }),
-    ).rejects.toThrow("native command boom");
+  it.each(["binding reconciliation", "interaction registration"] as const)(
+    "stops thread bindings when %s fails before lifecycle begins",
+    async (phase) => {
+      const failure = new Error("startup failed");
+      if (phase === "binding reconciliation") {
+        reconcileAcpThreadBindingsOnStartupMock.mockImplementationOnce(async () => {
+          throw failure;
+        });
+      } else {
+        createDiscordNativeCommandMock.mockImplementationOnce(() => {
+          throw failure;
+        });
+      }
 
-    expect(monitorLifecycleMock).not.toHaveBeenCalled();
-    expect(createdBindingManagers).toHaveLength(1);
-    expect(createdBindingManagers[0]?.stop).toHaveBeenCalledTimes(1);
+      await expect(runProvider()).rejects.toBe(failure);
+
+      expectStoppedBeforeLifecycle();
+    },
+  );
+
+  it.each([
+    ["binding restoration", false],
+    ["binding restoration", true],
+    ["binding reconciliation", true],
+  ] as const)("waits for %s before startup or cancellation (cancel=%s)", async (phase, cancel) => {
+    const gate = pause();
+    const controller = new AbortController();
+    const manager = { stop: vi.fn() };
+    createThreadBindingManagerMock.mockImplementationOnce(async () => {
+      if (phase === "binding restoration") {
+        await gate.wait();
+      }
+      return manager;
+    });
+    if (phase === "binding reconciliation") {
+      reconcileAcpThreadBindingsOnStartupMock.mockImplementationOnce(async () => {
+        await gate.wait();
+        return { checked: 0, removed: 0, staleSessionKeys: [] };
+      });
+    }
+    const monitor = runProvider({ abortSignal: controller.signal });
+    try {
+      await gate.entered;
+      if (cancel) {
+        controller.abort();
+      }
+      expect(manager.stop).not.toHaveBeenCalled();
+      expect(clientConstructorOptionsMock).not.toHaveBeenCalled();
+      expect(monitorLifecycleMock).not.toHaveBeenCalled();
+      if (phase === "binding restoration") {
+        expect(reconcileAcpThreadBindingsOnStartupMock).not.toHaveBeenCalled();
+      }
+    } finally {
+      gate.release();
+      await monitor;
+    }
+    expect(manager.stop).toHaveBeenCalledTimes(1);
+    if (cancel) {
+      expect(clientConstructorOptionsMock).not.toHaveBeenCalled();
+      expect(monitorLifecycleMock).not.toHaveBeenCalled();
+      if (phase === "binding restoration") {
+        expect(reconcileAcpThreadBindingsOnStartupMock).not.toHaveBeenCalled();
+      }
+    } else {
+      expect(monitorLifecycleMock).toHaveBeenCalledWith(
+        expect.objectContaining({ threadBindings: manager }),
+      );
+      expect(voiceRuntimeModuleLoadedMock).not.toHaveBeenCalled();
+    }
   });
 
-  it("disconnects the shared gateway and suppresses late gateway errors when startup fails before lifecycle begins", async () => {
-    const disconnect = vi.fn();
-    const emitter = new EventEmitter();
-    const gateway = { emitter, disconnect, isConnected: false };
-    const runtime = baseRuntime();
-    clientGetPluginMock.mockImplementation((name: string) =>
-      name === "gateway" ? gateway : undefined,
-    );
+  it("disconnects the shared gateway and keeps a late error guard when startup fails before lifecycle begins", async () => {
+    const { disconnect, emitter } = installGateway();
     createDiscordMessageHandlerMock.mockImplementationOnce(() => {
       throw new Error("handler init failed");
     });
 
-    await expect(
-      monitorDiscordProvider({
-        config: baseConfig(),
-        runtime,
-      }),
-    ).rejects.toThrow("handler init failed");
+    await expect(runProvider()).rejects.toThrow("handler init failed");
 
     expect(monitorLifecycleMock).not.toHaveBeenCalled();
     expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(emitter.listenerCount("error")).toBe(1);
     expect(() =>
-      emitter.emit("error", new Error("Max reconnect attempts (0) reached after code 1005")),
+      emitter.emit("error", new Error("late gateway error after cleanup")),
     ).not.toThrow();
-    expect(runtime.error).toHaveBeenCalledWith(
-      expect.stringContaining("suppressed late gateway reconnect-exhausted error after dispose"),
+  });
+
+  it("joins listener and binding work when message-handler cleanup fails", async () => {
+    const listener = pause();
+    const binding = pause();
+    const failure = new Error("message-handler cleanup failed");
+    const stop = vi.spyOn(DiscordGuildJoinIntroductionListener.prototype, "stop");
+    stop.mockImplementationOnce(async function (this: DiscordGuildJoinIntroductionListener) {
+      await listener.wait();
+      stop.mockRestore();
+      await this.stop();
+    });
+    const deactivate = vi.fn(async () => {
+      expect(stop).toHaveBeenCalledOnce();
+      throw failure;
+    });
+    createDiscordMessageHandlerMock.mockReturnValueOnce(
+      Object.assign(
+        vi.fn(async () => {}),
+        { deactivate },
+      ),
     );
-  });
-
-  it("does not double-stop thread bindings when lifecycle performs cleanup", async () => {
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    expect(monitorLifecycleMock).toHaveBeenCalledTimes(1);
-    expect(createdBindingManagers).toHaveLength(1);
-    expect(createdBindingManagers[0]?.stop).toHaveBeenCalledTimes(1);
-    expect(reconcileAcpThreadBindingsOnStartupMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not load the Discord voice runtime when voice is disabled", async () => {
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    expect(voiceRuntimeModuleLoadedMock).not.toHaveBeenCalled();
-  });
-
-  it("loads the Discord voice runtime only when voice is enabled", async () => {
-    resolveDiscordAccountMock.mockReturnValue({
-      accountId: "default",
-      token: "MTIz.abc.def",
-      config: {
-        commands: { native: true, nativeSkills: false },
-        voice: { enabled: true },
-        agentComponents: { enabled: false },
-        execApprovals: { enabled: false },
+    createThreadBindingManagerMock.mockReturnValueOnce({ stop: vi.fn(binding.wait) });
+    installGateway(true);
+    const settled = vi.fn();
+    const monitor = runProvider({
+      setStatus: (patch) => {
+        if (patch.connected) {
+          throw new Error("status publication failed before lifecycle");
+        }
       },
-    });
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    expect(voiceRuntimeModuleLoadedMock).toHaveBeenCalledTimes(1);
+    })
+      .catch((error: unknown) => error)
+      .finally(settled);
+    try {
+      await listener.entered;
+      await Promise.resolve();
+      expect(settled).not.toHaveBeenCalled();
+      listener.release();
+      expect(
+        await Promise.race([
+          binding.entered.then(() => "binding-stop"),
+          monitor.then(() => "completed"),
+        ]),
+      ).toBe("binding-stop");
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      listener.release();
+      binding.release();
+      await monitor;
+      stop.mockRestore();
+    }
+    expect(await monitor).toBe(failure);
+    expect(deactivate).toHaveBeenCalledOnce();
+    expect(monitorLifecycleMock).not.toHaveBeenCalled();
   });
 
-  it("treats ACP error status as uncertain during startup thread-binding probes", async () => {
-    getAcpSessionStatusMock.mockResolvedValue({ state: "error" });
+  it.each(["identity offline", "no usable id"])(
+    "fails closed for bot identity: %s",
+    async (reason) => {
+      const runtime = baseRuntime();
+      if (reason === "identity offline") {
+        clientFetchUserMock.mockRejectedValueOnce(new Error(reason));
+      } else {
+        clientFetchUserMock.mockResolvedValueOnce({ username: "Molty" } as never);
+      }
 
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
+      await expect(runProvider({ runtime })).rejects.toThrow(
+        "Failed to resolve Discord bot identity",
+      );
 
-    const probeResult = await getHealthProbe()({
-      cfg: baseConfig(),
-      accountId: "default",
-      sessionKey: "agent:codex:acp:error",
-      binding: {} as never,
-      session: {
-        acp: {
-          state: "error",
-          lastActivityAt: Date.now(),
-        },
-      } as never,
-    });
+      expect(createDiscordMessageHandlerMock).not.toHaveBeenCalled();
+      expectStoppedBeforeLifecycle();
+      expect(mockLog(runtime.error)).toContain(reason);
+    },
+  );
 
-    expect(probeResult).toEqual({
-      status: "uncertain",
-      reason: "status-error-state",
-    });
+  it("keeps voice-owned commands out of the generic native dispatcher", async () => {
+    const channelRuntime = createPluginRuntimeMock().channel;
+    configureAccount({ voice: {} });
+    const standard = { name: "normal", description: "Normal", acceptsArgs: false };
+    listNativeCommandSpecsForConfigMock.mockReturnValue([
+      standard,
+      { name: "vc", description: "Shadow voice command", acceptsArgs: false },
+    ]);
+    const createVoiceCommand = vi.spyOn(voiceCommands, "createDiscordVoiceCommand");
+    try {
+      await runProvider({ channelRuntime });
+      expect(voiceRuntimeModuleLoadedMock).toHaveBeenCalledTimes(1);
+      expect(createDiscordNativeCommandMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          command: standard,
+          dispatchReplyFromConfig: channelRuntime.reply.dispatchReplyFromConfig,
+          buildContext: channelRuntime.inbound.buildContext,
+        }),
+      );
+      expect(createVoiceCommand).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ accountId: "default", getManager: expect.any(Function) }),
+      );
+    } finally {
+      createVoiceCommand.mockRestore();
+    }
   });
 
-  it("classifies typed ACP session init failures as stale", async () => {
-    getAcpSessionStatusMock.mockRejectedValue(
-      new AcpRuntimeError("ACP_SESSION_INIT_FAILED", "missing ACP metadata"),
-    );
+  it("registers the native approval runtime context when exec approvals are enabled", async () => {
+    const channelRuntime = createPluginRuntimeMock().channel;
+    const execApprovalsConfig = { enabled: true, approvers: ["123"] };
+    configureAccount({ execApprovals: execApprovalsConfig }, "cfg-token");
 
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
+    await runProvider({ channelRuntime });
 
-    const probeResult = await getHealthProbe()({
-      cfg: baseConfig(),
-      accountId: "default",
-      sessionKey: "agent:codex:acp:stale",
-      binding: {} as never,
-      session: {
-        acp: {
-          state: "idle",
-          lastActivityAt: Date.now(),
-        },
-      } as never,
-    });
-
-    expect(probeResult).toEqual({
-      status: "stale",
-      reason: "session-init-failed",
-    });
-  });
-
-  it("classifies typed non-init ACP errors as uncertain when not stale-running", async () => {
-    getAcpSessionStatusMock.mockRejectedValue(
-      new AcpRuntimeError("ACP_BACKEND_UNAVAILABLE", "runtime unavailable"),
-    );
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    const probeResult = await getHealthProbe()({
-      cfg: baseConfig(),
-      accountId: "default",
-      sessionKey: "agent:codex:acp:uncertain",
-      binding: {} as never,
-      session: {
-        acp: {
-          state: "idle",
-          lastActivityAt: Date.now(),
-        },
-      } as never,
-    });
-
-    expect(probeResult).toEqual({
-      status: "uncertain",
-      reason: "status-error",
+    expect(
+      channelRuntime.runtimeContexts.get({
+        channelId: "discord",
+        accountId: "default",
+        capability: "approval.native",
+      }),
+    ).toEqual({
+      token: "cfg-token",
+      config: execApprovalsConfig,
     });
   });
 
-  it("aborts timed-out ACP status probes during startup thread-binding health checks", async () => {
+  it.each([
+    ["error status", { state: "error" }, "uncertain", "status-error-state"],
+    [
+      "typed init failure",
+      createAcpRuntimeError("ACP_SESSION_INIT_FAILED", "missing ACP metadata"),
+      "stale",
+      "session-init-failed",
+    ],
+    [
+      "typed backend failure",
+      createAcpRuntimeError("ACP_BACKEND_UNAVAILABLE", "runtime unavailable"),
+      "uncertain",
+      "status-error",
+    ],
+    [
+      "legacy missing session",
+      new Error("ACP session metadata missing"),
+      "stale",
+      "session-missing",
+    ],
+  ] as const)(
+    "classifies ACP %s during startup reconciliation",
+    async (_name, result, status, reason) => {
+      if (result instanceof Error) {
+        getAcpSessionStatusMock.mockRejectedValue(result);
+      } else {
+        getAcpSessionStatusMock.mockResolvedValue(result);
+      }
+      await runProvider();
+      await expect(probe("probe")).resolves.toEqual({ status, reason });
+    },
+  );
+
+  it.each([
+    ["idle", 600_000, "uncertain", "status-timeout"],
+    ["running", Number.MAX_SAFE_INTEGER, "stale", "status-timeout-running-stale"],
+  ] as const)("aborts a timed-out %s ACP probe", async (state, lastActivityAt, status, reason) => {
     vi.useFakeTimers();
+    vi.setSystemTime(600_000);
     try {
       getAcpSessionStatusMock.mockImplementation(
-        ({ signal }: { signal?: AbortSignal }) =>
+        ({ signal }) =>
           new Promise((_resolve, reject) => {
             signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
           }),
       );
-
-      await monitorDiscordProvider({
-        config: baseConfig(),
-        runtime: baseRuntime(),
-      });
-
-      const probePromise = getHealthProbe()({
-        cfg: baseConfig(),
-        accountId: "default",
-        sessionKey: "agent:codex:acp:timeout",
-        binding: {} as never,
-        session: {
-          acp: {
-            state: "idle",
-            lastActivityAt: Date.now(),
-          },
-        } as never,
-      });
-
+      await runProvider();
+      const pending = probe("timeout", state, lastActivityAt);
       await vi.advanceTimersByTimeAsync(8_100);
-      await expect(probePromise).resolves.toEqual({
-        status: "uncertain",
-        reason: "status-timeout",
-      });
-
-      const firstCall = getAcpSessionStatusMock.mock.calls[0]?.[0] as
-        | { signal?: AbortSignal }
-        | undefined;
-      if (!firstCall?.signal) {
-        throw new Error("ACP status check did not receive an abort signal");
-      }
-      expect(firstCall.signal.aborted).toBe(true);
+      await expect(pending).resolves.toEqual({ status, reason });
+      expect(getAcpSessionStatusMock.mock.calls[0]?.[0].signal?.aborted).toBe(true);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("falls back to legacy missing-session message classification", async () => {
-    getAcpSessionStatusMock.mockRejectedValue(new Error("ACP session metadata missing"));
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    const probeResult = await getHealthProbe()({
-      cfg: baseConfig(),
-      accountId: "default",
-      sessionKey: "agent:codex:acp:legacy",
-      binding: {} as never,
-      session: {
-        acp: {
-          state: "idle",
-          lastActivityAt: Date.now(),
-        },
-      } as never,
-    });
-
-    expect(probeResult).toEqual({
-      status: "stale",
-      reason: "session-missing",
-    });
+  it("propagates a nested incognito refusal instead of marking a running session stale", async () => {
+    const error = new AggregateError(
+      [new IncognitoSessionSyncAccessError("resolveSession", "resolveSessionAsync")],
+      "ACP status failed",
+    );
+    getAcpSessionStatusMock.mockRejectedValue(error);
+    await runProvider();
+    await expect(probe("refused", "running", 0)).rejects.toBe(error);
   });
 
   it("captures gateway errors emitted before lifecycle wait starts", async () => {
-    const emitter = new EventEmitter();
+    const { emitter } = installGateway();
     const drained: Array<{ message: string; type: string }> = [];
-    clientGetPluginMock.mockImplementation((name: string) =>
-      name === "gateway" ? { emitter, disconnect: vi.fn() } : undefined,
-    );
     monitorLifecycleMock.mockImplementationOnce(async (params) => {
-      (
-        params as {
-          gatewaySupervisor?: {
-            drainPending: (
-              handler: (event: { message: string; type: string }) => "continue" | "stop",
-            ) => "continue" | "stop";
-          };
-          threadBindings: { stop: () => void };
-        }
-      ).gatewaySupervisor?.drainPending((event) => {
-        drained.push(event);
-        return "continue";
-      });
+      (params as Parameters<typeof runDiscordGatewayLifecycle>[0]).gatewaySupervisor?.drainPending(
+        (event) => {
+          drained.push(event);
+          return "continue";
+        },
+      );
       params.threadBindings.stop();
     });
     clientFetchUserMock.mockImplementationOnce(async () => {
-      emitter.emit("error", new Error("Fatal Gateway error: 4014"));
+      emitter.emit("error", new Error("Fatal gateway close code: 4014"));
       return { id: "bot-1" };
     });
 
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
+    await runProvider();
 
     expect(monitorLifecycleMock).toHaveBeenCalledTimes(1);
-    expect(drained).toHaveLength(1);
-    expect(drained[0]?.type).toBe("disallowed-intents");
-    expect(drained[0]?.message).toContain("4014");
-  });
-
-  it("passes default eventQueue.listenerTimeout of 120s to Carbon Client", async () => {
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    const eventQueue = getConstructedEventQueue();
-    expect(eventQueue).toEqual({ listenerTimeout: 120_000 });
-  });
-
-  it("forwards custom eventQueue config from discord config to Carbon Client", async () => {
-    resolveDiscordAccountMock.mockReturnValue({
-      accountId: "default",
-      token: "MTIz.abc.def",
-      config: {
-        commands: { native: true, nativeSkills: false },
-        voice: { enabled: false },
-        agentComponents: { enabled: false },
-        execApprovals: { enabled: false },
-        eventQueue: { listenerTimeout: 300_000 },
-      },
-    });
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    const eventQueue = getConstructedEventQueue();
-    expect(eventQueue?.listenerTimeout).toBe(300_000);
-  });
-
-  it("does not reuse eventQueue.listenerTimeout as the queued inbound worker timeout", async () => {
-    await monitorDiscordProvider({
-      config: createConfigWithDiscordAccount({
-        eventQueue: { listenerTimeout: 50_000 },
+    expect(drained).toEqual([
+      expect.objectContaining({
+        type: "disallowed-intents",
+        message: expect.stringContaining("4014"),
       }),
-      runtime: baseRuntime(),
-    });
-
-    const params = getFirstDiscordMessageHandlerParams<{
-      workerRunTimeoutMs?: number;
-      listenerTimeoutMs?: number;
-    }>();
-    expect(params?.workerRunTimeoutMs).toBeUndefined();
-    expect("listenerTimeoutMs" in (params ?? {})).toBe(false);
-  });
-
-  it("forwards inbound worker timeout config to the Discord message handler", async () => {
-    resolveDiscordAccountMock.mockReturnValue({
-      accountId: "default",
-      token: "MTIz.abc.def",
-      config: {
-        commands: { native: true, nativeSkills: false },
-        voice: { enabled: false },
-        agentComponents: { enabled: false },
-        execApprovals: { enabled: false },
-        inboundWorker: { runTimeoutMs: 300_000 },
-      },
-    });
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    const params = getFirstDiscordMessageHandlerParams<{
-      workerRunTimeoutMs?: number;
-    }>();
-    expect(params?.workerRunTimeoutMs).toBe(300_000);
-  });
-
-  it("registers plugin commands as native Discord commands", async () => {
-    listNativeCommandSpecsForConfigMock.mockReturnValue([
-      { name: "cmd", description: "built-in", acceptsArgs: false },
     ]);
-    getPluginCommandSpecsMock.mockReturnValue([
-      { name: "cron_jobs", description: "List cron jobs", acceptsArgs: false },
-    ]);
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-    });
-
-    const commandNames = (createDiscordNativeCommandMock.mock.calls as Array<unknown[]>)
-      .map((call) => (call[0] as { command?: { name?: string } } | undefined)?.command?.name)
-      .filter((value): value is string => typeof value === "string");
-    expect(getPluginCommandSpecsMock).toHaveBeenCalledWith("discord");
-    expect(commandNames).toContain("cmd");
-    expect(commandNames).toContain("cron_jobs");
   });
 
-  it("registers plugin commands from the real registry as native Discord commands", async () => {
-    const {
-      clearPluginCommands,
-      getPluginCommandSpecs: getRealPluginCommandSpecs,
-      registerPluginCommand,
-    } = await vi.importActual<typeof import("openclaw/plugin-sdk/plugin-runtime")>(
-      "openclaw/plugin-sdk/plugin-runtime",
-    );
-    clearPluginCommands();
-    listNativeCommandSpecsForConfigMock.mockReturnValue([
-      { name: "status", description: "Status", acceptsArgs: false },
-    ]);
-    getPluginCommandSpecsMock.mockImplementation((provider?: string) =>
-      getRealPluginCommandSpecs(provider),
-    );
+  it.each(["quota", "abort", "rate-limit"] as const)(
+    "continues startup after command deploy %s",
+    async (kind) => {
+      const runtime = baseRuntime();
+      const error =
+        kind === "abort"
+          ? new Error("This operation was aborted")
+          : new RateLimitError(
+              new Response(null, {
+                status: 429,
+                ...(kind === "quota"
+                  ? {
+                      headers: {
+                        "X-RateLimit-Scope": "shared",
+                        "X-RateLimit-Bucket": "bucket-1",
+                      },
+                    }
+                  : {}),
+              }),
+              {
+                message:
+                  kind === "quota"
+                    ? "Max number of daily application command creates has been reached (200)"
+                    : "You are being rate limited.",
+                retry_after: kind === "quota" ? 193.632 : 0,
+                global: false,
+                ...(kind === "quota" ? { code: 30034 } : {}),
+              },
+            );
+      if (kind === "rate-limit") {
+        clientDeployCommandsMock.mockRejectedValue(error);
+      } else {
+        clientDeployCommandsMock.mockRejectedValueOnce(error);
+      }
+      await runProvider({ runtime });
+      await vi.waitFor(() => expect(clientDeployCommandsMock).toHaveBeenCalledTimes(1));
+      expect(monitorLifecycleMock).toHaveBeenCalledTimes(1);
+      if (kind === "quota") {
+        expect(clientFetchUserMock).toHaveBeenCalledWith("@me");
+      } else if (kind === "abort") {
+        expect(mockLog(runtime.error)).not.toContain("failed to deploy native commands");
+        expect(mockLog(runtime.log)).toContain(
+          "slash command deploy failed (message send/receive unaffected): Discord REST request was aborted",
+        );
+      } else {
+        const warnings = mockLog(runtime.log)
+          .split("\n")
+          .filter((message) => message.includes("slash command deploy rate limited"));
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain("retry after 0s");
+        expect(warnings[0]).toContain("Message send/receive is unaffected.");
+        expect(warnings[0]).not.toContain("body=");
+        expect(mockLog(runtime.error)).not.toContain("native-slash-command-deploy-rest");
+      }
+    },
+  );
 
-    expect(
-      registerPluginCommand("demo-plugin", {
-        name: "pair",
-        description: "Pair device",
-        acceptsArgs: true,
-        requireAuth: false,
-        handler: async ({ args }) => ({ text: `paired:${args ?? ""}` }),
-      }),
-    ).toEqual({ ok: true });
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
+  it("uses the native REST retry fallback for malformed Discord retry_after values", async () => {
+    const rest = new RequestClient("synthetic-token", {
+      queueRequests: false,
+      fetch: async () =>
+        Response.json(
+          {
+            message: "You are being rate limited.",
+            retry_after: "0x2",
+            global: false,
+          },
+          { status: 429 },
+        ),
     });
-
-    const commandNames = (createDiscordNativeCommandMock.mock.calls as Array<unknown[]>)
-      .map((call) => (call[0] as { command?: { name?: string } } | undefined)?.command?.name)
-      .filter((value): value is string => typeof value === "string");
-
-    expect(commandNames).toContain("status");
-    expect(commandNames).toContain("pair");
-    expect(clientHandleDeployRequestMock).toHaveBeenCalledTimes(1);
-    expect(monitorLifecycleMock).toHaveBeenCalledTimes(1);
+    await expect(
+      rest
+        .get("/applications/app-1/commands")
+        .catch((error: unknown) => formatDiscordDeployErrorDetails(error)),
+    ).resolves.toBe(" (status=429, retryAfter=1s, scope=route)");
   });
 
-  it("continues startup when Discord daily slash-command create quota is exhausted", async () => {
-    const { RateLimitError } = await import("@buape/carbon");
-    const runtime = baseRuntime();
-    const request = new Request("https://discord.com/api/v10/applications/commands", {
-      method: "PUT",
-    });
-    const rateLimitError = createCompatRateLimitError(
-      new Response(null, {
-        status: 429,
-        headers: {
-          "X-RateLimit-Scope": "shared",
-          "X-RateLimit-Bucket": "bucket-1",
-        },
-      }),
-      {
-        message: "Max number of daily application command creates has been reached (200)",
-        retry_after: 193.632,
-        global: false,
-      },
-      request,
-    );
-    rateLimitError.discordCode = 30034;
-    clientHandleDeployRequestMock.mockRejectedValueOnce(rateLimitError);
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime,
+  it("keeps truncated Discord deploy response bodies UTF-16 safe", () => {
+    const prefix = "a".repeat(798);
+    const details = formatDiscordDeployErrorDetails({
+      rawBody: `${prefix}😀tail`,
     });
 
-    expect(clientHandleDeployRequestMock).toHaveBeenCalledTimes(1);
-    expect(clientFetchUserMock).toHaveBeenCalledWith("@me");
-    expect(monitorLifecycleMock).toHaveBeenCalledTimes(1);
-    expect(runtime.log).toHaveBeenCalledWith(
-      expect.stringContaining("native commands using Carbon reconcile path"),
-    );
+    expect(details).toBe(` (body="${prefix}...)`);
   });
 
   it("formats rejected Discord deploy entries with command details", () => {
-    const details = providerTesting.formatDiscordDeployErrorDetails({
+    const details = formatDiscordDeployErrorDetails({
       status: 400,
       discordCode: 50035,
       rawBody: {
-        code: 50035,
-        message: "Invalid Form Body",
-        errors: {
-          63: {
-            description: {
-              _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Must be 100 or fewer." }],
-            },
-          },
-          65: {
-            description: {
-              _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Must be 100 or fewer." }],
-            },
-          },
-          66: {
-            description: {
-              _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Must be 100 or fewer." }],
-            },
-          },
-          67: {
-            description: {
-              _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Must be 100 or fewer." }],
-            },
-          },
-        },
+        errors: Object.fromEntries([63, 65, 66, 67].map((index) => [index, { description: {} }])),
       },
       deployRequestBody: Array.from({ length: 68 }, (_entry, index) => ({
         name: `command-${index}`,
@@ -717,88 +568,75 @@ describe("monitorDiscordProvider", () => {
       })),
     });
 
-    expect(details).toContain("status=400");
-    expect(details).toContain("code=50035");
+    expect(details).toContain("status=400, code=50035, body=");
     expect(details).toContain("rejected=");
-    expect(details).toContain(
-      '#63 fields=description name=command-63 description="description-63"',
-    );
-    expect(details).toContain(
-      '#65 fields=description name=command-65 description="description-65"',
-    );
-    expect(details).toContain(
-      '#66 fields=description name=command-66 description="description-66"',
-    );
+    for (const index of [63, 65, 66]) {
+      expect(details).toContain(
+        `#${index} fields=description name=command-${index} description="description-${index}"`,
+      );
+    }
     expect(details).not.toContain("command-67");
   });
 
-  it("configures Carbon native deploy by default", async () => {
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
+  it("skips slash-command lifecycle REST when native commands are disabled", async () => {
+    const runtime = baseRuntime();
+    isNativeCommandsExplicitlyDisabledMock.mockReturnValue(true);
+    resolveNativeCommandsEnabledMock.mockReturnValue(false);
+    configureAccount({
+      applicationId: "987654321098765432",
+      commands: { native: false, nativeSkills: false },
     });
 
-    expect(clientHandleDeployRequestMock).toHaveBeenCalledTimes(1);
-    expect(getConstructedClientOptions().eventQueue?.listenerTimeout).toBe(120_000);
+    await runProvider({ runtime });
+
+    expect(listNativeCommandSpecsForConfigMock).not.toHaveBeenCalled();
+    expect(clientDeployCommandsMock).not.toHaveBeenCalled();
+    expect(mockLog(runtime.log)).not.toContain("cleared native commands");
   });
 
-  it("reports connected status on startup and shutdown", async () => {
+  it.each([
+    ["blocked", { kind: "rejected", status: 401, error: new Error("Unauthorized") }, true],
+    [
+      "recovering",
+      { kind: "unavailable", status: null, error: new Error("fetch failed") },
+      undefined,
+    ],
+  ] as const)(
+    "publishes %s for an application-id failure before gateway startup",
+    async (lifecycle, result, terminalDisconnect) => {
+      const setStatus = vi.fn();
+      probeDiscordApplicationIdMock.mockResolvedValueOnce(result);
+      configureAccount({}, "unparseable.token");
+
+      await expect(runProvider({ setStatus })).rejects.toThrow(
+        "Failed to resolve Discord application id",
+      );
+
+      expect(setStatus).toHaveBeenCalledWith(
+        expect.objectContaining({
+          connected: false,
+          lifecycle,
+          terminalDisconnect,
+          lastDisconnect:
+            result.status === null
+              ? expect.not.objectContaining({ status: expect.anything() })
+              : expect.objectContaining({ status: result.status }),
+        }),
+      );
+      expect(clientConstructorOptionsMock).not.toHaveBeenCalled();
+      expect(monitorLifecycleMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("publishes ready and disconnected status across the gateway lifecycle", async () => {
+    installGateway(true);
     const setStatus = vi.fn();
-    clientGetPluginMock.mockImplementation((name: string) =>
-      name === "gateway" ? { isConnected: true } : undefined,
+
+    await runProvider({ setStatus });
+
+    expect(setStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ connected: true, lifecycle: "ready" }),
     );
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime: baseRuntime(),
-      setStatus,
-    });
-
-    expect(setStatus.mock.calls).toContainEqual([expect.objectContaining({ connected: true })]);
-    expect(setStatus.mock.calls).toContainEqual([expect.objectContaining({ connected: false })]);
-  });
-
-  it("logs Discord startup phases and early gateway debug events", async () => {
-    const runtime = baseRuntime();
-    const emitter = new EventEmitter();
-    const gateway = { emitter, isConnected: true, reconnectAttempts: 0 };
-    clientGetPluginMock.mockImplementation((name: string) =>
-      name === "gateway" ? gateway : undefined,
-    );
-    clientFetchUserMock.mockImplementationOnce(async () => {
-      emitter.emit("debug", "WebSocket connection opened");
-      return { id: "bot-1", username: "Molty" };
-    });
-    isVerboseMock.mockReturnValue(true);
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime,
-    });
-
-    const messages = vi.mocked(runtime.log).mock.calls.map((call) => String(call[0]));
-    expect(messages.some((msg) => msg.includes("fetch-application-id:start"))).toBe(true);
-    expect(messages.some((msg) => msg.includes("fetch-application-id:done"))).toBe(true);
-    expect(messages.some((msg) => msg.includes("deploy-commands:start"))).toBe(true);
-    expect(messages.some((msg) => msg.includes("deploy-commands:done"))).toBe(true);
-    expect(messages.some((msg) => msg.includes("fetch-bot-identity:start"))).toBe(true);
-    expect(messages.some((msg) => msg.includes("fetch-bot-identity:done"))).toBe(true);
-    expect(
-      messages.some(
-        (msg) => msg.includes("gateway-debug") && msg.includes("WebSocket connection opened"),
-      ),
-    ).toBe(true);
-  });
-
-  it("keeps Discord startup chatter quiet by default", async () => {
-    const runtime = baseRuntime();
-
-    await monitorDiscordProvider({
-      config: baseConfig(),
-      runtime,
-    });
-
-    const messages = vi.mocked(runtime.log).mock.calls.map((call) => String(call[0]));
-    expect(messages.some((msg) => msg.includes("discord startup ["))).toBe(false);
+    expect(setStatus).toHaveBeenCalledWith(expect.objectContaining({ connected: false }));
   });
 });

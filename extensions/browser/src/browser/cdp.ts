@@ -1,224 +1,217 @@
-import type { SsrFPolicy } from "../infra/net/ssrf.js";
+import type { lookup as dnsLookupCb } from "node:dns";
+import { resolveIntegerOption } from "openclaw/plugin-sdk/number-runtime";
+import type { SsrFPolicy } from "openclaw/plugin-sdk/security-runtime";
+import { axValue, type AriaSnapshotNode, type RawAXNode } from "./cdp-ax.js";
+import {
+  prepareCdpPageSession,
+  prepareCdpTargetSession,
+  readCdpDocumentIdentities,
+  type CdpActionTimeouts,
+  type CdpDocumentIdentities,
+} from "./cdp-page-session.js";
+import { PLAYWRIGHT_TARGET_INFO_TIMEOUT_MS } from "./cdp-timeouts.js";
 import {
   appendCdpPath,
+  assertCdpEndpointAllowed,
   fetchJson,
-  isLoopbackHost,
   isWebSocketUrl,
+  resolveCdpWebSocketDiscovery,
+  scopeCdpPolicyToConfiguredEndpoint,
   withCdpSocket,
 } from "./cdp.helpers.js";
 import { assertBrowserNavigationAllowed, withBrowserNavigationPolicy } from "./navigation-guard.js";
+import { redactSensitiveAXNodeValues } from "./sensitive-field-values.js";
 
-export {
-  appendCdpPath,
-  fetchJson,
-  fetchOk,
-  getHeadersWithAuth,
-  isWebSocketUrl,
-} from "./cdp.helpers.js";
+export { appendCdpPath, normalizeCdpWsUrl } from "./cdp.helpers.js";
+export type { AriaSnapshotNode, RawAXNode } from "./cdp-ax.js";
+export { snapshotRoleViaCdp } from "./cdp-role-snapshot.js";
+export { type CdpActionTimeouts, waitForCdpCommittedNavigationUrl } from "./cdp-page-session.js";
 
-export function normalizeCdpWsUrl(wsUrl: string, cdpUrl: string): string {
-  const ws = new URL(wsUrl);
-  const cdp = new URL(cdpUrl);
-  // Treat 0.0.0.0 and :: as wildcard bind addresses that need rewriting.
-  // Containerized browsers (e.g. browserless) report ws://0.0.0.0:<internal-port>
-  // in /json/version — these must be rewritten to the external cdpUrl host:port.
-  const isWildcardBind = ws.hostname === "0.0.0.0" || ws.hostname === "[::]";
-  if ((isLoopbackHost(ws.hostname) || isWildcardBind) && !isLoopbackHost(cdp.hostname)) {
-    ws.hostname = cdp.hostname;
-    const cdpPort = cdp.port || (cdp.protocol === "https:" ? "443" : "80");
-    if (cdpPort) {
-      ws.port = cdpPort;
-    }
-    ws.protocol = cdp.protocol === "https:" ? "wss:" : "ws:";
-  }
-  if (cdp.protocol === "https:" && ws.protocol === "ws:") {
-    ws.protocol = "wss:";
-  }
-  if (!ws.username && !ws.password && (cdp.username || cdp.password)) {
-    ws.username = cdp.username;
-    ws.password = cdp.password;
-  }
-  for (const [key, value] of cdp.searchParams.entries()) {
-    if (!ws.searchParams.has(key)) {
-      ws.searchParams.append(key, value);
-    }
-  }
-  return ws.toString();
+/** Read committed document identities from a page-level CDP target. */
+export async function getDocumentIdentitiesViaCdp(opts: {
+  wsUrl: string;
+  lookup?: typeof dnsLookupCb;
+  timeoutMs?: number;
+}): Promise<CdpDocumentIdentities> {
+  return await withCdpSocket(opts.wsUrl, async (send) => await readCdpDocumentIdentities(send), {
+    commandTimeoutMs: opts.timeoutMs ?? 5000,
+    ...(opts.lookup ? { lookup: opts.lookup } : {}),
+  });
 }
 
-export async function captureScreenshotPng(opts: {
+/** Chrome emits Inspector.targetCrashed before acknowledging Inspector.enable on a dead page. */
+export async function readCdpTargetCrashState(opts: {
   wsUrl: string;
-  fullPage?: boolean;
-}): Promise<Buffer> {
-  return await captureScreenshot({
-    wsUrl: opts.wsUrl,
-    fullPage: opts.fullPage,
-    format: "png",
-  });
+  lookup?: typeof dnsLookupCb;
+  signal?: AbortSignal;
+}): Promise<boolean | undefined> {
+  let crashed = false;
+  try {
+    await withCdpSocket(opts.wsUrl, (send) => send("Inspector.enable"), {
+      lookup: opts.lookup,
+      signal: opts.signal,
+      abortScope: "operation",
+      handshakeRetries: 0,
+      handshakeTimeoutMs: PLAYWRIGHT_TARGET_INFO_TIMEOUT_MS,
+      commandTimeoutMs: PLAYWRIGHT_TARGET_INFO_TIMEOUT_MS,
+      onEvent(method) {
+        if (method === "Inspector.targetCrashed") {
+          crashed = true;
+        }
+      },
+    });
+    return crashed;
+  } catch {
+    opts.signal?.throwIfAborted();
+    // A failed connection says nothing about the renderer. Let the requested action proceed.
+    return undefined;
+  }
 }
 
 export async function captureScreenshot(opts: {
   wsUrl: string;
+  lookup?: typeof dnsLookupCb;
   fullPage?: boolean;
   format?: "png" | "jpeg";
   quality?: number; // jpeg only (0..100)
+  timeoutMs?: number;
+  /** Effective launch mode recorded on the owned Chrome process, when known. */
+  headless?: boolean;
 }): Promise<Buffer> {
-  return await withCdpSocket(opts.wsUrl, async (send) => {
-    await send("Page.enable");
+  return await withCdpSocket(
+    opts.wsUrl,
+    async (send) => {
+      await send("Page.enable");
 
-    let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
-    if (opts.fullPage) {
-      const metrics = (await send("Page.getLayoutMetrics")) as {
-        cssContentSize?: { width?: number; height?: number };
-        contentSize?: { width?: number; height?: number };
-      };
-      const size = metrics?.cssContentSize ?? metrics?.contentSize;
-      const width = Number(size?.width ?? 0);
-      const height = Number(size?.height ?? 0);
-      if (width > 0 && height > 0) {
-        clip = { x: 0, y: 0, width, height, scale: 1 };
+      // Headless background tabs need activation to produce a frame. Preserve
+      // focus only when the browser process is authoritatively known headed.
+      if (opts.headless !== false) {
+        await send("Page.bringToFront").catch(() => {});
       }
-    }
 
-    const format = opts.format ?? "png";
-    const quality =
-      format === "jpeg" ? Math.max(0, Math.min(100, Math.round(opts.quality ?? 85))) : undefined;
+      const format = opts.format ?? "png";
+      const quality =
+        format === "jpeg" ? Math.max(0, Math.min(100, Math.round(opts.quality ?? 85))) : undefined;
 
-    const result = (await send("Page.captureScreenshot", {
-      format,
-      ...(quality !== undefined ? { quality } : {}),
-      fromSurface: true,
-      captureBeyondViewport: true,
-      ...(clip ? { clip } : {}),
-    })) as { data?: string };
+      // This path has no Playwright viewport owner. Chromium captures the whole
+      // document without changing its layout; emulated pages use their owner session.
+      const result = (await send("Page.captureScreenshot", {
+        format,
+        ...(quality !== undefined ? { quality } : {}),
+        ...(opts.fullPage ? { captureBeyondViewport: true } : {}),
+      })) as { data?: string };
 
-    const base64 = result?.data;
-    if (!base64) {
-      throw new Error("Screenshot failed: missing data");
-    }
-    return Buffer.from(base64, "base64");
-  });
+      const base64 = result?.data;
+      if (!base64) {
+        throw new Error("Screenshot failed: missing data");
+      }
+      return Buffer.from(base64, "base64");
+    },
+    { commandTimeoutMs: opts.timeoutMs, lookup: opts.lookup },
+  );
 }
 
+/** Create a new browser target after applying navigation and CDP SSRF policy. */
 export async function createTargetViaCdp(opts: {
   cdpUrl: string;
   url: string;
   ssrfPolicy?: SsrFPolicy;
-}): Promise<{ targetId: string }> {
+  timeouts?: CdpActionTimeouts;
+  signal?: AbortSignal;
+  /** Wait for the created document to finish navigation and return its authoritative URL. */
+  waitForNavigationResult?: boolean;
+  allowOperatorPages?: true;
+}): Promise<{ targetId: string; finalUrl?: string }> {
+  opts.signal?.throwIfAborted();
   await assertBrowserNavigationAllowed({
     url: opts.url,
-    ...withBrowserNavigationPolicy(opts.ssrfPolicy),
+    ...withBrowserNavigationPolicy(opts.ssrfPolicy, {
+      allowOperatorPages: opts.allowOperatorPages,
+    }),
   });
+  const configuredCdpPin = await assertCdpEndpointAllowed(opts.cdpUrl, opts.ssrfPolicy);
+  const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(opts.cdpUrl, opts.ssrfPolicy);
 
-  let wsUrl: string;
-  if (isWebSocketUrl(opts.cdpUrl)) {
-    // Direct WebSocket URL — skip /json/version discovery.
-    wsUrl = opts.cdpUrl;
-  } else {
-    // Standard HTTP(S) CDP endpoint — discover WebSocket URL via /json/version.
-    const version = await fetchJson<{ webSocketDebuggerUrl?: string }>(
-      appendCdpPath(opts.cdpUrl, "/json/version"),
-      1500,
-    );
-    const wsUrlRaw = String(version?.webSocketDebuggerUrl ?? "").trim();
-    wsUrl = wsUrlRaw ? normalizeCdpWsUrl(wsUrlRaw, opts.cdpUrl) : "";
-    if (!wsUrl) {
-      throw new Error("CDP /json/version missing webSocketDebuggerUrl");
+  const endpoint = await resolveCdpWebSocketDiscovery(opts.cdpUrl, async (discoveryUrl) => {
+    let version: { webSocketDebuggerUrl?: string } | null = null;
+    try {
+      version = await fetchJson<{ webSocketDebuggerUrl?: string }>(
+        appendCdpPath(discoveryUrl, "/json/version"),
+        opts.timeouts?.httpTimeoutMs,
+        { signal: opts.signal },
+        cdpControlPolicy,
+      );
+    } catch (err) {
+      if (!isWebSocketUrl(opts.cdpUrl)) {
+        throw err;
+      }
+    }
+    return version?.webSocketDebuggerUrl?.trim();
+  });
+  if (!endpoint) {
+    throw new Error("CDP /json/version missing webSocketDebuggerUrl");
+  }
+  const wsUrl = endpoint.url;
+
+  const candidateWsUrls =
+    isWebSocketUrl(opts.cdpUrl) && wsUrl !== opts.cdpUrl ? [wsUrl, opts.cdpUrl] : [wsUrl];
+  let lastError: unknown;
+  for (const candidateWsUrl of candidateWsUrls) {
+    try {
+      const candidateCdpPin =
+        candidateWsUrl === opts.cdpUrl
+          ? configuredCdpPin
+          : await assertCdpEndpointAllowed(candidateWsUrl, cdpControlPolicy, {
+              source: "discovered",
+              configuredUrl: opts.cdpUrl,
+            });
+      opts.signal?.throwIfAborted();
+      return await withCdpSocket(
+        candidateWsUrl,
+        async (send) => {
+          opts.signal?.throwIfAborted();
+          const params = { url: opts.url, background: true }; // Target-id selection must not activate browser UI.
+          const created = (await send("Target.createTarget", params)) as { targetId?: string };
+          const targetId = created?.targetId?.trim() ?? "";
+          if (!targetId) {
+            throw new Error("CDP Target.createTarget returned no targetId");
+          }
+          try {
+            opts.signal?.throwIfAborted();
+            const finalUrl = await prepareCdpTargetSession(
+              send,
+              targetId,
+              opts.waitForNavigationResult ? opts.url : undefined,
+              opts.signal,
+            );
+            opts.signal?.throwIfAborted();
+            return finalUrl ? { targetId, finalUrl } : { targetId };
+          } catch (error) {
+            // The caller cannot compensate until it receives this id. Keep cleanup
+            // on the creating socket, independent of cancellation, before releasing it.
+            await send("Target.closeTarget", { targetId }).catch(() => {});
+            throw error;
+          }
+        },
+        {
+          commandTimeoutMs: opts.timeouts?.httpTimeoutMs ?? 5000,
+          handshakeTimeoutMs: opts.timeouts?.handshakeTimeoutMs,
+          lookup: candidateCdpPin?.lookup,
+        },
+      );
+    } catch (err) {
+      opts.signal?.throwIfAborted();
+      lastError = err;
     }
   }
-
-  return await withCdpSocket(wsUrl, async (send) => {
-    const created = (await send("Target.createTarget", { url: opts.url })) as {
-      targetId?: string;
-    };
-    const targetId = String(created?.targetId ?? "").trim();
-    if (!targetId) {
-      throw new Error("CDP Target.createTarget returned no targetId");
-    }
-    return { targetId };
-  });
+  if (lastError instanceof Error) {
+    throw lastError;
+  }
+  throw new Error("CDP Target.createTarget failed");
 }
 
-export type CdpRemoteObject = {
-  type: string;
-  subtype?: string;
-  value?: unknown;
-  description?: string;
-  unserializableValue?: string;
-  preview?: unknown;
-};
-
-export type CdpExceptionDetails = {
-  text?: string;
-  lineNumber?: number;
-  columnNumber?: number;
-  exception?: CdpRemoteObject;
-  stackTrace?: unknown;
-};
-
-export async function evaluateJavaScript(opts: {
-  wsUrl: string;
-  expression: string;
-  awaitPromise?: boolean;
-  returnByValue?: boolean;
-}): Promise<{
-  result: CdpRemoteObject;
-  exceptionDetails?: CdpExceptionDetails;
-}> {
-  return await withCdpSocket(opts.wsUrl, async (send) => {
-    await send("Runtime.enable").catch(() => {});
-    const evaluated = (await send("Runtime.evaluate", {
-      expression: opts.expression,
-      awaitPromise: Boolean(opts.awaitPromise),
-      returnByValue: opts.returnByValue ?? true,
-      userGesture: true,
-      includeCommandLineAPI: true,
-    })) as {
-      result?: CdpRemoteObject;
-      exceptionDetails?: CdpExceptionDetails;
-    };
-
-    const result = evaluated?.result;
-    if (!result) {
-      throw new Error("CDP Runtime.evaluate returned no result");
-    }
-    return { result, exceptionDetails: evaluated.exceptionDetails };
-  });
-}
-
-export type AriaSnapshotNode = {
-  ref: string;
-  role: string;
-  name: string;
-  value?: string;
-  description?: string;
-  backendDOMNodeId?: number;
-  depth: number;
-};
-
-export type RawAXNode = {
-  nodeId?: string;
-  role?: { value?: string };
-  name?: { value?: string };
-  value?: { value?: string };
-  description?: { value?: string };
-  childIds?: string[];
-  backendDOMNodeId?: number;
-};
-
-function axValue(v: unknown): string {
-  if (!v || typeof v !== "object") {
-    return "";
-  }
-  const value = (v as { value?: unknown }).value;
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return "";
-}
+const AX_REF_PREFIX = "ax";
+export const AX_REF_PATTERN = new RegExp(`^${AX_REF_PREFIX}\\d+$`);
 
 export function formatAriaSnapshot(nodes: RawAXNode[], limit: number): AriaSnapshotNode[] {
   const byId = new Map<string, RawAXNode>();
@@ -241,22 +234,16 @@ export function formatAriaSnapshot(nodes: RawAXNode[], limit: number): AriaSnaps
   }
 
   const out: AriaSnapshotNode[] = [];
-  const stack: Array<{ id: string; depth: number }> = [{ id: root.nodeId, depth: 0 }];
+  const stack: Array<{ node: RawAXNode; depth: number }> = [
+    { node: byId.get(root.nodeId)!, depth: 0 },
+  ];
   while (stack.length && out.length < limit) {
-    const popped = stack.pop();
-    if (!popped) {
-      break;
-    }
-    const { id, depth } = popped;
-    const n = byId.get(id);
-    if (!n) {
-      continue;
-    }
+    const { node: n, depth } = stack.pop()!;
     const role = axValue(n.role);
     const name = axValue(n.name);
     const value = axValue(n.value);
     const description = axValue(n.description);
-    const ref = `ax${out.length + 1}`;
+    const ref = `${AX_REF_PREFIX}${out.length + 1}`;
     out.push({
       ref,
       role: role || "unknown",
@@ -267,11 +254,12 @@ export function formatAriaSnapshot(nodes: RawAXNode[], limit: number): AriaSnaps
       depth,
     });
 
-    const children = (n.childIds ?? []).filter((c) => byId.has(c));
+    const children = n.childIds ?? [];
     for (let i = children.length - 1; i >= 0; i--) {
-      const child = children[i];
+      const childId = children[i];
+      const child = childId ? byId.get(childId) : undefined;
       if (child) {
-        stack.push({ id: child, depth: depth + 1 });
+        stack.push({ node: child, depth: depth + 1 });
       }
     }
   }
@@ -281,205 +269,22 @@ export function formatAriaSnapshot(nodes: RawAXNode[], limit: number): AriaSnaps
 
 export async function snapshotAria(opts: {
   wsUrl: string;
+  lookup?: typeof dnsLookupCb;
   limit?: number;
+  timeoutMs?: number;
 }): Promise<{ nodes: AriaSnapshotNode[] }> {
-  const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit ?? 500)));
-  return await withCdpSocket(opts.wsUrl, async (send) => {
-    await send("Accessibility.enable").catch(() => {});
-    const res = (await send("Accessibility.getFullAXTree")) as {
-      nodes?: RawAXNode[];
-    };
-    const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
-    return { nodes: formatAriaSnapshot(nodes, limit) };
-  });
-}
-
-export async function snapshotDom(opts: {
-  wsUrl: string;
-  limit?: number;
-  maxTextChars?: number;
-}): Promise<{
-  nodes: DomSnapshotNode[];
-}> {
-  const limit = Math.max(1, Math.min(5000, Math.floor(opts.limit ?? 800)));
-  const maxTextChars = Math.max(0, Math.min(5000, Math.floor(opts.maxTextChars ?? 220)));
-
-  const expression = `(() => {
-    const maxNodes = ${JSON.stringify(limit)};
-    const maxText = ${JSON.stringify(maxTextChars)};
-    const nodes = [];
-    const root = document.documentElement;
-    if (!root) return { nodes };
-    const stack = [{ el: root, depth: 0, parentRef: null }];
-    while (stack.length && nodes.length < maxNodes) {
-      const cur = stack.pop();
-      const el = cur.el;
-      if (!el || el.nodeType !== 1) continue;
-      const ref = "n" + String(nodes.length + 1);
-      const tag = (el.tagName || "").toLowerCase();
-      const id = el.id ? String(el.id) : undefined;
-      const className = el.className ? String(el.className).slice(0, 300) : undefined;
-      const role = el.getAttribute && el.getAttribute("role") ? String(el.getAttribute("role")) : undefined;
-      const name = el.getAttribute && el.getAttribute("aria-label") ? String(el.getAttribute("aria-label")) : undefined;
-      let text = "";
-      try { text = String(el.innerText || "").trim(); } catch {}
-      if (maxText && text.length > maxText) text = text.slice(0, maxText) + "…";
-      const href = (el.href !== undefined && el.href !== null) ? String(el.href) : undefined;
-      const type = (el.type !== undefined && el.type !== null) ? String(el.type) : undefined;
-      const value = (el.value !== undefined && el.value !== null) ? String(el.value).slice(0, 500) : undefined;
-      nodes.push({
-        ref,
-        parentRef: cur.parentRef,
-        depth: cur.depth,
-        tag,
-        ...(id ? { id } : {}),
-        ...(className ? { className } : {}),
-        ...(role ? { role } : {}),
-        ...(name ? { name } : {}),
-        ...(text ? { text } : {}),
-        ...(href ? { href } : {}),
-        ...(type ? { type } : {}),
-        ...(value ? { value } : {}),
-      });
-      const children = el.children ? Array.from(el.children) : [];
-      for (let i = children.length - 1; i >= 0; i--) {
-        stack.push({ el: children[i], depth: cur.depth + 1, parentRef: ref });
-      }
-    }
-    return { nodes };
-  })()`;
-
-  const evaluated = await evaluateJavaScript({
-    wsUrl: opts.wsUrl,
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  const value = evaluated.result?.value;
-  if (!value || typeof value !== "object") {
-    return { nodes: [] };
-  }
-  const nodes = (value as { nodes?: unknown }).nodes;
-  return { nodes: Array.isArray(nodes) ? (nodes as DomSnapshotNode[]) : [] };
-}
-
-export type DomSnapshotNode = {
-  ref: string;
-  parentRef: string | null;
-  depth: number;
-  tag: string;
-  id?: string;
-  className?: string;
-  role?: string;
-  name?: string;
-  text?: string;
-  href?: string;
-  type?: string;
-  value?: string;
-};
-
-export async function getDomText(opts: {
-  wsUrl: string;
-  format: "html" | "text";
-  maxChars?: number;
-  selector?: string;
-}): Promise<{ text: string }> {
-  const maxChars = Math.max(0, Math.min(5_000_000, Math.floor(opts.maxChars ?? 200_000)));
-  const selectorExpr = opts.selector ? JSON.stringify(opts.selector) : "null";
-  const expression = `(() => {
-    const fmt = ${JSON.stringify(opts.format)};
-    const max = ${JSON.stringify(maxChars)};
-    const sel = ${selectorExpr};
-    const pick = sel ? document.querySelector(sel) : null;
-    let out = "";
-    if (fmt === "text") {
-      const el = pick || document.body || document.documentElement;
-      try { out = String(el && el.innerText ? el.innerText : ""); } catch { out = ""; }
-    } else {
-      const el = pick || document.documentElement;
-      try { out = String(el && el.outerHTML ? el.outerHTML : ""); } catch { out = ""; }
-    }
-    if (max && out.length > max) out = out.slice(0, max) + "\\n<!-- …truncated… -->";
-    return out;
-  })()`;
-
-  const evaluated = await evaluateJavaScript({
-    wsUrl: opts.wsUrl,
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  const textValue = (evaluated.result?.value ?? "") as unknown;
-  const text =
-    typeof textValue === "string"
-      ? textValue
-      : typeof textValue === "number" || typeof textValue === "boolean"
-        ? String(textValue)
-        : "";
-  return { text };
-}
-
-export async function querySelector(opts: {
-  wsUrl: string;
-  selector: string;
-  limit?: number;
-  maxTextChars?: number;
-  maxHtmlChars?: number;
-}): Promise<{
-  matches: QueryMatch[];
-}> {
-  const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)));
-  const maxText = Math.max(0, Math.min(5000, Math.floor(opts.maxTextChars ?? 500)));
-  const maxHtml = Math.max(0, Math.min(20000, Math.floor(opts.maxHtmlChars ?? 1500)));
-
-  const expression = `(() => {
-    const sel = ${JSON.stringify(opts.selector)};
-    const lim = ${JSON.stringify(limit)};
-    const maxText = ${JSON.stringify(maxText)};
-    const maxHtml = ${JSON.stringify(maxHtml)};
-    const els = Array.from(document.querySelectorAll(sel)).slice(0, lim);
-    return els.map((el, i) => {
-      const tag = (el.tagName || "").toLowerCase();
-      const id = el.id ? String(el.id) : undefined;
-      const className = el.className ? String(el.className).slice(0, 300) : undefined;
-      let text = "";
-      try { text = String(el.innerText || "").trim(); } catch {}
-      if (maxText && text.length > maxText) text = text.slice(0, maxText) + "…";
-      const value = (el.value !== undefined && el.value !== null) ? String(el.value).slice(0, 500) : undefined;
-      const href = (el.href !== undefined && el.href !== null) ? String(el.href) : undefined;
-      let outerHTML = "";
-      try { outerHTML = String(el.outerHTML || ""); } catch {}
-      if (maxHtml && outerHTML.length > maxHtml) outerHTML = outerHTML.slice(0, maxHtml) + "…";
-      return {
-        index: i + 1,
-        tag,
-        ...(id ? { id } : {}),
-        ...(className ? { className } : {}),
-        ...(text ? { text } : {}),
-        ...(value ? { value } : {}),
-        ...(href ? { href } : {}),
-        ...(outerHTML ? { outerHTML } : {}),
+  const limit = resolveIntegerOption(opts.limit, 500, { min: 1, max: 2000 });
+  return await withCdpSocket(
+    opts.wsUrl,
+    async (send) => {
+      await prepareCdpPageSession(send);
+      const res = (await send("Accessibility.getFullAXTree")) as {
+        nodes?: RawAXNode[];
       };
-    });
-  })()`;
-
-  const evaluated = await evaluateJavaScript({
-    wsUrl: opts.wsUrl,
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  const matches = evaluated.result?.value;
-  return { matches: Array.isArray(matches) ? (matches as QueryMatch[]) : [] };
+      const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+      await redactSensitiveAXNodeValues(send, nodes);
+      return { nodes: formatAriaSnapshot(nodes, limit) };
+    },
+    { commandTimeoutMs: opts.timeoutMs ?? 5000, lookup: opts.lookup },
+  );
 }
-
-export type QueryMatch = {
-  index: number;
-  tag: string;
-  id?: string;
-  className?: string;
-  text?: string;
-  value?: string;
-  href?: string;
-  outerHTML?: string;
-};

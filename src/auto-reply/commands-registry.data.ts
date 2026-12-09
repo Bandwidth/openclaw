@@ -1,63 +1,31 @@
-import { listChannelPlugins } from "../channels/plugins/index.js";
-import { getActivePluginRegistry } from "../plugins/runtime.js";
-import {
-  assertCommandRegistry,
-  buildBuiltinChatCommands,
-  defineChatCommand,
-} from "./commands-registry.shared.js";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { buildBuiltinChatCommands } from "./commands-registry.shared.js";
 import type { ChatCommandDefinition } from "./commands-registry.types.js";
-
-type ChannelPlugin = ReturnType<typeof listChannelPlugins>[number];
-
-function defineDockCommand(plugin: ChannelPlugin): ChatCommandDefinition {
-  return defineChatCommand({
-    key: `dock:${plugin.id}`,
-    nativeName: `dock_${plugin.id}`,
-    description: `Switch to ${plugin.id} for replies.`,
-    textAliases: [`/dock-${plugin.id}`, `/dock_${plugin.id}`],
-    category: "docks",
-  });
-}
+import { listThinkingLevels } from "./thinking.js";
 
 let cachedCommands: ChatCommandDefinition[] | null = null;
-let cachedRegistry: ReturnType<typeof getActivePluginRegistry> | null = null;
-let cachedNativeCommandSurfaces: Set<string> | null = null;
-let cachedNativeRegistry: ReturnType<typeof getActivePluginRegistry> | null = null;
 
-function buildChatCommands(): ChatCommandDefinition[] {
-  const commands: ChatCommandDefinition[] = [
-    ...buildBuiltinChatCommands(),
-    ...listChannelPlugins()
-      .filter((plugin) => plugin.capabilities.nativeCommands)
-      .map((plugin) => defineDockCommand(plugin)),
-  ];
-
-  assertCommandRegistry(commands);
-  return commands;
-}
-
+/** Returns the built-in command registry with runtime thinking-level choices. */
 export function getChatCommands(): ChatCommandDefinition[] {
-  const registry = getActivePluginRegistry();
-  if (cachedCommands && registry === cachedRegistry) {
-    return cachedCommands;
-  }
-  const commands = buildChatCommands();
-  cachedCommands = commands;
-  cachedRegistry = registry;
-  cachedNativeCommandSurfaces = null;
-  return commands;
+  return (cachedCommands ??= buildBuiltinChatCommands({ listThinkingLevels }));
 }
 
-export function getNativeCommandSurfaces(): Set<string> {
-  const registry = getActivePluginRegistry();
-  if (cachedNativeCommandSurfaces && registry === cachedNativeRegistry) {
-    return cachedNativeCommandSurfaces;
+/** Lists slash command names reserved by built-in chat commands and callers. */
+export function listReservedChatSlashCommandNames(extraNames: string[] = []): Set<string> {
+  const reserved = new Set<string>();
+  for (const command of getChatCommands()) {
+    if (command.nativeName) {
+      reserved.add(command.nativeName);
+    }
+    for (const alias of command.textAliases) {
+      reserved.add(alias.slice(1));
+    }
   }
-  cachedNativeCommandSurfaces = new Set(
-    listChannelPlugins()
-      .filter((plugin) => plugin.capabilities.nativeCommands)
-      .map((plugin) => plugin.id),
-  );
-  cachedNativeRegistry = registry;
-  return cachedNativeCommandSurfaces;
+  for (const name of extraNames) {
+    const trimmed = normalizeOptionalLowercaseString(name);
+    if (trimmed) {
+      reserved.add(trimmed);
+    }
+  }
+  return reserved;
 }

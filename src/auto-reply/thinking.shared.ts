@@ -1,273 +1,200 @@
-import { matchesExactOrPrefix } from "../plugin-sdk/provider-model-shared.js";
+import type { ModelCatalogContextWindowOption } from "@openclaw/model-catalog-core/model-catalog-types";
+import {
+  type FastMode,
+  normalizeFastMode,
+  normalizeOptionalLowercaseString,
+} from "../../packages/normalization-core/src/string-coerce.js";
+import type { ThinkingLevelMap } from "../llm/types.js";
 
-export type ThinkLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "adaptive";
+export { normalizeFastMode };
+export type { FastMode };
+
+/** Canonical thinking level values accepted by chat commands and session state. */
+export const ALL_THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "adaptive",
+  "max",
+  "ultra",
+] as const;
+export type ThinkLevel = (typeof ALL_THINKING_LEVELS)[number];
 export type VerboseLevel = "off" | "on" | "full";
-export type NoticeLevel = "off" | "on" | "full";
+export type TraceLevel = "off" | "on" | "raw";
 export type ElevatedLevel = "off" | "on" | "ask" | "full";
-export type ElevatedMode = "off" | "ask" | "full";
 export type ReasoningLevel = "off" | "on" | "stream";
-export type UsageDisplayLevel = "off" | "tokens" | "full";
+type UsageDisplayLevel = "off" | "tokens" | "full";
+/** Prepared model catalog fields reused while choosing and dispatching a queued runtime. */
 export type ThinkingCatalogEntry = {
   provider: string;
   id: string;
+  nativeRuntime?: string;
+  api?: string;
+  baseUrl?: string;
+  contextWindow?: number;
+  contextTokens?: number;
+  contextWindows?: ModelCatalogContextWindowOption[];
+  contextWindowDefault?: string;
+  contextWindowSource?: "synthetic";
   reasoning?: boolean;
+  configuredReasoning?: boolean;
+  /** Concrete runtime owner of thinking policy; internal and never project to clients. */
+  thinkingPolicyProvider?: string;
+  thinkingLevelMap?: ThinkingLevelMap;
+  input?: readonly ("text" | "image" | "audio" | "video" | "document")[];
+  params?: Record<string, unknown>;
+  compat?: {
+    thinkingFormat?: string;
+    supportsReasoningEffort?: boolean;
+    supportedReasoningEfforts?: readonly string[] | null;
+    reasoningEffortMap?: Record<string, string>;
+    defaultThinkingLevel?: string;
+    thinkingLevels?: readonly string[];
+    adaptiveThinking?: boolean;
+    thinkingRequired?: boolean;
+    thinkingLevelLabels?: Record<string, string>;
+  } | null;
 };
 
-const BASE_THINKING_LEVELS: ThinkLevel[] = ["off", "minimal", "low", "medium", "high", "adaptive"];
-const ANTHROPIC_CLAUDE_46_MODEL_RE = /^claude-(?:opus|sonnet)-4(?:\.|-)6(?:$|[-.])/i;
-const AMAZON_BEDROCK_CLAUDE_46_MODEL_RE = /claude-(?:opus|sonnet)-4(?:\.|-)6(?:$|[-.])/i;
-const OPENAI_XHIGH_MODEL_IDS = [
-  "gpt-5.4",
-  "gpt-5.4-pro",
-  "gpt-5.4-mini",
-  "gpt-5.4-nano",
-  "gpt-5.2",
-] as const;
-const OPENAI_CODEX_XHIGH_MODEL_IDS = [
-  "gpt-5.4",
-  "gpt-5.3-codex-spark",
-  "gpt-5.2-codex",
-  "gpt-5.1-codex",
-] as const;
-const GITHUB_COPILOT_XHIGH_MODEL_IDS = ["gpt-5.2", "gpt-5.2-codex"] as const;
+export const THINKING_LEVELS_HELP = ALL_THINKING_LEVELS.join("|");
+export const BASE_THINKING_LEVELS: ThinkLevel[] = ["off", "minimal", "low", "medium", "high"];
+export const THINKING_LEVEL_RANKS: Record<ThinkLevel, number> = {
+  off: 0,
+  minimal: 10,
+  low: 20,
+  medium: 30,
+  high: 40,
+  adaptive: 30,
+  xhigh: 60,
+  max: 70,
+  ultra: 80,
+};
 
-export function normalizeProviderId(provider?: string | null): string {
-  if (!provider) {
-    return "";
-  }
-  const normalized = provider.trim().toLowerCase();
-  if (normalized === "z.ai" || normalized === "z-ai") {
-    return "zai";
-  }
-  if (normalized === "bedrock" || normalized === "aws-bedrock") {
-    return "amazon-bedrock";
-  }
-  return normalized;
-}
-
-export function isBinaryThinkingProvider(provider?: string | null): boolean {
-  return normalizeProviderId(provider) === "zai";
-}
-
-export function supportsBuiltInXHighThinking(
-  provider?: string | null,
-  model?: string | null,
-): boolean {
-  const providerId = normalizeProviderId(provider);
-  const modelId = model?.trim().toLowerCase();
-  if (!providerId || !modelId) {
-    return false;
-  }
-  if (providerId === "openai") {
-    return matchesExactOrPrefix(modelId, OPENAI_XHIGH_MODEL_IDS);
-  }
-  if (providerId === "openai-codex") {
-    return matchesExactOrPrefix(modelId, OPENAI_CODEX_XHIGH_MODEL_IDS);
-  }
-  if (providerId === "github-copilot") {
-    return GITHUB_COPILOT_XHIGH_MODEL_IDS.includes(modelId as never);
-  }
-  return false;
-}
-
-// Normalize user-provided thinking level strings to the canonical enum.
-export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const key = raw.trim().toLowerCase();
-  const collapsed = key.replace(/[\s_-]+/g, "");
-  if (collapsed === "adaptive" || collapsed === "auto") {
-    return "adaptive";
-  }
-  if (collapsed === "xhigh" || collapsed === "extrahigh") {
-    return "xhigh";
-  }
-  if (["off"].includes(key)) {
-    return "off";
-  }
-  if (["on", "enable", "enabled"].includes(key)) {
-    return "low";
-  }
-  if (["min", "minimal"].includes(key)) {
-    return "minimal";
-  }
-  if (["low", "thinkhard", "think-hard", "think_hard"].includes(key)) {
-    return "low";
-  }
-  if (["mid", "med", "medium", "thinkharder", "think-harder", "harder"].includes(key)) {
-    return "medium";
-  }
-  if (
-    ["high", "ultra", "ultrathink", "think-hard", "thinkhardest", "highest", "max"].includes(key)
-  ) {
-    return "high";
-  }
-  if (["think"].includes(key)) {
-    return "minimal";
-  }
-  return undefined;
-}
-
-export function listThinkingLevels(
-  _provider?: string | null,
-  _model?: string | null,
-): ThinkLevel[] {
-  return [...BASE_THINKING_LEVELS];
-}
-
-export function listThinkingLevelLabels(provider?: string | null, model?: string | null): string[] {
-  if (isBinaryThinkingProvider(provider)) {
-    return ["off", "on"];
-  }
-  return listThinkingLevels(provider, model);
-}
-
-export function formatThinkingLevels(
-  provider?: string | null,
-  model?: string | null,
-  separator = ", ",
-): string {
-  return listThinkingLevelLabels(provider, model).join(separator);
-}
-
-export function formatXHighModelHint(): string {
-  return "provider models that advertise xhigh reasoning";
-}
-
-export function resolveThinkingDefaultForModel(params: {
+export function formatThinkingLevelClampNotice(params: {
+  requested?: ThinkLevel;
+  effective?: string;
   provider: string;
   model: string;
-  catalog?: ThinkingCatalogEntry[];
-}): ThinkLevel {
-  const normalizedProvider = normalizeProviderId(params.provider);
-  const modelId = params.model.trim();
-  if (normalizedProvider === "anthropic" && ANTHROPIC_CLAUDE_46_MODEL_RE.test(modelId)) {
-    return "adaptive";
+}): string | undefined {
+  if (!params.requested || !params.effective || params.requested === params.effective) {
+    return undefined;
   }
-  if (normalizedProvider === "amazon-bedrock" && AMAZON_BEDROCK_CLAUDE_46_MODEL_RE.test(modelId)) {
-    return "adaptive";
+  return `Thinking level clamped to ${params.effective} for ${params.provider}/${params.model} (requested ${params.requested}; preference retained).`;
+}
+
+/** Normalizes user-provided thinking level strings to the canonical enum. */
+export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined {
+  const key = normalizeOptionalLowercaseString(raw);
+  if (!key) {
+    return undefined;
   }
-  const candidate = params.catalog?.find(
-    (entry) => entry.provider === params.provider && entry.id === params.model,
+  const collapsed = key.replace(/[\s_-]+/g, "");
+  // `none` is a documented provider-native spelling for disabled reasoning; store canonical off.
+  return (
+    normalizeAliasedLevel<ThinkLevel>(collapsed, [
+      ["adaptive", "auto"],
+      ["max", "maximum"],
+      ["ultra"],
+      ["xhigh", "extrahigh"],
+    ]) ??
+    normalizeAliasedLevel<ThinkLevel>(key, [
+      ["off", "none"],
+      ["low", "on", "enable", "enabled", "thinkhard", "think-hard", "think_hard"],
+      ["minimal", "min", "think"],
+      ["medium", "mid", "med", "thinkharder", "think-harder", "harder"],
+      ["high", "ultrathink", "thinkhardest", "highest"],
+    ])
   );
-  if (candidate?.reasoning) {
-    return "low";
-  }
-  return "off";
 }
 
-type OnOffFullLevel = "off" | "on" | "full";
-
-function normalizeOnOffFullLevel(raw?: string | null): OnOffFullLevel | undefined {
-  if (!raw) {
-    return undefined;
+/** Returns true for command values that clear an inherited session override. */
+export function isSessionDefaultDirectiveValue(raw?: string | null): boolean {
+  const key = normalizeOptionalLowercaseString(raw);
+  if (!key) {
+    return false;
   }
-  const key = raw.toLowerCase();
-  if (["off", "false", "no", "0"].includes(key)) {
-    return "off";
-  }
-  if (["full", "all", "everything"].includes(key)) {
-    return "full";
-  }
-  if (["on", "minimal", "true", "yes", "1"].includes(key)) {
-    return "on";
-  }
-  return undefined;
+  return ["default", "inherit", "inherited", "clear", "reset", "unpin"].includes(key);
 }
 
+function normalizeAliasedLevel<T extends string>(
+  raw: string | null | undefined,
+  aliases: ReadonlyArray<readonly [T, ...string[]]>,
+): T | undefined {
+  const key = normalizeOptionalLowercaseString(raw);
+  return key ? aliases.find((group) => group.includes(key))?.[0] : undefined;
+}
+
+/** Normalizes /verbose values. */
 export function normalizeVerboseLevel(raw?: string | null): VerboseLevel | undefined {
-  return normalizeOnOffFullLevel(raw);
+  return normalizeAliasedLevel(raw, [
+    ["off", "false", "no", "0"],
+    ["full", "all", "everything"],
+    ["on", "minimal", "true", "yes", "1"],
+  ]);
 }
 
-export function normalizeNoticeLevel(raw?: string | null): NoticeLevel | undefined {
-  return normalizeOnOffFullLevel(raw);
+/** Normalizes /trace values. */
+export function normalizeTraceLevel(raw?: string | null): TraceLevel | undefined {
+  return normalizeAliasedLevel(raw, [
+    ["off", "false", "no", "0"],
+    ["on", "true", "yes", "1"],
+    ["raw", "unfiltered"],
+  ]);
 }
 
+/** Normalizes response usage display values. */
 export function normalizeUsageDisplay(raw?: string | null): UsageDisplayLevel | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const key = raw.toLowerCase();
-  if (["off", "false", "no", "0", "disable", "disabled"].includes(key)) {
-    return "off";
-  }
-  if (["on", "true", "yes", "1", "enable", "enabled"].includes(key)) {
-    return "tokens";
-  }
-  if (["tokens", "token", "tok", "minimal", "min"].includes(key)) {
-    return "tokens";
-  }
-  if (["full", "session"].includes(key)) {
-    return "full";
-  }
-  return undefined;
+  return normalizeAliasedLevel(raw, [
+    ["off", "false", "no", "0", "disable", "disabled"],
+    ["tokens", "token", "tok", "minimal", "min", "on", "true", "yes", "1", "enable", "enabled"],
+    ["full", "session"],
+  ]);
 }
 
+/** Resolves response usage display mode with the persisted default. */
 export function resolveResponseUsageMode(raw?: string | null): UsageDisplayLevel {
   return normalizeUsageDisplay(raw) ?? "off";
 }
 
-export function normalizeFastMode(raw?: string | boolean | null): boolean | undefined {
-  if (typeof raw === "boolean") {
-    return raw;
+type ResponseUsageInput = "on" | "off" | "tokens" | "full";
+type ResponseUsageDefaultConfig =
+  | ResponseUsageInput
+  | { default?: ResponseUsageInput; [channel: string]: ResponseUsageInput | undefined };
+
+export function resolveEffectiveResponseUsage(
+  sessionRaw: string | undefined | null,
+  configured: ResponseUsageDefaultConfig | undefined,
+  channel?: string,
+): UsageDisplayLevel {
+  const sessionNormalized = normalizeUsageDisplay(sessionRaw);
+  if (sessionNormalized !== undefined) {
+    return sessionNormalized;
   }
-  if (!raw) {
-    return undefined;
-  }
-  const key = raw.toLowerCase();
-  if (["off", "false", "no", "0", "disable", "disabled", "normal"].includes(key)) {
-    return false;
-  }
-  if (["on", "true", "yes", "1", "enable", "enabled", "fast"].includes(key)) {
-    return true;
-  }
-  return undefined;
+  const configDefault =
+    typeof configured === "string"
+      ? configured
+      : ((channel ? configured?.[channel] : undefined) ?? configured?.default);
+  return resolveResponseUsageMode(configDefault);
 }
 
+/** Normalizes elevated execution policy values. */
 export function normalizeElevatedLevel(raw?: string | null): ElevatedLevel | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const key = raw.toLowerCase();
-  if (["off", "false", "no", "0"].includes(key)) {
-    return "off";
-  }
-  if (["full", "auto", "auto-approve", "autoapprove"].includes(key)) {
-    return "full";
-  }
-  if (["ask", "prompt", "approval", "approve"].includes(key)) {
-    return "ask";
-  }
-  if (["on", "true", "yes", "1"].includes(key)) {
-    return "on";
-  }
-  return undefined;
+  return normalizeAliasedLevel(raw, [
+    ["off", "false", "no", "0"],
+    ["full", "auto", "auto-approve", "autoapprove"],
+    ["ask", "prompt", "approval", "approve"],
+    ["on", "true", "yes", "1"],
+  ]);
 }
 
-export function resolveElevatedMode(level?: ElevatedLevel | null): ElevatedMode {
-  if (!level || level === "off") {
-    return "off";
-  }
-  if (level === "full") {
-    return "full";
-  }
-  return "ask";
-}
-
+/** Normalizes reasoning visibility values. */
 export function normalizeReasoningLevel(raw?: string | null): ReasoningLevel | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const key = raw.toLowerCase();
-  if (["off", "false", "no", "0", "hide", "hidden", "disable", "disabled"].includes(key)) {
-    return "off";
-  }
-  if (["on", "true", "yes", "1", "show", "visible", "enable", "enabled"].includes(key)) {
-    return "on";
-  }
-  if (["stream", "streaming", "draft", "live"].includes(key)) {
-    return "stream";
-  }
-  return undefined;
+  return normalizeAliasedLevel(raw, [
+    ["off", "false", "no", "0", "hide", "hidden", "disable", "disabled"],
+    ["on", "true", "yes", "1", "show", "visible", "enable", "enabled"],
+    ["stream", "streaming", "draft", "live"],
+  ]);
 }

@@ -1,73 +1,47 @@
-import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { applyProviderAuthConfigPatch } from "openclaw/plugin-sdk/provider-auth";
 import type { WizardPrompter } from "openclaw/plugin-sdk/setup";
-import { jsonResponse, requestBodyText, requestUrl } from "openclaw/plugin-sdk/testing";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { jsonResponse, requestBodyText, requestUrl } from "openclaw/plugin-sdk/test-env";
+import { oversizedJsonResponse } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildOllamaModelDefinition } from "./provider-models.js";
+import { ensureOllamaModelPulled, promptAndConfigureOllama } from "./setup.js";
+import { checkOllamaCloudAuth, validateOllamaNonInteractive } from "./setup.runtime.js";
 import {
-  configureOllamaNonInteractive,
-  ensureOllamaModelPulled,
-  promptAndConfigureOllama,
-} from "./setup.js";
+  configureInteractive,
+  createLocalPrompter,
+  createOllamaFetchMock,
+  startNonInteractive,
+} from "./setup.test-support.js";
 
-const upsertAuthProfileWithLock = vi.hoisted(() => vi.fn(async () => {}));
-vi.mock("../../../src/agents/auth-profiles.js", () => ({
-  upsertAuthProfileWithLock,
-}));
+const fetchWithSsrFGuardMock = vi.hoisted(() =>
+  vi.fn(async (params: { url: string; init?: RequestInit; signal?: AbortSignal }) => ({
+    response: await globalThis.fetch(params.url, {
+      ...params.init,
+      ...(params.signal ? { signal: params.signal } : {}),
+    }),
+    finalUrl: params.url,
+    release: async () => {},
+  })),
+);
 
-function createOllamaFetchMock(params: {
-  tags?: string[];
-  show?: Record<string, number | undefined>;
-  meResponses?: Response[];
-  pullResponse?: Response;
-  tagsError?: Error;
-}) {
-  const meResponses = [...(params.meResponses ?? [])];
-  return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-    const url = requestUrl(input);
-    if (url.endsWith("/api/tags")) {
-      if (params.tagsError) {
-        throw params.tagsError;
-      }
-      return jsonResponse({ models: (params.tags ?? []).map((name) => ({ name })) });
-    }
-    if (url.endsWith("/api/show")) {
-      const body = JSON.parse(requestBodyText(init?.body)) as { name?: string };
-      const contextWindow = body.name ? params.show?.[body.name] : undefined;
-      return contextWindow
-        ? jsonResponse({ model_info: { "llama.context_length": contextWindow } })
-        : jsonResponse({});
-    }
-    if (url.endsWith("/api/me")) {
-      return meResponses.shift() ?? jsonResponse({ username: "testuser" });
-    }
-    if (url.endsWith("/api/pull")) {
-      return params.pullResponse ?? new Response('{"status":"success"}\n', { status: 200 });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  });
-}
-
-function createModePrompter(
-  mode: "local" | "remote",
-  params?: { confirm?: boolean },
-): WizardPrompter {
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>();
   return {
-    text: vi.fn().mockResolvedValueOnce("http://127.0.0.1:11434"),
-    select: vi.fn().mockResolvedValueOnce(mode),
-    ...(params?.confirm !== undefined
-      ? { confirm: vi.fn().mockResolvedValueOnce(params.confirm) }
-      : {}),
-    note: vi.fn(async () => undefined),
-  } as unknown as WizardPrompter;
+    ...actual,
+    fetchWithSsrFGuard: (...args: Parameters<typeof actual.fetchWithSsrFGuard>) =>
+      fetchWithSsrFGuardMock(...args),
+  };
+});
+
+function mockCallArg(mock: { mock: { calls: unknown[][] } }, index = 0, argIndex = 0) {
+  return mock.mock.calls.at(index)?.at(argIndex);
 }
 
-function createSignedOutRemoteFetchMock() {
-  return createOllamaFetchMock({
-    tags: ["llama3:8b"],
-    meResponses: [
-      jsonResponse({ error: "not signed in", signin_url: "https://ollama.com/signin" }, 401),
-      jsonResponse({ username: "testuser" }),
-    ],
-  });
+function abortReasonAsError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error("Request aborted", { cause: signal.reason });
 }
 
 function createDefaultOllamaConfig(primary: string) {
@@ -77,203 +51,364 @@ function createDefaultOllamaConfig(primary: string) {
   };
 }
 
-function createRuntime() {
-  return {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn(),
-  } as unknown as RuntimeEnv;
+function ensurePulled(model: string, prompter: WizardPrompter) {
+  return ensureOllamaModelPulled({ config: createDefaultOllamaConfig(model), model, prompter });
+}
+
+function pendingResponse(signal: AbortSignal | null | undefined, message: string) {
+  return new Promise<Response>((_resolve, reject) => {
+    if (!signal) {
+      reject(new Error(message));
+      return;
+    }
+    signal.addEventListener("abort", () => reject(abortReasonAsError(signal)), { once: true });
+  });
 }
 
 describe("ollama setup", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
-    upsertAuthProfileWithLock.mockClear();
+    vi.unstubAllEnvs();
+    fetchWithSsrFGuardMock.mockClear();
   });
 
-  it("puts suggested local model first in local mode", async () => {
-    const prompter = createModePrompter("local");
+  it("Docker setup hints the host Ollama endpoint and uses it for blank input", async () => {
+    vi.stubEnv("OPENCLAW_DOCKER_SETUP", "1");
+    const text = vi.fn().mockResolvedValueOnce("");
+    const { result, fetchMock } = await configureInteractive({ tags: ["llama3:8b"] }, { text });
 
-    const fetchMock = createOllamaFetchMock({ tags: ["llama3:8b"] });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const result = await promptAndConfigureOllama({
-      cfg: {},
-      prompter,
-      isRemote: false,
-      openUrl: vi.fn(async () => undefined),
+    const baseUrlPrompt = mockCallArg(text) as {
+      initialValue?: string;
+      placeholder?: string;
+      validate: (value: string) => string | undefined;
+    };
+    expect(baseUrlPrompt.initialValue).toBeUndefined();
+    expect(baseUrlPrompt).toMatchObject({
+      message: "Ollama base URL",
+      placeholder: "http://host.docker.internal:11434",
     });
-    const modelIds = result.config.models?.providers?.ollama?.models?.map((m) => m.id);
-
-    expect(modelIds?.[0]).toBe("glm-4.7-flash");
+    expect(baseUrlPrompt.validate("https://ollama.com")).toContain("--auth-choice ollama-cloud");
+    expect(mockCallArg(fetchMock)).toBe("http://host.docker.internal:11434/api/tags");
+    expect(result.config.models?.providers?.ollama?.baseUrl).toBe(
+      "http://host.docker.internal:11434",
+    );
   });
 
-  it("puts suggested cloud model first in remote mode", async () => {
-    const prompter = createModePrompter("remote");
-
-    const fetchMock = createOllamaFetchMock({ tags: ["llama3:8b"] });
+  it("reports the configured host when the retry is still unreachable", async () => {
+    const prompter = createLocalPrompter();
+    prompter.confirm = vi.fn().mockResolvedValueOnce(true);
+    const fetchMock = createOllamaFetchMock({ tagsError: new Error("down") });
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await promptAndConfigureOllama({
-      cfg: {},
-      prompter,
-      isRemote: false,
-      openUrl: vi.fn(async () => undefined),
-    });
-    const modelIds = result.config.models?.providers?.ollama?.models?.map((m) => m.id);
-
-    expect(modelIds?.[0]).toBe("kimi-k2.5:cloud");
-  });
-
-  it("mode selection affects model ordering (local)", async () => {
-    const prompter = createModePrompter("local");
-
-    const fetchMock = createOllamaFetchMock({ tags: ["llama3:8b", "glm-4.7-flash"] });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const result = await promptAndConfigureOllama({
-      cfg: {},
-      prompter,
-      isRemote: false,
-      openUrl: vi.fn(async () => undefined),
-    });
-
-    const modelIds = result.config.models?.providers?.ollama?.models?.map((m) => m.id);
-    expect(modelIds?.[0]).toBe("glm-4.7-flash");
-    expect(modelIds).toContain("llama3:8b");
-  });
-
-  it("cloud+local mode triggers /api/me check and opens sign-in URL", async () => {
-    const prompter = createModePrompter("remote", { confirm: true });
-    const fetchMock = createSignedOutRemoteFetchMock();
-    const openUrl = vi.fn(async () => undefined);
-    vi.stubGlobal("fetch", fetchMock);
-
-    await promptAndConfigureOllama({ cfg: {}, prompter, isRemote: false, openUrl });
-
-    expect(openUrl).toHaveBeenCalledWith("https://ollama.com/signin");
-    expect(prompter.confirm).toHaveBeenCalled();
-  });
-
-  it("cloud+local mode does not open browser in remote environment", async () => {
-    const prompter = createModePrompter("remote", { confirm: true });
-    const fetchMock = createSignedOutRemoteFetchMock();
-    const openUrl = vi.fn(async () => undefined);
-    vi.stubGlobal("fetch", fetchMock);
-
-    await promptAndConfigureOllama({ cfg: {}, prompter, isRemote: true, openUrl });
-
-    expect(openUrl).not.toHaveBeenCalled();
-  });
-
-  it("local mode does not trigger cloud auth", async () => {
-    const prompter = createModePrompter("local");
-
-    const fetchMock = createOllamaFetchMock({ tags: ["llama3:8b"] });
-    vi.stubGlobal("fetch", fetchMock);
-
-    await promptAndConfigureOllama({
-      cfg: {},
-      prompter,
-      isRemote: false,
-      openUrl: vi.fn(async () => undefined),
-    });
+    await expect(promptAndConfigureOllama({ cfg: {}, prompter })).rejects.toThrow(
+      "Ollama is still not reachable at http://127.0.0.1:11434",
+    );
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[0]?.[0]).toContain("/api/tags");
-    expect(fetchMock.mock.calls.some((call) => requestUrl(call[0]).includes("/api/me"))).toBe(
-      false,
+  });
+
+  it.each([
+    { alias: "team-alias", ids: ["gemma4", "llama3:8b"] },
+    { alias: "gemma4:latest", ids: ["llama3:8b"] },
+  ])("excludes $alias when the host is signed out", async ({ alias, ids }) => {
+    const { result, prompter } = await configureInteractive(
+      {
+        tagModels: [
+          { name: "llama3:8b", size: 4_000_000_000 },
+          { name: "gpt-oss:120b-cloud", size: 307 },
+          { name: alias, remote_model: "gpt-oss:120b", size: 307 },
+        ],
+        showResponse: () =>
+          Response.json({
+            capabilities: ["tools"],
+            model_info: { "llama.context_length": 32_768 },
+          }),
+        meResponse: new Response(JSON.stringify({ signin_url: "https://ollama.com/signin" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }),
+      },
+      { select: vi.fn().mockResolvedValueOnce("cloud-local") },
+    );
+
+    expect(result.config.models?.providers?.ollama?.models?.map((m) => m.id)).toEqual(ids);
+    expect(result.defaultModel).toBe("ollama/llama3:8b");
+    expect(prompter.note).toHaveBeenCalledWith(
+      expect.stringContaining("https://ollama.com/signin"),
+      "Ollama Cloud + Local",
     );
   });
 
-  it("suggested models appear first in model list (cloud+local)", async () => {
-    const prompter = {
-      text: vi.fn().mockResolvedValueOnce("http://127.0.0.1:11434"),
-      select: vi.fn().mockResolvedValueOnce("remote"),
-      note: vi.fn(async () => undefined),
-    } as unknown as WizardPrompter;
+  it.each(["HTTP 503", "connection error"])(
+    "keeps listed models without adding cloud suggestions after a %s account check",
+    async (failure) => {
+      const { result, prompter } = await configureInteractive(
+        {
+          tagModels: [
+            { name: "gpt-oss:120b-cloud", size: 307 },
+            { name: "qwen3:0.6b", size: 522_653_767 },
+          ],
+          show: { "gpt-oss:120b-cloud": 131_072, "qwen3:0.6b": 40_960 },
+          fallbackResponse: () => {
+            if (failure === "connection error") {
+              throw new Error("connection reset");
+            }
+            return Response.json({ error: "account unavailable" }, { status: 503 });
+          },
+        },
+        { select: vi.fn().mockResolvedValueOnce("cloud-local") },
+      );
 
-    const fetchMock = createOllamaFetchMock({
-      tags: ["llama3:8b", "glm-4.7-flash", "deepseek-r1:14b"],
+      expect(result.config.models?.providers?.ollama?.models?.map(({ id }) => id)).toEqual([
+        "gemma4",
+        "gpt-oss:120b-cloud",
+        "qwen3:0.6b",
+      ]);
+      expect(result.defaultModel).toBe("ollama/gpt-oss:120b-cloud");
+      expect(prompter.note).not.toHaveBeenCalledWith(
+        expect.stringContaining("ollama signin"),
+        expect.anything(),
+      );
+    },
+  );
+
+  it("offers and streams a recommended pull when no installed model supports tools", async () => {
+    const progress = { update: vi.fn(), stop: vi.fn() };
+    const { result, prompter, fetchMock } = await configureInteractive(
+      {
+        tags: ["llama3:8b"],
+        show: { "gemma4:e4b": 131072 },
+        capabilities: {
+          "llama3:8b": ["generate"],
+          "gemma4:e4b": ["tools"],
+        },
+        pullResponse: new Response(
+          [
+            '{"status":"pulling sha256:12345678","total":100,"completed":50}',
+            '{"status":"pulling sha256:12345678","total":100,"completed":100}',
+            '{"status":"success"}',
+            "",
+          ].join("\n"),
+          { status: 200 },
+        ),
+      },
+      {
+        confirm: vi.fn().mockResolvedValueOnce(true),
+        progress: vi.fn(() => progress),
+      },
+    );
+
+    expect(prompter.confirm).toHaveBeenCalledOnce();
+    expect(prompter.confirm).toHaveBeenCalledWith(expect.objectContaining({ initialValue: false }));
+    const pullCall = fetchMock.mock.calls.find((call) => requestUrl(call[0]).endsWith("/api/pull"));
+    expect(pullCall).toBeDefined();
+    expect(JSON.parse(requestBodyText(pullCall?.[1]?.body))).toEqual({ model: "gemma4:e4b" });
+    expect(progress.update).toHaveBeenCalledWith("Downloading gemma4:e4b - pulling part - 50%");
+    expect(progress.stop).toHaveBeenCalledWith("Downloaded gemma4:e4b");
+    expect(
+      result.config.models?.providers?.ollama?.models?.find((model) => model.id === "gemma4:e4b"),
+    ).toMatchObject({
+      contextWindow: 131072,
+      compat: { supportsTools: true },
+    });
+    expect(result.defaultModel).toBe("ollama/gemma4:e4b");
+  });
+
+  it("saves vision for a new picker row when the previous host had Gemma's :latest tag", async () => {
+    const oldModel = buildOllamaModelDefinition("gemma4:latest", undefined, ["vision"]);
+    const previous = { baseUrl: "http://old-host:11434", models: [oldModel] };
+    const cfg = { models: { providers: { ollama: previous } } };
+    const fetchMock = createOllamaFetchMock({ capabilities: { gemma4: ["completion", "vision"] } });
+    vi.stubGlobal("fetch", fetchMock);
+    const prompter = createLocalPrompter({
+      confirm: vi.fn().mockResolvedValueOnce(false),
+      progress: () => ({ update: vi.fn(), stop: vi.fn() }),
+    });
+    const result = await promptAndConfigureOllama({ cfg, prompter });
+
+    expect(prompter.confirm).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.map((call) => requestUrl(call[0]))).not.toContain(
+      "http://127.0.0.1:11434/api/pull",
+    );
+    const config = applyProviderAuthConfigPatch(cfg, result.config);
+    await ensureOllamaModelPulled({
+      config,
+      modelIdsBeforeSetup: previous.models.map((row) => row.id),
+      model: "ollama/gemma4",
+      prompter,
+    });
+    const rows = config.models?.providers?.ollama?.models;
+    expect(rows?.find((row) => row.id === "gemma4:latest")).toEqual(oldModel);
+    expect(rows?.find((row) => row.id === "gemma4")?.input).toEqual(["text", "image"]);
+  });
+
+  it("skips a broken model and continues setup when one inspection fails", async () => {
+    const prompter = createLocalPrompter({ confirm: vi.fn() });
+    const baseFetch = createOllamaFetchMock({
+      tags: ["broken:20b", "gemma4:e4b"],
+      capabilities: { "gemma4:e4b": ["tools"] },
+    });
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (requestUrl(input).endsWith("/api/show")) {
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        if (body.model === "broken:20b") {
+          return new Response("boom", { status: 500 });
+        }
+      }
+      return await baseFetch(input, init);
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await promptAndConfigureOllama({
-      cfg: {},
-      prompter,
-      isRemote: false,
-      openUrl: vi.fn(async () => undefined),
-    });
-    const modelIds = result.config.models?.providers?.ollama?.models?.map((m) => m.id);
+    const result = await promptAndConfigureOllama({ cfg: {}, prompter });
 
-    expect(modelIds).toEqual([
-      "kimi-k2.5:cloud",
-      "minimax-m2.5:cloud",
-      "glm-5:cloud",
-      "llama3:8b",
-      "glm-4.7-flash",
-      "deepseek-r1:14b",
-    ]);
+    expect(prompter.confirm).not.toHaveBeenCalled();
+    expect(prompter.note).toHaveBeenCalledWith(expect.stringContaining("broken:20b"), "Ollama");
+    expect(
+      result.config.models?.providers?.ollama?.models?.find((model) => model.id === "gemma4:e4b"),
+    ).toMatchObject({ compat: { supportsTools: true } });
+    expect(
+      result.config.models?.providers?.ollama?.models?.find((model) => model.id === "broken:20b"),
+    ).toMatchObject({ compat: { supportsTools: false } });
   });
 
-  it("uses /api/show context windows when building Ollama model configs", async () => {
-    const prompter = {
-      text: vi.fn().mockResolvedValueOnce("http://127.0.0.1:11434"),
-      select: vi.fn().mockResolvedValueOnce("local"),
-      note: vi.fn(async () => undefined),
-    } as unknown as WizardPrompter;
+  it("checks all installed Ollama models before offering a recommended pull", async () => {
+    const tags = Array.from({ length: 201 }, (_, index) => `model-${index}`);
+    const capabilities = Object.fromEntries(
+      tags.map((name, index) => [name, index === 200 ? ["tools"] : ["generate"]]),
+    );
+    const { result, prompter } = await configureInteractive(
+      { tags, capabilities },
+      { confirm: vi.fn() },
+    );
 
-    const fetchMock = createOllamaFetchMock({
+    expect(prompter.confirm).not.toHaveBeenCalled();
+    expect(
+      result.config.models?.providers?.ollama?.models?.find((model) => model.id === "model-200"),
+    ).toMatchObject({ compat: { supportsTools: true } });
+  });
+
+  it("aborts the exhaustive tools-capability scan with the setup session", async () => {
+    const controller = new AbortController();
+    const prompter = createLocalPrompter({ confirm: vi.fn() });
+    const tags = Array.from({ length: 201 }, (_, index) => `model-${index}`);
+    const capabilities = Object.fromEntries(tags.map((name) => [name, ["generate"]]));
+    const baseFetch = createOllamaFetchMock({ tags, capabilities });
+    const scanStarted = createDeferred<void>();
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(requestBodyText(init.body)) as { model?: string }) : {};
+      if (!requestUrl(input).endsWith("/api/show") || body.model !== "model-200") {
+        return await baseFetch(input, init);
+      }
+      scanStarted.resolve();
+      return await pendingResponse(init?.signal, "expected tools scan abort signal");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const setup = promptAndConfigureOllama({ cfg: {}, prompter, signal: controller.signal });
+    await scanStarted.promise;
+    controller.abort();
+
+    await expect(setup).rejects.toMatchObject({ name: "AbortError" });
+    expect(prompter.confirm).not.toHaveBeenCalled();
+  });
+
+  it("aborts a recommended Ollama pull when the setup session is cancelled", async () => {
+    const controller = new AbortController();
+    const progress = { update: vi.fn(), stop: vi.fn() };
+    const prompter = createLocalPrompter({
+      confirm: vi.fn().mockResolvedValueOnce(true),
+      progress: vi.fn(() => progress),
+    });
+    const baseFetch = createOllamaFetchMock({
       tags: ["llama3:8b"],
-      show: { "llama3:8b": 65536 },
+      capabilities: { "llama3:8b": ["generate"] },
+    });
+    const pullStarted = createDeferred<void>();
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (!requestUrl(input).endsWith("/api/pull")) {
+        return await baseFetch(input, init);
+      }
+      pullStarted.resolve();
+      return await pendingResponse(init?.signal, "expected pull abort signal");
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await promptAndConfigureOllama({
-      cfg: {},
-      prompter,
-      isRemote: false,
-      openUrl: vi.fn(async () => undefined),
-    });
-    const model = result.config.models?.providers?.ollama?.models?.find(
-      (m) => m.id === "llama3:8b",
-    );
+    const setup = promptAndConfigureOllama({ cfg: {}, prompter, signal: controller.signal });
+    await pullStarted.promise;
+    controller.abort();
 
-    expect(model?.contextWindow).toBe(65536);
+    await expect(setup).rejects.toThrow("Failed to download recommended Ollama model");
+    expect(progress.stop).toHaveBeenCalledWith(expect.stringContaining("Failed to download"));
   });
 
   describe("ensureOllamaModelPulled", () => {
-    it("pulls model when not available locally", async () => {
-      const progress = { update: vi.fn(), stop: vi.fn() };
-      const prompter = {
-        progress: vi.fn(() => progress),
-      } as unknown as WizardPrompter;
-
-      const fetchMock = createOllamaFetchMock({
-        tags: ["llama3:8b"],
-        pullResponse: new Response('{"status":"success"}\n', { status: 200 }),
+    describe("pull timers", () => {
+      beforeEach(() => {
+        vi.useFakeTimers();
       });
-      vi.stubGlobal("fetch", fetchMock);
-
-      await ensureOllamaModelPulled({
-        config: createDefaultOllamaConfig("ollama/glm-4.7-flash"),
-        model: "ollama/glm-4.7-flash",
-        prompter,
+      afterEach(() => {
+        vi.useRealTimers();
       });
 
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(fetchMock.mock.calls[1][0]).toContain("/api/pull");
+      function startPull(fetchMock: ReturnType<typeof createOllamaFetchMock>) {
+        const progress = { update: vi.fn(), stop: vi.fn() };
+        const prompter = { progress: vi.fn(() => progress) } as unknown as WizardPrompter;
+        vi.stubGlobal("fetch", fetchMock);
+        return { progress, fetchMock, run: () => ensurePulled("ollama/gemma4", prompter) };
+      }
+
+      it("pulls model when not available locally", async () => {
+        const { fetchMock, run } = startPull(
+          createOllamaFetchMock({
+            tags: ["llama3:8b"],
+            pullResponse: new Response('{"status":"success"}\n', { status: 200 }),
+          }),
+        );
+        await run();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(mockCallArg(fetchMock, 1)).toContain("/api/pull");
+        const pullInit = mockCallArg(fetchMock, 1, 1) as RequestInit | undefined;
+        expect(pullInit?.signal).toBeInstanceOf(AbortSignal);
+        expect(pullInit?.signal?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(pullInit?.signal?.aborted).toBe(false);
+      });
+
+      it("fails stalled model pull streams after an idle timeout", async () => {
+        const { progress, fetchMock, run } = startPull(
+          vi.fn(async (input: string | URL | Request) => {
+            const url = requestUrl(input);
+            if (url.endsWith("/api/tags")) {
+              return jsonResponse({ models: [] });
+            }
+            if (url.endsWith("/api/pull")) {
+              return new Response(new ReadableStream<Uint8Array>(), { status: 200 });
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+          }),
+        );
+        const pullPromise = run().catch((err: unknown) => err);
+        await vi.waitFor(() => expect(mockCallArg(fetchMock, 1)).toContain("/api/pull"));
+        await vi.advanceTimersByTimeAsync(300_000);
+        const pullError = await pullPromise;
+        expect(pullError).toBeInstanceOf(Error);
+        expect((pullError as Error).name).toBe("WizardCancelledError");
+        expect((pullError as Error).message).toBe("Failed to download selected Ollama model");
+        expect(progress.stop).toHaveBeenCalledWith(
+          "Failed to download gemma4: Ollama pull stalled: no data received for 300s",
+        );
+      });
     });
 
-    it("skips pull when model is already available", async () => {
+    it("skips pull when an untagged model is available as latest", async () => {
       const prompter = {} as unknown as WizardPrompter;
 
-      const fetchMock = createOllamaFetchMock({ tags: ["glm-4.7-flash"] });
+      const fetchMock = createOllamaFetchMock({ tags: ["gemma4:latest"] });
       vi.stubGlobal("fetch", fetchMock);
 
       await ensureOllamaModelPulled({
-        config: createDefaultOllamaConfig("ollama/glm-4.7-flash"),
-        model: "ollama/glm-4.7-flash",
+        config: createDefaultOllamaConfig("ollama/gemma4"),
+        model: "ollama/Gemma4",
         prompter,
       });
 
@@ -285,11 +420,7 @@ describe("ollama setup", () => {
       const fetchMock = vi.fn();
       vi.stubGlobal("fetch", fetchMock);
 
-      await ensureOllamaModelPulled({
-        config: createDefaultOllamaConfig("ollama/kimi-k2.5:cloud"),
-        model: "ollama/kimi-k2.5:cloud",
-        prompter,
-      });
+      await ensurePulled("ollama/kimi-k2.5:cloud", prompter);
 
       expect(fetchMock).not.toHaveBeenCalled();
     });
@@ -311,112 +442,308 @@ describe("ollama setup", () => {
     });
   });
 
-  it("uses discovered model when requested non-interactive download fails", async () => {
-    const fetchMock = createOllamaFetchMock({
-      tags: ["qwen2.5-coder:7b"],
-      pullResponse: new Response('{"error":"disk full"}\n', { status: 200 }),
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const runtime = createRuntime();
+  it("keeps ollama.com out of the local provider in non-interactive setup", async () => {
+    const { fetchMock, configure } = startNonInteractive({ tags: ["kimi-k3"] });
 
-    const result = await configureOllamaNonInteractive({
-      nextConfig: {
+    await expect(
+      configure({ customBaseUrl: "https://ollama.com", customModelId: "kimi-k3" }),
+    ).rejects.toThrow("--auth-choice ollama-cloud");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("normalizes ollama/ prefix in non-interactive custom model download", async () => {
+    const { fetchMock, configure } = startNonInteractive({
+      tags: [],
+      show: { "llama3.2:latest": 16_384 },
+      capabilities: { "llama3.2:latest": ["completion", "tools", "vision", "thinking"] },
+      pullResponse: new Response('{"status":"success"}\n', { status: 200 }),
+    });
+    const result = await configure({ customModelId: "  OLLAMA/llama3.2:latest  " });
+
+    const pullRequest = mockCallArg(fetchMock, 1, 1) as RequestInit | undefined;
+    expect(JSON.parse(requestBodyText(pullRequest?.body))).toEqual({ model: "llama3.2:latest" });
+    expect(result.agents?.defaults?.model).toEqual({ primary: "ollama/llama3.2:latest" });
+    expect(result.models?.providers?.ollama?.models).toEqual([
+      expect.objectContaining({
+        id: "llama3.2:latest",
+        input: ["text", "image"],
+        reasoning: true,
+        contextWindow: 16_384,
+        contextTokens: 16_384,
+        compat: expect.objectContaining({ supportsTools: true }),
+      }),
+    ]);
+  });
+
+  it.each([
+    { modelId: "gemma4:cloud", capabilities: ["vision", "tools"], input: ["text", "image"] },
+    { modelId: "kimi-k3:cloud", capabilities: ["tools"], input: ["text"] },
+    { modelId: "kimi-k3:cloud", capabilities: undefined, input: ["text", "image"] },
+    { modelId: "uncatalogued:cloud", capabilities: undefined, input: ["text"] },
+  ])(
+    "uses advertised or fallback input for unlisted $modelId ($capabilities)",
+    async ({ modelId, capabilities, input }) => {
+      const { fetchMock, configure } = startNonInteractive({
+        tags: [],
+        meResponse: capabilities ? jsonResponse({}) : new Response(null, { status: 503 }),
+        showResponse: (name) =>
+          name === modelId && capabilities
+            ? jsonResponse({ capabilities })
+            : new Response(null, { status: 404 }),
+      });
+      const result = await configure({ customModelId: modelId });
+
+      expect(result.models?.providers?.ollama?.models).toContainEqual(
+        expect.objectContaining({
+          id: modelId,
+          input,
+          compat: expect.objectContaining({ supportsTools: true }),
+        }),
+      );
+      expect(result.agents?.defaults?.model).toEqual({ primary: `ollama/${modelId}` });
+      expect(fetchMock.mock.calls.map(([url]) => new URL(requestUrl(url)).pathname)).toEqual([
+        "/api/tags",
+        "/api/me",
+        "/api/show",
+      ]);
+    },
+  );
+
+  it("propagates unreachable guidance to the caller without exiting", async () => {
+    const { configure, runtime, nextConfig } = startNonInteractive({
+      tagsError: new Error("connect ECONNREFUSED"),
+    });
+
+    await expect(
+      configure({ customBaseUrl: "http://127.0.0.1:11435", customModelId: "llama3.2:latest" }),
+    ).rejects.toThrow(
+      [
+        "Ollama could not be reached at http://127.0.0.1:11435.",
+        "Start or restart the Ollama server for this address.",
+        "If Ollama is not installed on that machine, download it at https://ollama.com/download",
+      ].join("\n"),
+    );
+    expect(runtime.error).not.toHaveBeenCalled();
+    expect(runtime.exit).not.toHaveBeenCalled();
+    expect(nextConfig).toEqual({});
+  });
+});
+
+describe("checkOllamaCloudAuth", () => {
+  afterEach(() => {
+    fetchWithSsrFGuardMock.mockClear();
+  });
+
+  it("bounds oversized 401 body and cancels the stream", async () => {
+    const oversized = oversizedJsonResponse({ chunkCount: 64, chunkSize: 1024 * 1024 });
+
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({
+      response: new Response(oversized.response.body, {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      }),
+      finalUrl: "https://ollama.com/api/me",
+      release: async () => {},
+    });
+
+    await expect(checkOllamaCloudAuth("https://ollama.com")).resolves.toEqual({
+      status: "signed-out",
+      signinUrl: undefined,
+    });
+
+    expect(oversized.getReadCount()).toBeLessThan(64);
+    expect(oversized.wasCanceled()).toBe(true);
+  });
+});
+
+describe("Ollama non-interactive onboarding", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["gpt-oss:120b-cloud", "team-model"])(
+    "rejects the requested Ollama Cloud model %s on a signed-out daemon",
+    async (customModelId) => {
+      const { configure } = startNonInteractive({
+        tagModels: [
+          { name: "qwen3:0.6b" },
+          {
+            name: "team-model:latest",
+            remote_host: "https://ollama.com",
+            remote_model: "gpt-oss:120b",
+          },
+        ],
+        meResponse: new Response(null, { status: 401 }),
+      });
+      await expect(configure({ customModelId })).rejects.toThrow("ollama signin");
+    },
+  );
+
+  it("allows a self-hosted remote alias during reset preflight and onboarding while signed out", async () => {
+    const opts = { customModelId: "team-model" };
+    const { configure, runtime } = startNonInteractive({
+      tagModels: [
+        {
+          name: "team-model:latest",
+          remote_host: "http://ollama.internal:11434",
+          remote_model: "qwen3:0.6b",
+        },
+      ],
+      meResponse: new Response(null, { status: 401 }),
+    });
+    await expect(
+      validateOllamaNonInteractive({
+        authChoice: "ollama",
+        config: {},
+        baseConfig: {},
+        opts,
+        runtime,
+        resolveApiKey: async () => null,
+      }),
+    ).resolves.toBe(true);
+    const config = await configure(opts);
+    expect(config.agents?.defaults?.model).toEqual({ primary: "ollama/team-model:latest" });
+  });
+
+  it("requires verified cloud access before reset without telling an unverified host to sign in", async () => {
+    const { runtime } = startNonInteractive({
+      tags: ["kimi-k2.5:cloud"],
+      meResponse: new Response(null, { status: 503 }),
+    });
+    await expect(
+      validateOllamaNonInteractive({
+        authChoice: "ollama",
+        config: {},
+        baseConfig: {},
+        opts: { customModelId: "kimi-k2.5:cloud" },
+        runtime,
+        resolveApiKey: async () => null,
+      }),
+    ).rejects.toThrow("Ollama could not verify cloud sign-in. Try again later.");
+  });
+
+  it("rejects an explicitly selected embedding-only model despite advertised tools", async () => {
+    const { configure, runtime, nextConfig } = startNonInteractive(
+      {
+        tags: ["embedding-model"],
+        capabilities: { "embedding-model": ["embedding", "tools"] },
+        fallbackCapabilities: true,
+      },
+      { agents: { defaults: { model: { primary: "ollama/qwen3:1.7b" } } } },
+    );
+    await expect(configure({ customModelId: "embedding-model" })).rejects.toThrow(
+      "Ollama model embedding-model only supports embeddings. Choose a chat model instead.",
+    );
+    expect(nextConfig).toEqual({
+      agents: { defaults: { model: { primary: "ollama/qwen3:1.7b" } } },
+    });
+    expect(runtime.exit).not.toHaveBeenCalled();
+  });
+
+  it("does not persist unavailable local models when the model pull ends before success", async () => {
+    const { body, error } = {
+      body: '{"status":"pulling manifest"}\n',
+      error: "Failed to download missing-model: pull stream ended before success",
+    };
+
+    const { configure, runtime, nextConfig } = startNonInteractive({
+      tags: [],
+      pullResponse: new Response(body, { status: 200 }),
+      fallbackCapabilities: true,
+    });
+
+    await expect(configure({ customModelId: "missing-model" })).rejects.toThrow(
+      [
+        "No Ollama chat models are available at http://127.0.0.1:11434.",
+        "Pull a chat model first, then re-run setup.",
+      ].join("\n"),
+    );
+    expect(runtime.error).toHaveBeenCalledWith(error);
+    expect(runtime.log).not.toHaveBeenCalledWith("Downloaded missing-model");
+    expect(runtime.exit).not.toHaveBeenCalled();
+    expect(nextConfig).toEqual({});
+  });
+
+  it("handles embedding models before chat when a requested download fails", async () => {
+    const embeddingNames = Array.from({ length: 201 }, (_, index) => `embedding-${index}`);
+    const { configure, runtime } = startNonInteractive(
+      {
+        fallbackCapabilities: true,
+        tags: [...embeddingNames, "qwen2.5-coder:7b"],
+        capabilities: {
+          ...Object.fromEntries(embeddingNames.map((name) => [name, ["embedding", "tools"]])),
+          "qwen2.5-coder:7b": ["tools"],
+        },
+        pullResponse: new Response('{"error":"disk full"}\n', { status: 200 }),
+      },
+      {
         agents: {
           defaults: {
             model: {
-              primary: "openai/gpt-4o-mini",
-              fallbacks: ["anthropic/claude-sonnet-4-5"],
+              primary: "openai/gpt-5.6-luna",
+              fallbacks: ["anthropic/claude-sonnet-4-6"],
             },
           },
         },
       },
-      opts: {
-        customBaseUrl: "http://127.0.0.1:11434",
-        customModelId: "missing-model",
-      },
-      runtime,
-    });
-
+    );
+    const result = await configure({ customModelId: "missing-model" });
     expect(runtime.error).toHaveBeenCalledWith("Download failed: disk full");
     expect(result.agents?.defaults?.model).toEqual({
       primary: "ollama/qwen2.5-coder:7b",
-      fallbacks: ["anthropic/claude-sonnet-4-5"],
+      fallbacks: ["anthropic/claude-sonnet-4-6"],
     });
+    expect(result.models?.providers?.ollama?.apiKey).toBe("ollama-local");
   });
 
-  it("normalizes ollama/ prefix in non-interactive custom model download", async () => {
-    const fetchMock = createOllamaFetchMock({
+  it("uses the smallest capable discovered model as the non-interactive default", async () => {
+    const { fetchMock, configure } = startNonInteractive({
+      fallbackCapabilities: true,
       tags: [],
-      pullResponse: new Response('{"status":"success"}\n', { status: 200 }),
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const runtime = createRuntime();
-
-    const result = await configureOllamaNonInteractive({
-      nextConfig: {},
-      opts: {
-        customBaseUrl: "http://127.0.0.1:11434",
-        customModelId: "ollama/llama3.2:latest",
+      tagModels: [
+        { name: "qwen3:4b-instruct", size: 2_497_293_803 },
+        { name: "gemma4:latest", size: 9_608_350_718 },
+        { name: "llama3.2:latest", size: 2_019_393_189 },
+      ],
+      show: {
+        "qwen3:4b-instruct": 262_144,
+        "gemma4:latest": 131_072,
+        "llama3.2:latest": 131_072,
       },
-      runtime,
+      capabilities: {
+        "qwen3:4b-instruct": ["completion", "tools", "thinking"],
+        "gemma4:latest": ["completion", "tools", "thinking"],
+        "llama3.2:latest": ["completion", "tools"],
+      },
     });
+    const result = await configure();
 
-    const pullRequest = fetchMock.mock.calls[1]?.[1];
-    expect(JSON.parse(requestBodyText(pullRequest?.body))).toEqual({ name: "llama3.2:latest" });
-    expect(result.agents?.defaults?.model).toEqual(
-      expect.objectContaining({ primary: "ollama/llama3.2:latest" }),
+    expect(fetchMock.mock.calls.map((call) => requestUrl(call[0]))).not.toContain(
+      "http://127.0.0.1:11434/api/pull",
     );
+    expect(result.agents?.defaults?.model).toEqual({ primary: "ollama/llama3.2:latest" });
   });
 
-  it("accepts cloud models in non-interactive mode without pulling", async () => {
-    const fetchMock = createOllamaFetchMock({ tags: [] });
-    vi.stubGlobal("fetch", fetchMock);
-    const runtime = createRuntime();
-
-    const result = await configureOllamaNonInteractive({
-      nextConfig: {},
-      opts: {
-        customBaseUrl: "http://127.0.0.1:11434",
-        customModelId: "kimi-k2.5:cloud",
-      },
-      runtime,
+  it("preserves the capabilities of an explicitly selected model beyond the discovery limit", async () => {
+    const modelId = "gemma4:e2b";
+    const { configure } = startNonInteractive({
+      fallbackCapabilities: true,
+      tags: [...Array.from({ length: 200 }, (_, index) => `other-${index}`), modelId],
+      show: { [modelId]: 131_072 },
+      capabilities: { [modelId]: ["completion", "tools", "vision", "thinking"] },
     });
+    const result = await configure({ customModelId: modelId });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(result.models?.providers?.ollama?.models?.map((model) => model.id)).toContain(
-      "kimi-k2.5:cloud",
-    );
-    expect(result.agents?.defaults?.model).toEqual(
-      expect.objectContaining({ primary: "ollama/kimi-k2.5:cloud" }),
-    );
-  });
-
-  it("exits when Ollama is unreachable", async () => {
-    const fetchMock = createOllamaFetchMock({
-      tagsError: new Error("connect ECONNREFUSED"),
+    expect(result.agents?.defaults?.model).toEqual({ primary: `ollama/${modelId}` });
+    expect(
+      result.models?.providers?.ollama?.models?.find((model) => model.id === modelId),
+    ).toMatchObject({
+      id: modelId,
+      input: ["text", "image"],
+      reasoning: true,
+      contextWindow: 131_072,
+      contextTokens: 32_768,
+      compat: { supportsTools: true },
     });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const runtime = {
-      log: vi.fn(),
-      error: vi.fn(),
-      exit: vi.fn(),
-    } as unknown as RuntimeEnv;
-    const nextConfig = {};
-
-    const result = await configureOllamaNonInteractive({
-      nextConfig,
-      opts: {
-        customBaseUrl: "http://127.0.0.1:11435",
-        customModelId: "llama3.2:latest",
-      },
-      runtime,
-    });
-
-    expect(runtime.error).toHaveBeenCalledWith(
-      expect.stringContaining("Ollama could not be reached at http://127.0.0.1:11435."),
-    );
-    expect(runtime.exit).toHaveBeenCalledWith(1);
-    expect(result).toBe(nextConfig);
   });
 });

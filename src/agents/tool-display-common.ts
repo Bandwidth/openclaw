@@ -1,8 +1,28 @@
-import { resolveExecDetail } from "./tool-display-exec.js";
+import {
+  asPositiveFiniteNumber,
+  resolveOptionalIntegerOption,
+} from "@openclaw/normalization-core/number-coercion";
+import { asOptionalObjectRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
+import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { isAgentPlanProgressToolName } from "../session-cards/progress-card-input.js";
+import { dedupeByKey } from "../shared/dedupe-by-key.js";
+import { resolveExecDetail, type ToolDetailMode } from "./tool-display-exec.js";
+export { defaultTitle, normalizeToolDisplayName } from "./tool-display-name.js";
 
-export type ToolDisplayActionSpec = {
+type ToolDisplayProgressSpec = {
+  label: string;
+  detailKeys: string[];
+  referenceKey?: string;
+};
+
+type ToolDisplayActionSpec = {
   label?: string;
   detailKeys?: string[];
+  progress?: ToolDisplayProgressSpec;
 };
 
 export type ToolDisplaySpec = {
@@ -10,93 +30,25 @@ export type ToolDisplaySpec = {
   label?: string;
   detailKeys?: string[];
   actions?: Record<string, ToolDisplayActionSpec>;
+  /** Concise operation context; diagnostic detail keys stay available separately. */
+  progress?: ToolDisplayProgressSpec;
 };
 
-export type CoerceDisplayValueOptions = {
-  includeFalse?: boolean;
-  includeZero?: boolean;
-  includeNonFinite?: boolean;
-  maxStringChars?: number;
-  maxArrayEntries?: number;
+type CoerceDisplayValueOptions = {
+  includeFalsy?: boolean;
 };
 
-type ArgsRecord = Record<string, unknown>;
+/** Beyond this nesting depth, a value does not contribute to the compact display preview. */
+const TOOL_DISPLAY_ARRAY_DEPTH_LIMIT = 64;
 
-function asRecord(args: unknown): ArgsRecord | undefined {
-  return args && typeof args === "object" ? (args as ArgsRecord) : undefined;
-}
-
-export function normalizeToolName(name?: string): string {
-  return (name ?? "tool").trim();
-}
-
-export function defaultTitle(name: string): string {
-  const cleaned = name.replace(/_/g, " ").trim();
-  if (!cleaned) {
-    return "Tool";
-  }
-  return cleaned
-    .split(/\s+/)
-    .map((part) =>
-      part.length <= 2 && part.toUpperCase() === part
-        ? part
-        : `${part.at(0)?.toUpperCase() ?? ""}${part.slice(1)}`,
-    )
-    .join(" ");
-}
-
-export function normalizeVerb(value?: string): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed.replace(/_/g, " ");
-}
-
-export function resolveActionArg(args: unknown): string | undefined {
-  if (!args || typeof args !== "object") {
-    return undefined;
-  }
-  const actionRaw = (args as Record<string, unknown>).action;
-  if (typeof actionRaw !== "string") {
-    return undefined;
-  }
-  const action = actionRaw.trim();
-  return action || undefined;
-}
-
-export function resolveToolVerbAndDetailForArgs(params: {
-  toolKey: string;
-  args?: unknown;
-  meta?: string;
-  spec?: ToolDisplaySpec;
-  fallbackDetailKeys?: string[];
-  detailMode: "first" | "summary";
-  detailCoerce?: CoerceDisplayValueOptions;
-  detailMaxEntries?: number;
-  detailFormatKey?: (raw: string) => string;
-}): { verb?: string; detail?: string } {
-  return resolveToolVerbAndDetail({
-    toolKey: params.toolKey,
-    args: params.args,
-    meta: params.meta,
-    action: resolveActionArg(params.args),
-    spec: params.spec,
-    fallbackDetailKeys: params.fallbackDetailKeys,
-    detailMode: params.detailMode,
-    detailCoerce: params.detailCoerce,
-    detailMaxEntries: params.detailMaxEntries,
-    detailFormatKey: params.detailFormatKey,
-  });
-}
-
-export function coerceDisplayValue(
+function coerceDisplayValue(
   value: unknown,
   opts: CoerceDisplayValueOptions = {},
+  depth = 0,
 ): string | undefined {
-  const maxStringChars = opts.maxStringChars ?? 160;
-  const maxArrayEntries = opts.maxArrayEntries ?? 3;
-
+  if (depth > TOOL_DISPLAY_ARRAY_DEPTH_LIMIT) {
+    return undefined;
+  }
   if (value === null || value === undefined) {
     return undefined;
   }
@@ -105,47 +57,49 @@ export function coerceDisplayValue(
     if (!trimmed) {
       return undefined;
     }
-    const firstLine = trimmed.split(/\r?\n/)[0]?.trim() ?? "";
+    const firstLine = normalizeOptionalString(trimmed.split(/\r?\n/, 1)[0]) ?? "";
     if (!firstLine) {
       return undefined;
     }
-    if (firstLine.length > maxStringChars) {
-      return `${firstLine.slice(0, Math.max(0, maxStringChars - 3))}…`;
+    if (firstLine.length > 160) {
+      return `${sliceUtf16Safe(firstLine, 0, 79)}…${sliceUtf16Safe(firstLine, -80)}`;
     }
     return firstLine;
   }
   if (typeof value === "boolean") {
-    if (!value && !opts.includeFalse) {
+    if (!value && !opts.includeFalsy) {
       return undefined;
     }
     return value ? "true" : "false";
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      return opts.includeNonFinite ? String(value) : undefined;
+      return undefined;
     }
-    if (value === 0 && !opts.includeZero) {
+    if (value === 0 && !opts.includeFalsy) {
       return undefined;
     }
     return String(value);
   }
   if (Array.isArray(value)) {
-    const values = value
-      .map((item) => coerceDisplayValue(item, opts))
-      .filter((item): item is string => Boolean(item));
-    if (values.length === 0) {
-      return undefined;
+    const values: string[] = [];
+    for (const item of value) {
+      const display = coerceDisplayValue(item, opts, depth + 1);
+      if (!display) {
+        continue;
+      }
+      // The fourth visible value determines the ellipsis; later items cannot affect the preview.
+      if (values.length === 3) {
+        return `${values.join(", ")}…`;
+      }
+      values.push(display);
     }
-    const preview = values.slice(0, maxArrayEntries).join(", ");
-    return values.length > maxArrayEntries ? `${preview}…` : preview;
+    return values.length > 0 ? values.join(", ") : undefined;
   }
   return undefined;
 }
 
-export function lookupValueByPath(args: unknown, path: string): unknown {
-  if (!args || typeof args !== "object") {
-    return undefined;
-  }
+function lookupValueByPath(args: unknown, path: string): unknown {
   let current: unknown = args;
   for (const segment of path.split(".")) {
     if (!segment) {
@@ -160,28 +114,20 @@ export function lookupValueByPath(args: unknown, path: string): unknown {
   return current;
 }
 
-export function formatDetailKey(raw: string, overrides: Record<string, string> = {}): string {
-  const segments = raw.split(".").filter(Boolean);
-  const last = segments.at(-1) ?? raw;
+export function formatDetailKey(raw: string, overrides: Record<string, string>): string {
+  const last = raw.split(".").findLast(Boolean) || raw;
   const override = overrides[last];
   if (override) {
     return override;
   }
-  const cleaned = last.replace(/_/g, " ").replace(/-/g, " ");
+  const cleaned = last.replace(/[_-]/g, " ");
   const spaced = cleaned.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
-  return spaced.trim().toLowerCase() || last.toLowerCase();
+  return normalizeLowercaseStringOrEmpty(spaced) || normalizeLowercaseStringOrEmpty(last);
 }
 
-export function resolvePathArg(args: unknown): string | undefined {
-  const record = asRecord(args);
-  if (!record) {
-    return undefined;
-  }
+function resolvePathArg(record: Record<string, unknown>): string | undefined {
   for (const candidate of [record.path, record.file_path, record.filePath]) {
-    if (typeof candidate !== "string") {
-      continue;
-    }
-    const trimmed = candidate.trim();
+    const trimmed = normalizeOptionalString(candidate);
     if (trimmed) {
       return trimmed;
     }
@@ -189,28 +135,14 @@ export function resolvePathArg(args: unknown): string | undefined {
   return undefined;
 }
 
-export function resolveReadDetail(args: unknown): string | undefined {
-  const record = asRecord(args);
-  if (!record) {
-    return undefined;
-  }
-
+function resolveReadDetail(record: Record<string, unknown>): string | undefined {
   const path = resolvePathArg(record);
   if (!path) {
     return undefined;
   }
 
-  const offsetRaw =
-    typeof record.offset === "number" && Number.isFinite(record.offset)
-      ? Math.floor(record.offset)
-      : undefined;
-  const limitRaw =
-    typeof record.limit === "number" && Number.isFinite(record.limit)
-      ? Math.floor(record.limit)
-      : undefined;
-
-  const offset = offsetRaw !== undefined ? Math.max(1, offsetRaw) : undefined;
-  const limit = limitRaw !== undefined ? Math.max(1, limitRaw) : undefined;
+  const offset = resolveOptionalIntegerOption(record.offset, { min: 1 });
+  const limit = resolveOptionalIntegerOption(record.limit, { min: 1 });
 
   if (offset !== undefined && limit !== undefined) {
     const unit = limit === 1 ? "line" : "lines";
@@ -226,14 +158,8 @@ export function resolveReadDetail(args: unknown): string | undefined {
   return `from ${path}`;
 }
 
-export function resolveWriteDetail(toolKey: string, args: unknown): string | undefined {
-  const record = asRecord(args);
-  if (!record) {
-    return undefined;
-  }
-
-  const path =
-    resolvePathArg(record) ?? (typeof record.url === "string" ? record.url.trim() : undefined);
+function resolveWriteDetail(toolKey: string, record: Record<string, unknown>): string | undefined {
+  const path = resolvePathArg(record) ?? normalizeOptionalString(record.url);
   if (!path) {
     return undefined;
   }
@@ -252,201 +178,164 @@ export function resolveWriteDetail(toolKey: string, args: unknown): string | und
           ? record.new_string
           : undefined;
 
-  if (content && content.length > 0) {
+  if (content) {
     return `${destinationPrefix} ${path} (${content.length} chars)`;
   }
 
   return `${destinationPrefix} ${path}`;
 }
 
-export function resolveWebSearchDetail(args: unknown): string | undefined {
-  const record = asRecord(args);
-  if (!record) {
-    return undefined;
-  }
-
-  const query = typeof record.query === "string" ? record.query.trim() : undefined;
+export function resolveWebSearchDetail(record: Record<string, unknown>): string | undefined {
+  const queries = collectWebSearchQueries(record);
   const count =
-    typeof record.count === "number" && Number.isFinite(record.count) && record.count > 0
-      ? Math.floor(record.count)
-      : undefined;
+    asPositiveFiniteNumber(record.count) ??
+    asPositiveFiniteNumber(record.max_results) ??
+    asPositiveFiniteNumber(record.num_results) ??
+    asPositiveFiniteNumber(record.limit) ??
+    asPositiveFiniteNumber(record.top_k);
 
-  if (!query) {
+  if (queries.length === 0) {
     return undefined;
   }
 
-  return count !== undefined ? `for "${query}" (top ${count})` : `for "${query}"`;
+  const displayedQueries = queries.slice(0, 3).map((query) => `"${query}"`);
+  const queryText =
+    queries.length > displayedQueries.length
+      ? `${displayedQueries.join(", ")}…`
+      : displayedQueries.join(", ");
+
+  return count !== undefined ? `for ${queryText} (top ${Math.floor(count)})` : `for ${queryText}`;
 }
 
-export function resolveWebFetchDetail(args: unknown): string | undefined {
-  const record = asRecord(args);
-  if (!record) {
-    return undefined;
+function collectWebSearchQueries(record: Record<string, unknown>): string[] {
+  const queries = new Set<string>();
+  const add = (value: unknown) => {
+    const normalized = normalizeOptionalString(value);
+    if (normalized) {
+      queries.add(normalized);
+    }
+  };
+
+  add(record.query);
+  add(record.q);
+  add(record.search);
+  add(record.input);
+  // Parallel's `web_search` provider uses the native Parallel Search shape
+  // (`objective` + `search_queries`). Surface those so CLI progress and
+  // Codex activity metadata render the query context instead of a bare
+  // `search`.
+  add(record.objective);
+
+  for (const key of ["search_query", "image_query", "queries", "search_queries"]) {
+    const value = record[key];
+    if (!Array.isArray(value)) {
+      continue;
+    }
+    for (const entry of value) {
+      if (typeof entry === "string") {
+        add(entry);
+        continue;
+      }
+      const entryRecord = asRecord(entry);
+      if (!entryRecord) {
+        continue;
+      }
+      add(entryRecord.query);
+      add(entryRecord.q);
+      add(entryRecord.search);
+    }
   }
 
-  const url = typeof record.url === "string" ? record.url.trim() : undefined;
+  return [...queries];
+}
+
+function resolveWebFetchDetail(record: Record<string, unknown>): string | undefined {
+  const url = normalizeOptionalString(record.url);
   if (!url) {
     return undefined;
   }
 
-  const mode = typeof record.extractMode === "string" ? record.extractMode.trim() : undefined;
-  const maxChars =
-    typeof record.maxChars === "number" && Number.isFinite(record.maxChars) && record.maxChars > 0
-      ? Math.floor(record.maxChars)
-      : undefined;
+  const mode = normalizeOptionalString(record.extractMode);
+  const maxChars = asPositiveFiniteNumber(record.maxChars);
 
   const suffix = [
-    mode ? `mode ${mode}` : undefined,
-    maxChars !== undefined ? `max ${maxChars} chars` : undefined,
+    mode ? `mode ${mode}` : "",
+    maxChars === undefined ? "" : `max ${Math.floor(maxChars)} chars`,
   ]
-    .filter((value): value is string => Boolean(value))
+    .filter(Boolean)
     .join(", ");
 
   return suffix ? `from ${url} (${suffix})` : `from ${url}`;
 }
 
-export { resolveExecDetail };
-
-export function resolveActionSpec(
-  spec: ToolDisplaySpec | undefined,
-  action: string | undefined,
-): ToolDisplayActionSpec | undefined {
-  if (!spec || !action) {
-    return undefined;
-  }
-  return spec.actions?.[action] ?? undefined;
-}
-
-export function resolveDetailFromKeys(
-  args: unknown,
-  keys: string[],
-  opts: {
-    mode: "first" | "summary";
-    coerce?: CoerceDisplayValueOptions;
-    maxEntries?: number;
-    formatKey?: (raw: string) => string;
-  },
-): string | undefined {
-  if (opts.mode === "first") {
-    for (const key of keys) {
-      const value = lookupValueByPath(args, key);
-      const display = coerceDisplayValue(value, opts.coerce);
-      if (display) {
-        return display;
-      }
-    }
-    return undefined;
-  }
-
-  const entries: Array<{ label: string; value: string }> = [];
-  for (const key of keys) {
-    const value = lookupValueByPath(args, key);
-    const display = coerceDisplayValue(value, opts.coerce);
-    if (!display) {
-      continue;
-    }
-    entries.push({ label: opts.formatKey ? opts.formatKey(key) : key, value: display });
-  }
-  if (entries.length === 0) {
-    return undefined;
-  }
-  if (entries.length === 1) {
-    return entries[0].value;
-  }
-
-  const seen = new Set<string>();
-  const unique: Array<{ label: string; value: string }> = [];
-  for (const entry of entries) {
-    const token = `${entry.label}:${entry.value}`;
-    if (seen.has(token)) {
-      continue;
-    }
-    seen.add(token);
-    unique.push(entry);
-  }
-  if (unique.length === 0) {
-    return undefined;
-  }
-
-  return unique
-    .slice(0, opts.maxEntries ?? 8)
-    .map((entry) => `${entry.label} ${entry.value}`)
-    .join(" · ");
-}
-
-export function resolveToolVerbAndDetail(params: {
+export function resolveToolDetailForArgs(params: {
   toolKey: string;
   args?: unknown;
   meta?: string;
-  action?: string;
   spec?: ToolDisplaySpec;
   fallbackDetailKeys?: string[];
   detailMode: "first" | "summary";
+  toolDetailMode?: ToolDetailMode;
   detailCoerce?: CoerceDisplayValueOptions;
-  detailMaxEntries?: number;
   detailFormatKey?: (raw: string) => string;
-}): { verb?: string; detail?: string } {
-  const actionSpec = resolveActionSpec(params.spec, params.action);
-  const fallbackVerb =
-    params.toolKey === "web_search"
-      ? "search"
-      : params.toolKey === "web_fetch"
-        ? "fetch"
-        : params.toolKey.replace(/_/g, " ").replace(/\./g, " ");
-  const verb = normalizeVerb(actionSpec?.label ?? params.action ?? fallbackVerb);
-
+}): string | undefined {
+  // Card arguments belong to the card renderer; generic summaries must not expose them.
+  if (isAgentPlanProgressToolName(params.toolKey)) {
+    return undefined;
+  }
+  const { toolKey, args, meta } = params;
+  const record = asRecord(args);
+  const action = normalizeOptionalString(record?.action);
+  const { spec, fallbackDetailKeys, detailMode, toolDetailMode, detailCoerce, detailFormatKey } =
+    params;
+  const actionSpec = spec && action ? spec.actions?.[action] : undefined;
   let detail: string | undefined;
-  if (params.toolKey === "exec") {
-    detail = resolveExecDetail(params.args);
+  if (toolKey === "exec" || toolKey === "bash" || toolKey === "shell") {
+    detail = resolveExecDetail(args, { detailMode: toolDetailMode });
   }
-  if (!detail && params.toolKey === "read") {
-    detail = resolveReadDetail(params.args);
-  }
-  if (
-    !detail &&
-    (params.toolKey === "write" || params.toolKey === "edit" || params.toolKey === "attach")
-  ) {
-    detail = resolveWriteDetail(params.toolKey, params.args);
-  }
-  if (!detail && params.toolKey === "web_search") {
-    detail = resolveWebSearchDetail(params.args);
-  }
-  if (!detail && params.toolKey === "web_fetch") {
-    detail = resolveWebFetchDetail(params.args);
+  if (record && !detail) {
+    if (toolKey === "read") {
+      detail = resolveReadDetail(record);
+    } else if (toolKey === "write" || toolKey === "edit" || toolKey === "attach") {
+      detail = resolveWriteDetail(toolKey, record);
+    } else if (toolKey === "web_search") {
+      detail = resolveWebSearchDetail(record);
+    } else if (toolKey === "web_fetch") {
+      detail = resolveWebFetchDetail(record);
+    }
   }
 
-  const detailKeys =
-    actionSpec?.detailKeys ?? params.spec?.detailKeys ?? params.fallbackDetailKeys ?? [];
+  const detailKeys = actionSpec?.detailKeys ?? spec?.detailKeys ?? fallbackDetailKeys ?? [];
   if (!detail && detailKeys.length > 0) {
-    detail = resolveDetailFromKeys(params.args, detailKeys, {
-      mode: params.detailMode,
-      coerce: params.detailCoerce,
-      maxEntries: params.detailMaxEntries,
-      formatKey: params.detailFormatKey,
-    });
+    const entries: Array<{ label: string; value: string }> = [];
+    for (const key of detailKeys) {
+      const value = lookupValueByPath(args, key);
+      const display = coerceDisplayValue(value, detailCoerce);
+      if (!display) {
+        continue;
+      }
+      if (detailMode === "first") {
+        detail = display;
+        break;
+      }
+      entries.push({ label: detailFormatKey ? detailFormatKey(key) : key, value: display });
+    }
+    if (entries.length === 1) {
+      detail = entries.at(0)?.value;
+    } else if (entries.length > 1) {
+      const unique = dedupeByKey(entries, (entry) => `${entry.label}:${entry.value}`);
+      const parts: string[] = [];
+      for (let index = 0; index < unique.length && index < 8; index += 1) {
+        const entry = unique[index];
+        if (entry) {
+          parts.push(`${entry.label} ${entry.value}`);
+        }
+      }
+      detail = parts.join(", ");
+    }
   }
-  if (!detail && params.meta) {
-    detail = params.meta;
+  if (!detail && meta) {
+    detail = meta;
   }
-  return { verb, detail };
-}
-
-export function formatToolDetailText(
-  detail: string | undefined,
-  opts: { prefixWithWith?: boolean } = {},
-): string | undefined {
-  if (!detail) {
-    return undefined;
-  }
-  const normalized = detail.includes(" · ")
-    ? detail
-        .split(" · ")
-        .map((part) => part.trim())
-        .filter((part) => part.length > 0)
-        .join(", ")
-    : detail;
-  if (!normalized) {
-    return undefined;
-  }
-  return opts.prefixWithWith ? `with ${normalized}` : normalized;
+  return detail;
 }

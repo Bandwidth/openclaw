@@ -1,34 +1,50 @@
-import type { ChannelSetupAdapter } from "openclaw/plugin-sdk/channel-setup";
-import { createSetupInputPresenceValidator } from "openclaw/plugin-sdk/setup-runtime";
-import { resolveMattermostAccount, type ResolvedMattermostAccount } from "./mattermost/accounts.js";
-import { normalizeMattermostBaseUrl } from "./mattermost/client.js";
+import { normalizeAccountId } from "openclaw/plugin-sdk/account-id";
+import {
+  defineChannelSetupContract,
+  type ChannelSetupAdapter,
+  type ChannelSetupInput,
+} from "openclaw/plugin-sdk/channel-setup";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
   applyAccountNameToChannelSection,
   applySetupAccountConfigPatch,
-  DEFAULT_ACCOUNT_ID,
-  migrateBaseNameToDefaultAccount,
-  normalizeAccountId,
-  type OpenClawConfig,
-} from "./runtime-api.js";
-import { hasConfiguredSecretInput } from "./secret-input.js";
+  prepareScopedSetupConfig,
+} from "openclaw/plugin-sdk/setup";
+import { createSetupInputPresenceValidator } from "openclaw/plugin-sdk/setup-runtime";
+import { normalizeMattermostBaseUrl } from "./mattermost/client.js";
 
 const channel = "mattermost" as const;
 
-export function isMattermostConfigured(account: ResolvedMattermostAccount): boolean {
-  const tokenConfigured =
-    Boolean(account.botToken?.trim()) || hasConfiguredSecretInput(account.config.botToken);
-  return tokenConfigured && Boolean(account.baseUrl);
-}
+type MattermostSetupInput = ChannelSetupInput & {
+  botToken?: string;
+  httpUrl?: string;
+};
 
-export function resolveMattermostAccountWithSecrets(cfg: OpenClawConfig, accountId: string) {
-  return resolveMattermostAccount({
-    cfg,
-    accountId,
-    allowUnresolvedSecretRef: true,
+export function applyMattermostSetupConfigPatch(params: {
+  cfg: OpenClawConfig;
+  accountId: string;
+  name?: string;
+  patch: Record<string, unknown>;
+}): OpenClawConfig {
+  return applySetupAccountConfigPatch({
+    cfg: prepareScopedSetupConfig({
+      cfg: params.cfg,
+      channelKey: channel,
+      accountId: params.accountId,
+      name: params.name,
+      migrateBaseName: true,
+    }),
+    channelKey: channel,
+    accountId: params.accountId,
+    patch: params.patch,
   });
 }
 
+const accountCredentialKeys = ["botToken", "baseUrl"];
+
 export const mattermostSetupAdapter: ChannelSetupAdapter = {
+  singleAccountKeysToMove: accountCredentialKeys,
+  namedAccountPromotionKeys: accountCredentialKeys,
   resolveAccountId: ({ accountId }) => normalizeAccountId(accountId),
   applyAccountName: ({ cfg, accountId, name }) =>
     applyAccountNameToChannelSection({
@@ -49,39 +65,28 @@ export const mattermostSetupAdapter: ChannelSetupAdapter = {
         message: "Mattermost requires --bot-token and --http-url (or --use-env).",
       },
     ],
-    validate: ({ accountId, input }) => {
-      const token = input.botToken ?? input.token;
-      const baseUrl = normalizeMattermostBaseUrl(input.httpUrl);
-      if (!input.useEnv && (!token || !baseUrl)) {
+    validate: ({ input }) => {
+      const setupInput = input as MattermostSetupInput;
+      const token = setupInput.botToken ?? setupInput.token;
+      const baseUrl = normalizeMattermostBaseUrl(setupInput.httpUrl);
+      if (!setupInput.useEnv && (!token || !baseUrl)) {
         return "Mattermost requires --bot-token and --http-url (or --use-env).";
       }
-      if (input.httpUrl && !baseUrl) {
+      if (setupInput.httpUrl && !baseUrl) {
         return "Mattermost --http-url must include a valid base URL.";
       }
       return null;
     },
   }),
   applyAccountConfig: ({ cfg, accountId, input }) => {
-    const token = input.botToken ?? input.token;
-    const baseUrl = normalizeMattermostBaseUrl(input.httpUrl);
-    const namedConfig = applyAccountNameToChannelSection({
+    const setupInput = input as MattermostSetupInput;
+    const token = setupInput.botToken ?? setupInput.token;
+    const baseUrl = normalizeMattermostBaseUrl(setupInput.httpUrl);
+    return applyMattermostSetupConfigPatch({
       cfg,
-      channelKey: channel,
       accountId,
-      name: input.name,
-    });
-    const next =
-      accountId !== DEFAULT_ACCOUNT_ID
-        ? migrateBaseNameToDefaultAccount({
-            cfg: namedConfig,
-            channelKey: channel,
-          })
-        : namedConfig;
-    return applySetupAccountConfigPatch({
-      cfg: next,
-      channelKey: channel,
-      accountId,
-      patch: input.useEnv
+      name: setupInput.name,
+      patch: setupInput.useEnv
         ? {}
         : {
             ...(token ? { botToken: token } : {}),
@@ -90,3 +95,28 @@ export const mattermostSetupAdapter: ChannelSetupAdapter = {
     });
   },
 };
+
+export const mattermostSetupContract = defineChannelSetupContract({
+  fields: {
+    token: {
+      kind: "string",
+      sensitive: true,
+      cli: { flags: "--token <token>", description: "Mattermost bot token" },
+    },
+    botToken: {
+      kind: "string",
+      sensitive: true,
+      cli: { flags: "--bot-token <token>", description: "Mattermost bot token" },
+    },
+    httpUrl: {
+      kind: "string",
+      cli: { flags: "--http-url <url>", description: "Mattermost server URL" },
+    },
+    useEnv: {
+      kind: "boolean",
+      cli: { flags: "--use-env", description: "Use Mattermost environment credentials" },
+      envVars: ["MATTERMOST_BOT_TOKEN", "MATTERMOST_URL"],
+    },
+  },
+  legacyAdapter: mattermostSetupAdapter,
+});

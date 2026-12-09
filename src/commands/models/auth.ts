@@ -1,121 +1,184 @@
-import {
-  cancel,
-  confirm as clackConfirm,
-  isCancel,
-  select as clackSelect,
-  text as clackText,
-} from "@clack/prompts";
-import {
-  resolveAgentDir,
-  resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
-} from "../../agents/agent-scope.js";
-import {
-  clearAuthProfileCooldown,
-  listProfilesForProvider,
-  loadAuthProfileStoreForRuntime,
-  upsertAuthProfile,
-} from "../../agents/auth-profiles.js";
+import { cancel } from "@clack/prompts";
+import { expectDefined } from "@openclaw/normalization-core";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+import { removeProviderAuthProfilesWithLock } from "../../agents/auth-profiles.js";
+import { upsertAuthProfileWithLockOrThrow } from "../../agents/auth-profiles/profiles.js";
+import { loadAuthProfileStoreWithoutExternalProfilesAsync } from "../../agents/auth-profiles/store-runtime.js";
 import type { AuthProfileCredential } from "../../agents/auth-profiles/types.js";
-import { normalizeProviderId } from "../../agents/model-selection.js";
-import { resolveDefaultAgentWorkspaceDir } from "../../agents/workspace.js";
+import { normalizeProviderId } from "../../agents/model-ref-shared.js";
+import { isCliProvider } from "../../agents/model-selection-cli.js";
 import { formatCliCommand } from "../../cli/command-format.js";
 import { parseDurationMs } from "../../cli/parse-duration.js";
-import type { OpenClawConfig } from "../../config/config.js";
 import { logConfigUpdated } from "../../config/logging.js";
+import { normalizeAgentModelRefForConfig } from "../../config/model-input.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import {
+  applyProviderAuthConfigPatchWithNormalization,
+  pickAuthMethod,
+  restorePriorAgentsDefaultsModelUnlessOptIn,
+  resolveProviderMatch,
+} from "../../plugins/provider-auth-choice-helpers.js";
+import {
+  createProviderAuthConfigPatch,
+  writeProviderAuthConfig,
+} from "../../plugins/provider-auth-config.js";
+import { readProviderAuthFailure } from "../../plugins/provider-auth-failure.js";
 import { applyAuthProfileConfig } from "../../plugins/provider-auth-helpers.js";
-import { resolvePluginProviders } from "../../plugins/providers.runtime.js";
+import { runProviderPluginAuthMethodUnpersisted } from "../../plugins/provider-auth-method.js";
+import { persistProviderAuthProfilesAfterLogin } from "../../plugins/provider-auth-persistence.js";
+import { sortProvidersForLogin } from "../../plugins/provider-login-options.js";
+import { applyPrimaryModel } from "../../plugins/provider-model-primary.js";
+import { resolvePluginProvidersCore } from "../../plugins/providers.runtime.js";
+import {
+  resolvePluginSetupProviderCore,
+  resolvePluginSetupRegistry,
+} from "../../plugins/setup-registry.js";
 import type {
   ProviderAuthMethod,
   ProviderAuthResult,
   ProviderPlugin,
 } from "../../plugins/types.js";
-import type { RuntimeEnv } from "../../runtime.js";
-import { stylePromptHint, stylePromptMessage } from "../../terminal/prompt-style.js";
-import { createClackPrompter } from "../../wizard/clack-prompter.js";
-import { isRemoteEnvironment } from "../oauth-env.js";
-import { createVpsAwareOAuthHandlers } from "../oauth-flow.js";
-import { openUrl } from "../onboard-helpers.js";
+import { ExitError, type RuntimeEnv } from "../../runtime.js";
 import {
-  applyDefaultModel,
-  mergeConfigPatch,
-  pickAuthMethod,
-  resolveProviderMatch,
-} from "../provider-auth-helpers.js";
-import { loadValidConfigOrThrow, updateConfig } from "./shared.js";
+  ProviderAuthConfigApplyError,
+  ProviderCredentialsSavedError,
+} from "../../shared/provider-auth-result.js";
+import { isRecord } from "../../utils.js";
+import { normalizeSecretInput } from "../../utils/normalize-secret-input.js";
+import { createClackPrompter } from "../../wizard/clack-prompter.js";
+import { validateAnthropicSetupToken } from "../auth-token.js";
+import {
+  confirm as clackConfirm,
+  password as clackPassword,
+  select as clackSelect,
+  text as clackText,
+} from "../configure.shared.js";
+import { repairModelSelectionRuntimePlugins } from "../runtime-plugin-install.js";
+import { saveModelProviderApiKey } from "./auth-api-key.js";
+import { tryImportProviderCredential } from "./auth-credential-import.js";
+import { formatProviderAuthFailureForCli } from "./auth-login-gateway.js";
+import type {
+  ModelsAuthLoginFlowOptions,
+  ModelsAuthLoginFlowResult,
+  ModelsAuthLoginOptions,
+} from "./auth-login.types.js";
+import {
+  looksLikeOpenAIApiKey,
+  normalizeManualAuthProvider,
+  readPipedStdin,
+  resolveDefaultTokenProfileId,
+  resolveManualTokenExpiryMs,
+} from "./auth-manual-input.js";
+import {
+  allowLoginProviderModels,
+  allowProviderModelsInConfig,
+  applyProviderLoginDefaultModel,
+  withoutProviderModelPolicy,
+} from "./auth-model-policy.js";
+import { promotePersistedAuthProfile } from "./auth-profile-promotion.js";
+import {
+  refreshProviderAuthAfterLogin,
+  refreshRunningGatewayAuthState,
+  refreshSavedAuthAfterSettingsFailure,
+  type ModelAuthRefreshOutcome,
+} from "./auth-refresh.js";
+import {
+  resolveReloginProfileIdentity,
+  snapshotReloginAuthProfiles,
+} from "./auth-relogin-identity.js";
+import { isSharedGatewayForCliLogin, showModelsAuthScopeNote } from "./auth-scope-note.js";
+import {
+  loadValidConfigSnapshotOrThrow,
+  resolveModelsTargetAgent,
+  updateConfig,
+} from "./shared.js";
 
-function guardCancel<T>(value: T | symbol): T {
-  if (typeof value === "symbol" || isCancel(value)) {
+export type { ModelsAuthLoginFlowOptions, ModelsAuthLoginFlowResult } from "./auth-login.types.js";
+
+function guardCancel<T>(value: T | typeof import("@clack/prompts").CANCEL_SYMBOL): T {
+  if (typeof value === "symbol") {
     cancel("Cancelled.");
-    process.exit(0);
+    throw new ExitError(0);
   }
   return value;
 }
 
 const confirm = async (params: Parameters<typeof clackConfirm>[0]) =>
-  guardCancel(
-    await clackConfirm({
-      ...params,
-      message: stylePromptMessage(params.message),
-    }),
-  );
+  guardCancel(await clackConfirm(params));
 const text = async (params: Parameters<typeof clackText>[0]) =>
-  guardCancel(
-    await clackText({
-      ...params,
-      message: stylePromptMessage(params.message),
-    }),
-  );
+  guardCancel(await clackText(params));
+const password = async (params: Parameters<typeof clackPassword>[0]) =>
+  guardCancel(await clackPassword(params));
 const select = async <T>(params: Parameters<typeof clackSelect<T>>[0]) =>
-  guardCancel(
-    await clackSelect({
-      ...params,
-      message: stylePromptMessage(params.message),
-      options: params.options.map((opt) =>
-        opt.hint === undefined ? opt : { ...opt, hint: stylePromptHint(opt.hint) },
-      ),
-    }),
-  );
+  guardCancel(await clackSelect(params));
 
-function resolveDefaultTokenProfileId(provider: string): string {
-  return `${normalizeProviderId(provider)}:manual`;
-}
-
-type ResolvedModelsAuthContext = {
-  config: OpenClawConfig;
-  agentDir: string;
-  workspaceDir: string;
-  providers: ProviderPlugin[];
-};
-
-function listProvidersWithAuthMethods(providers: ProviderPlugin[]): ProviderPlugin[] {
-  return providers.filter((provider) => provider.auth.length > 0);
-}
-
-function listTokenAuthMethods(provider: ProviderPlugin): ProviderAuthMethod[] {
-  return provider.auth.filter((method) => method.kind === "token");
-}
+type ResolvedModelsAuthContext = Awaited<ReturnType<typeof resolveModelsAuthContext>>;
 
 function listProvidersWithTokenMethods(providers: ProviderPlugin[]): ProviderPlugin[] {
-  return providers.filter((provider) => listTokenAuthMethods(provider).length > 0);
+  return providers.filter((provider) => provider.auth.some((method) => method.kind === "token"));
 }
 
-async function resolveModelsAuthContext(): Promise<ResolvedModelsAuthContext> {
-  const config = await loadValidConfigOrThrow();
-  const defaultAgentId = resolveDefaultAgentId(config);
-  const agentDir = resolveAgentDir(config, defaultAgentId);
-  const workspaceDir =
-    resolveAgentWorkspaceDir(config, defaultAgentId) ?? resolveDefaultAgentWorkspaceDir();
-  const providers = resolvePluginProviders({
+async function resolveModelsAuthContext(params?: {
+  requestedProvider?: string;
+  rawAgentId?: string | null;
+  config?: OpenClawConfig;
+  ownerPluginId?: string;
+}) {
+  const configSnapshot = await loadValidConfigSnapshotOrThrow();
+  const config = params?.config ?? configSnapshot.runtimeConfig;
+  const { agentId, agentDir } = resolveModelsTargetAgent(config, params?.rawAgentId ?? undefined, {
+    kind: "mutation",
+  });
+  const workspaceDir = resolveAgentWorkspaceDir(config, agentId);
+  const requestedProvider = params?.requestedProvider?.trim();
+  const providerRef = requestedProvider
+    ? normalizeManualAuthProvider(requestedProvider)
+    : undefined;
+  // Auth setup also runs inside the Gateway; discovery must not replace its live registry.
+  const providers = resolvePluginProvidersCore({
     config,
     workspaceDir,
-    bundledProviderAllowlistCompat: true,
-    bundledProviderVitestCompat: true,
+    mode: "setup",
+    includeUntrustedWorkspacePlugins: false,
+    ...(params?.ownerPluginId ? { onlyPluginIds: [params.ownerPluginId] } : {}),
+    ...(providerRef ? { providerRefs: [providerRef] } : {}),
   });
-  return { config, agentDir, workspaceDir, providers };
+  const ownerPluginId = params?.ownerPluginId;
+  let authProviders: ProviderPlugin[];
+  if (!ownerPluginId && providerRef) {
+    const setupProvider = resolvePluginSetupProviderCore({
+      provider: providerRef,
+      config,
+      workspaceDir,
+    });
+    authProviders = setupProvider ? [setupProvider] : [...providers];
+  } else {
+    const setupProviders = resolvePluginSetupRegistry({
+      config,
+      workspaceDir,
+      ...(ownerPluginId ? { pluginIds: [ownerPluginId] } : {}),
+    }).providers.map((entry) => entry.provider);
+    const setupById = new Map(
+      setupProviders.map((provider) => [normalizeProviderId(provider.id), provider] as const),
+    );
+    const existing = new Set(providers.map((provider) => normalizeProviderId(provider.id)));
+    authProviders = [
+      ...providers.map((provider) => setupById.get(normalizeProviderId(provider.id)) ?? provider),
+      ...setupProviders.filter((provider) => !existing.has(normalizeProviderId(provider.id))),
+    ];
+  }
+  return {
+    config,
+    configSnapshot,
+    agentId,
+    agentDir,
+    workspaceDir,
+    providers: authProviders,
+  };
 }
 
-function resolveRequestedProviderOrThrow(
+export function resolveRequestedLoginProviderOrThrow(
   providers: ProviderPlugin[],
   rawProvider?: string,
 ): ProviderPlugin | null {
@@ -137,179 +200,222 @@ function resolveRequestedProviderOrThrow(
   );
 }
 
-function resolveTokenMethodOrThrow(
-  provider: ProviderPlugin,
-  rawMethod?: string,
-): ProviderAuthMethod | null {
-  const tokenMethods = listTokenAuthMethods(provider);
-  if (rawMethod?.trim()) {
-    const matched = pickAuthMethod(provider, rawMethod);
-    if (matched && matched.kind === "token") {
-      return matched;
-    }
-    const available = tokenMethods.map((method) => method.id).join(", ") || "(none)";
-    throw new Error(
-      `Unknown token auth method "${rawMethod}" for provider "${provider.id}". Available token methods: ${available}.`,
-    );
-  }
-  return null;
-}
-
-async function pickProviderAuthMethod(params: {
-  provider: ProviderPlugin;
-  requestedMethod?: string;
-  prompter: ReturnType<typeof createClackPrompter>;
-}) {
-  const requestedMethod = pickAuthMethod(params.provider, params.requestedMethod);
-  if (requestedMethod) {
-    return requestedMethod;
-  }
-  if (params.provider.auth.length === 1) {
-    return params.provider.auth[0] ?? null;
-  }
-  return await params.prompter
-    .select({
-      message: `Auth method for ${params.provider.label}`,
-      options: params.provider.auth.map((method) => ({
-        value: method.id,
-        label: method.label,
-        hint: method.hint,
-      })),
-    })
-    .then((id) => params.provider.auth.find((method) => method.id === String(id)) ?? null);
-}
-
-async function pickProviderTokenMethod(params: {
-  provider: ProviderPlugin;
-  requestedMethod?: string;
-  prompter: ReturnType<typeof createClackPrompter>;
-}) {
-  const explicitTokenMethod = resolveTokenMethodOrThrow(params.provider, params.requestedMethod);
-  if (explicitTokenMethod) {
-    return explicitTokenMethod;
-  }
-  const tokenMethods = listTokenAuthMethods(params.provider);
-  if (tokenMethods.length === 0) {
-    return null;
-  }
-  const setupTokenMethod = tokenMethods.find((method) => method.id === "setup-token");
-  if (setupTokenMethod) {
-    return setupTokenMethod;
-  }
-  if (tokenMethods.length === 1) {
-    return tokenMethods[0] ?? null;
-  }
-  return await params.prompter
-    .select({
-      message: `Token method for ${params.provider.label}`,
-      options: tokenMethods.map((method) => ({
-        value: method.id,
-        label: method.label,
-        hint: method.hint,
-      })),
-    })
-    .then((id) => tokenMethods.find((method) => method.id === String(id)) ?? null);
-}
-
-async function persistProviderAuthResult(params: {
-  result: ProviderAuthResult;
-  agentDir: string;
-  runtime: RuntimeEnv;
-  prompter: ReturnType<typeof createClackPrompter>;
-  setDefault?: boolean;
-}) {
-  for (const profile of params.result.profiles) {
-    upsertAuthProfile({
-      profileId: profile.profileId,
-      credential: profile.credential,
-      agentDir: params.agentDir,
-    });
-  }
-
-  await updateConfig((cfg) => {
-    let next = cfg;
-    if (params.result.configPatch) {
-      next = mergeConfigPatch(next, params.result.configPatch);
-    }
-    for (const profile of params.result.profiles) {
-      next = applyAuthProfileConfig(next, {
-        profileId: profile.profileId,
-        provider: profile.credential.provider,
-        mode: credentialMode(profile.credential),
-      });
-    }
-    if (params.setDefault && params.result.defaultModel) {
-      next = applyDefaultModel(next, params.result.defaultModel);
-    }
-    return next;
-  });
-
-  logConfigUpdated(params.runtime);
-  for (const profile of params.result.profiles) {
-    params.runtime.log(
-      `Auth profile: ${profile.profileId} (${profile.credential.provider}/${credentialMode(profile.credential)})`,
-    );
-  }
-  if (params.result.defaultModel) {
-    params.runtime.log(
-      params.setDefault
-        ? `Default model set to ${params.result.defaultModel}`
-        : `Default model available: ${params.result.defaultModel} (use --set-default to apply)`,
-    );
-  }
-  if (params.result.notes && params.result.notes.length > 0) {
-    await params.prompter.note(params.result.notes.join("\n"), "Provider notes");
-  }
-}
-
-async function runProviderAuthMethod(params: {
-  config: OpenClawConfig;
-  agentDir: string;
-  workspaceDir: string;
-  provider: ProviderPlugin;
-  method: ProviderAuthMethod;
-  runtime: RuntimeEnv;
-  prompter: ReturnType<typeof createClackPrompter>;
-  setDefault?: boolean;
-}) {
-  await clearStaleProfileLockouts(params.provider.id, params.agentDir);
-
-  const result = await params.method.run({
+async function runProviderAuthMethod(
+  params: Omit<ModelsAuthLoginFlowOptions, "provider" | "method" | "config"> &
+    Omit<ResolvedModelsAuthContext, "providers"> & {
+      provider: ProviderPlugin;
+      method: ProviderAuthMethod;
+      existingProfiles?: Readonly<Record<string, AuthProfileCredential>>;
+      allowMissingReusedProfile?: boolean;
+    },
+) {
+  params.signal?.throwIfAborted();
+  params.assertCurrent?.();
+  const store = await loadAuthProfileStoreWithoutExternalProfilesAsync(params.agentDir);
+  const existingProfiles = Object.entries(store.profiles)
+    .filter(
+      ([profileId, credential]) =>
+        credential.provider === params.provider.id &&
+        (!params.profileId || profileId === params.profileId),
+    )
+    .map(([profileId, credential]) => ({ profileId, credential }));
+  const result = await runProviderPluginAuthMethodUnpersisted({
+    method: params.method,
     config: params.config,
-    env: process.env,
+    existingProfiles,
+    credentialOnly: params.credentialOnly,
+    assertCurrent: params.assertCurrent,
+    env: params.env ?? process.env,
     agentDir: params.agentDir,
     workspaceDir: params.workspaceDir,
     prompter: params.prompter,
     runtime: params.runtime,
     allowSecretRefPrompt: false,
-    isRemote: isRemoteEnvironment(),
-    openUrl: async (url) => {
-      await openUrl(url);
-    },
-    oauth: {
-      createVpsAwareHandlers: (runtimeParams) => createVpsAwareOAuthHandlers(runtimeParams),
-    },
+    isRemote: params.isRemote,
+    signal: params.signal,
+    openUrl: params.openUrl,
+    nodes: params.nodes,
+    browserAuthorization: params.browserAuthorization,
   });
+  params.signal?.throwIfAborted();
+  const connectionResult: ProviderAuthResult = params.credentialOnly
+    ? {
+        profiles: result.profiles,
+        notes: result.notes,
+        ...(result.configPatch
+          ? {
+              configPatch: {
+                ...(result.configPatch.models?.providers
+                  ? { models: { providers: result.configPatch.models.providers } }
+                  : {}),
+                ...(result.configPatch.plugins ? { plugins: result.configPatch.plugins } : {}),
+              },
+            }
+          : {}),
+      }
+    : result;
+  const resolvedIdentity = resolveReloginProfileIdentity({
+    profiles: connectionResult.profiles,
+    requestedProfileId: params.profileId,
+    existingProfiles: params.existingProfiles,
+    method: params.method,
+    allowMissingReusedProfile: params.allowMissingReusedProfile,
+  });
+  const profiles = resolvedIdentity.profiles;
 
-  await persistProviderAuthResult({
-    result,
-    agentDir: params.agentDir,
-    runtime: params.runtime,
-    prompter: params.prompter,
-    setDefault: params.setDefault,
-  });
+  const login = {
+    ...params,
+    result: connectionResult,
+    profiles,
+    env: params.env ?? process.env,
+    validateCurrentCredential: resolvedIdentity.validateCurrentCredential,
+  };
+  let authRefresh: ModelAuthRefreshOutcome;
+  const defaultModel = login.result.defaultModel
+    ? normalizeAgentModelRefForConfig(login.result.defaultModel)
+    : undefined;
+  const persistedProfiles: ProviderAuthResult["profiles"] = [];
+  // Match source and runtime rows using the config owner's canonical model identities.
+  const loginConfig = applyProviderAuthConfigPatchWithNormalization(login.config, {});
+  const configPatch = login.result.configPatch
+    ? createProviderAuthConfigPatch(
+        loginConfig,
+        restorePriorAgentsDefaultsModelUnlessOptIn({
+          cfg: applyProviderAuthConfigPatchWithNormalization(
+            loginConfig,
+            profiles.length > 0
+              ? withoutProviderModelPolicy(login.result.configPatch, loginConfig)
+              : login.result.configPatch,
+            {
+              replaceDefaultModels: login.result.replaceDefaultModels,
+            },
+          ),
+          priorAgentsDefaultsModel: loginConfig.agents?.defaults?.model,
+          setDefault: login.setDefault,
+        }),
+      )
+    : undefined;
+  const shouldUpdateConfig =
+    (isRecord(configPatch) && Object.keys(configPatch).length > 0) ||
+    Boolean(login.setDefault && defaultModel);
+  if (profiles.length > 0 || shouldUpdateConfig) {
+    await login.beforePersistentEffect?.();
+  }
+
+  try {
+    for (const candidate of profiles) {
+      const persisted = await persistProviderAuthProfilesAfterLogin({
+        profiles: [candidate],
+        beforeWrite: login.assertCurrent,
+        validateCurrentCredential: login.validateCurrentCredential,
+        config: login.config,
+        env: login.env,
+        agentDir: login.agentDir,
+        ...(login.env?.OPENCLAW_STATE_DIR ? { stateDir: login.env.OPENCLAW_STATE_DIR } : {}),
+      });
+      const profile = expectDefined(persisted[0], "persisted auth profile");
+      persistedProfiles.push(profile);
+      login.assertCurrent?.();
+      await promotePersistedAuthProfile({
+        config: login.config,
+        agentDir: login.agentDir,
+        provider: profile.credential.provider,
+        profileId: profile.profileId,
+        assertCurrent: login.assertCurrent,
+      });
+    }
+
+    // Replay only the login's changes; the writer may have newer unrelated settings.
+    if (shouldUpdateConfig) {
+      const updated = await writeProviderAuthConfig({
+        config: login.config,
+        configSnapshot: login.configSnapshot,
+        configPatch,
+        credentialsSaved: persistedProfiles.length > 0,
+        beforeCommit: login.assertCurrent,
+        writeOptions: { assertCurrent: login.assertCurrent },
+        finalizeConfig: (replayed, cfg) => {
+          const priorAgentsDefaultsModel = cfg.agents?.defaults?.model;
+          const next = restorePriorAgentsDefaultsModelUnlessOptIn({
+            cfg: replayed,
+            priorAgentsDefaultsModel,
+            setDefault: login.setDefault,
+          });
+          if (login.setDefault && defaultModel) {
+            return profiles.length > 0
+              ? applyProviderLoginDefaultModel(next, defaultModel)
+              : applyPrimaryModel(next, defaultModel);
+          }
+          return next;
+        },
+      });
+      if (defaultModel) {
+        const warnings = await repairModelSelectionRuntimePlugins({
+          cfg: updated,
+          model: defaultModel,
+        });
+        for (const warning of warnings) {
+          login.runtime.error?.(warning);
+        }
+      }
+      logConfigUpdated(login.runtime);
+    }
+
+    authRefresh = await refreshProviderAuthAfterLogin(login);
+
+    for (const profile of persistedProfiles) {
+      login.runtime.log(
+        `Auth profile: ${profile.profileId} (${profile.credential.provider}/${profile.credential.type})`,
+      );
+    }
+    if (defaultModel) {
+      login.runtime.log(
+        login.setDefault
+          ? `Default model set to ${defaultModel}`
+          : `Default model available: ${defaultModel} (current default unchanged; run ${formatCliCommand(`openclaw models set ${defaultModel}`)} to apply)`,
+      );
+    }
+    if (login.result.notes && login.result.notes.length > 0) {
+      await login.prompter.note(login.result.notes.join("\n"), "Provider notes");
+    }
+  } catch (error) {
+    if (error instanceof ProviderAuthConfigApplyError) {
+      await refreshSavedAuthAfterSettingsFailure(login);
+    }
+    if (persistedProfiles.length > 0 && !(error instanceof ProviderCredentialsSavedError)) {
+      throw new ProviderCredentialsSavedError(
+        error instanceof Error
+          ? `Provider credentials were saved, but sign-in did not finish: ${error.message}`
+          : "Provider credentials were saved, but sign-in did not finish.",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  const modelAccess =
+    persistedProfiles.length > 0
+      ? await allowLoginProviderModels(params, params.agentId, params.provider.id)
+      : undefined;
+  // The provider's own result: a credential-only sign-in applies none of its recommendations,
+  // but `models.authLogin` still selects its recommended model for an agent without one.
+  return { result, profiles: persistedProfiles, authRefresh, modelAccess };
 }
 
 export async function modelsAuthSetupTokenCommand(
-  opts: { provider?: string; yes?: boolean },
+  opts: { provider?: string; yes?: boolean; agent?: string },
   runtime: RuntimeEnv,
 ) {
   if (!process.stdin.isTTY) {
-    throw new Error("setup-token requires an interactive TTY.");
+    throw new Error(
+      `setup-token requires an interactive TTY. In automation, use ${formatCliCommand("openclaw models auth paste-token --provider <provider>")} instead.`,
+    );
   }
 
-  const { config, agentDir, workspaceDir, providers } = await resolveModelsAuthContext();
-  const tokenProviders = listProvidersWithTokenMethods(providers);
+  const context = await resolveModelsAuthContext({
+    requestedProvider: opts.provider,
+    rawAgentId: opts.agent,
+  });
+  const tokenProviders = listProvidersWithTokenMethods(context.providers);
   if (tokenProviders.length === 0) {
     throw new Error(
       `No provider token-auth plugins found. Install one via \`${formatCliCommand("openclaw plugins install")}\`.`,
@@ -317,13 +423,7 @@ export async function modelsAuthSetupTokenCommand(
   }
 
   const provider =
-    resolveRequestedProviderOrThrow(tokenProviders, opts.provider ?? "anthropic") ??
-    tokenProviders.find((candidate) => normalizeProviderId(candidate.id) === "anthropic") ??
-    tokenProviders[0] ??
-    null;
-  if (!provider) {
-    throw new Error("No token-capable provider is available.");
-  }
+    resolveRequestedLoginProviderOrThrow(tokenProviders, opts.provider) ?? tokenProviders[0]!;
 
   if (!opts.yes) {
     const proceed = await confirm({
@@ -336,15 +436,13 @@ export async function modelsAuthSetupTokenCommand(
   }
 
   const prompter = createClackPrompter();
-  const method = await pickProviderTokenMethod({ provider, prompter });
+  const method = await pickAuthMethod({ provider, prompter, tokenOnly: true });
   if (!method) {
     throw new Error(`Provider "${provider.id}" does not expose a token auth method.`);
   }
 
   await runProviderAuthMethod({
-    config,
-    agentDir,
-    workspaceDir,
+    ...context,
     provider,
     method,
     runtime,
@@ -352,53 +450,106 @@ export async function modelsAuthSetupTokenCommand(
   });
 }
 
+type ManualAuthOptions = { provider?: string; profileId?: string; agent?: string };
+
 export async function modelsAuthPasteTokenCommand(
-  opts: {
-    provider?: string;
-    profileId?: string;
-    expiresIn?: string;
-  },
+  opts: ManualAuthOptions & { expiresIn?: string },
   runtime: RuntimeEnv,
 ) {
-  const { agentDir } = await resolveModelsAuthContext();
-  const rawProvider = opts.provider?.trim();
-  if (!rawProvider) {
-    throw new Error("Missing --provider.");
-  }
-  const provider = normalizeProviderId(rawProvider);
-  const profileId = opts.profileId?.trim() || resolveDefaultTokenProfileId(provider);
-
-  const tokenInput = await text({
-    message: `Paste token for ${provider}`,
-    validate: (value) => (value?.trim() ? undefined : "Required"),
-  });
-  const token = String(tokenInput ?? "").trim();
-
-  const expires =
-    opts.expiresIn?.trim() && opts.expiresIn.trim().length > 0
-      ? Date.now() + parseDurationMs(String(opts.expiresIn ?? "").trim(), { defaultUnit: "d" })
-      : undefined;
-
-  upsertAuthProfile({
-    profileId,
-    credential: {
-      type: "token",
-      provider,
-      token,
-      ...(expires ? { expires } : {}),
-    },
-    agentDir,
-  });
-
-  await updateConfig((cfg) => applyAuthProfileConfig(cfg, { profileId, provider, mode: "token" }));
-
-  logConfigUpdated(runtime);
-  runtime.log(`Auth profile: ${profileId} (${provider}/token)`);
+  await pasteManualAuthCredential(opts, runtime, "token");
 }
 
-export async function modelsAuthAddCommand(_opts: Record<string, never>, runtime: RuntimeEnv) {
-  const { config, agentDir, workspaceDir, providers } = await resolveModelsAuthContext();
-  const tokenProviders = listProvidersWithTokenMethods(providers);
+export async function modelsAuthPasteApiKeyCommand(opts: ManualAuthOptions, runtime: RuntimeEnv) {
+  await pasteManualAuthCredential(opts, runtime, "api_key");
+}
+
+async function pasteManualAuthCredential(
+  opts: ManualAuthOptions & { expiresIn?: string },
+  runtime: RuntimeEnv,
+  mode: "token" | "api_key",
+) {
+  const config = (await loadValidConfigSnapshotOrThrow()).runtimeConfig;
+  const { agentId, agentDir } = resolveModelsTargetAgent(config, opts.agent ?? undefined, {
+    kind: "mutation",
+  });
+  // `--provider` is a required option of both paste commands.
+  const provider = normalizeManualAuthProvider(opts.provider ?? "");
+  const tokenProfileId =
+    mode === "token"
+      ? normalizeOptionalString(opts.profileId) || resolveDefaultTokenProfileId(provider)
+      : undefined;
+  const input = normalizeSecretInput(
+    process.stdin.isTTY
+      ? await password({
+          message: `Paste ${mode === "token" ? "token" : "API key"} for ${provider}`,
+        })
+      : await readPipedStdin(),
+  );
+  // saveModelProviderApiKey validates API keys; tokens are checked here.
+  const invalid = !input.trim()
+    ? "Required"
+    : mode === "api_key"
+      ? undefined
+      : provider === "anthropic"
+        ? validateAnthropicSetupToken(input.replaceAll(/\s+/g, ""))
+        : provider === "openai" && looksLikeOpenAIApiKey(input)
+          ? `That looks like an OpenAI API key. Use ${formatCliCommand("openclaw models auth paste-api-key --provider openai")} for API-key auth.`
+          : undefined;
+  if (invalid) {
+    throw new Error(invalid);
+  }
+  let profileId = tokenProfileId;
+  let warning: string | undefined;
+  let modelAccess: string | undefined;
+  if (tokenProfileId !== undefined) {
+    const token =
+      provider === "anthropic"
+        ? input.replaceAll(/\s+/g, "").trim()
+        : (normalizeOptionalString(input) ?? "");
+    const expires = resolveManualTokenExpiryMs(opts.expiresIn);
+    await upsertAuthProfileWithLockOrThrow({
+      profileId: tokenProfileId,
+      credential: { type: "token", provider, token, ...(expires ? { expires } : {}) },
+      agentDir,
+    });
+    await updateConfig((cfg) => {
+      const next = applyAuthProfileConfig(cfg, {
+        profileId: tokenProfileId,
+        provider,
+        mode: "token",
+      });
+      modelAccess = allowProviderModelsInConfig(next, agentId, provider);
+      return next;
+    });
+  } else {
+    ({ profileId, warning, modelAccess } = await saveModelProviderApiKey({
+      config,
+      provider,
+      apiKey: input,
+      agentId,
+      agentDir,
+      profileId: normalizeOptionalString(opts.profileId),
+    }));
+  }
+  await refreshRunningGatewayAuthState(agentId, "login", runtime);
+  if (warning) {
+    runtime.error(warning);
+  }
+  logConfigUpdated(runtime);
+  runtime.log(`Auth profile: ${profileId} (${provider}/${mode})`);
+  if (modelAccess) {
+    runtime.log(modelAccess);
+  }
+  if (mode === "token" && provider === "anthropic") {
+    runtime.log("Anthropic setup-token auth is supported in OpenClaw.");
+    runtime.log("OpenClaw prefers Claude CLI reuse when it is available on the host.");
+    runtime.log("Anthropic staff told us this OpenClaw path is allowed again.");
+  }
+}
+
+export async function modelsAuthAddCommand(opts: { agent?: string }, runtime: RuntimeEnv) {
+  const context = await resolveModelsAuthContext({ rawAgentId: opts.agent });
+  const tokenProviders = listProvidersWithTokenMethods(context.providers);
 
   const provider = await select({
     message: "Token provider",
@@ -415,45 +566,37 @@ export async function modelsAuthAddCommand(_opts: Record<string, never>, runtime
   const providerId =
     provider === "custom"
       ? normalizeProviderId(
-          String(
-            await text({
-              message: "Provider id",
-              validate: (value) => (value?.trim() ? undefined : "Required"),
-            }),
-          ),
+          await text({
+            message: "Provider id",
+            validate: (value) => (value?.trim() ? undefined : "Required"),
+          }),
         )
       : provider;
 
   const providerPlugin =
-    provider === "custom" ? null : resolveRequestedProviderOrThrow(tokenProviders, providerId);
+    provider === "custom" ? null : resolveRequestedLoginProviderOrThrow(tokenProviders, providerId);
   if (providerPlugin) {
-    const tokenMethods = listTokenAuthMethods(providerPlugin);
-    const methodId =
-      tokenMethods.length > 0
-        ? await select({
-            message: "Token method",
-            options: [
-              ...tokenMethods.map((method) => ({
-                value: method.id,
-                label: method.label,
-                hint: method.hint,
-              })),
-              { value: "paste", label: "paste token" },
-            ],
-          })
-        : "paste";
+    const tokenMethods = providerPlugin.auth.filter((method) => method.kind === "token");
+    const methodId = await select({
+      message: "Token method",
+      options: [
+        ...tokenMethods.map((method) => ({
+          value: method.id,
+          label: method.label,
+          hint: method.hint,
+        })),
+        { value: "paste", label: "paste token" },
+      ],
+    });
     if (methodId !== "paste") {
       const prompter = createClackPrompter();
-      const method = tokenMethods.find((candidate) => candidate.id === methodId);
-      if (!method) {
-        throw new Error(`Unknown token auth method "${String(methodId)}".`);
-      }
       await runProviderAuthMethod({
-        config,
-        agentDir,
-        workspaceDir,
+        ...context,
         provider: providerPlugin,
-        method,
+        method: expectDefined(
+          tokenMethods.find((candidate) => candidate.id === methodId),
+          "token method offered by the select above",
+        ),
         runtime,
         prompter,
       });
@@ -462,12 +605,12 @@ export async function modelsAuthAddCommand(_opts: Record<string, never>, runtime
   }
 
   const profileIdDefault = resolveDefaultTokenProfileId(providerId);
-  const profileId = String(
+  const profileId = (
     await text({
       message: "Profile id",
       initialValue: profileIdDefault,
       validate: (value) => (value?.trim() ? undefined : "Required"),
-    }),
+    })
   ).trim();
 
   const wantsExpiry = await confirm({
@@ -475,116 +618,254 @@ export async function modelsAuthAddCommand(_opts: Record<string, never>, runtime
     initialValue: false,
   });
   const expiresIn = wantsExpiry
-    ? String(
+    ? (
         await text({
           message: "Expires in (duration)",
           initialValue: "365d",
           validate: (value) => {
             try {
-              parseDurationMs(String(value ?? ""), { defaultUnit: "d" });
+              parseDurationMs(value ?? "", { defaultUnit: "d" });
               return undefined;
             } catch {
               return "Invalid duration (e.g. 365d, 12h, 30m)";
             }
           },
-        }),
+        })
       ).trim()
     : undefined;
 
-  await modelsAuthPasteTokenCommand({ provider: providerId, profileId, expiresIn }, runtime);
+  await modelsAuthPasteTokenCommand(
+    { provider: providerId, profileId, expiresIn, agent: opts.agent },
+    runtime,
+  );
 }
 
-type LoginOptions = {
-  provider?: string;
-  method?: string;
-  setDefault?: boolean;
-  yes?: boolean;
-};
-
-/**
- * Clear stale cooldown/disabled state for all profiles matching a provider.
- * When a user explicitly runs `models auth login`, they intend to fix auth —
- * stale `auth_permanent` / `billing` lockouts should not persist across
- * a deliberate re-authentication attempt.
- */
-async function clearStaleProfileLockouts(provider: string, agentDir: string): Promise<void> {
-  try {
-    const store = loadAuthProfileStoreForRuntime(agentDir);
-    const profileIds = listProfilesForProvider(store, provider);
-    for (const profileId of profileIds) {
-      await clearAuthProfileCooldown({ store, profileId, agentDir });
-    }
-  } catch {
-    // Best-effort housekeeping — never block re-authentication.
-  }
+export async function runModelsAuthLoginFlowCore(
+  opts: ModelsAuthLoginFlowOptions,
+): Promise<ModelsAuthLoginFlowResult> {
+  return runModelsAuthLoginFlow(opts, () => true);
 }
 
-export function resolveRequestedLoginProviderOrThrow(
-  providers: ProviderPlugin[],
-  rawProvider?: string,
-): ProviderPlugin | null {
-  return resolveRequestedProviderOrThrow(providers, rawProvider);
+export async function runModelsAuthLoginFlowForGateway(
+  opts: ModelsAuthLoginFlowOptions,
+): Promise<ModelsAuthLoginFlowResult> {
+  return runModelsAuthLoginFlow(
+    opts,
+    (config) => opts.isRemote === false && isSharedGatewayForCliLogin(config),
+  );
 }
 
-function credentialMode(credential: AuthProfileCredential): "api_key" | "oauth" | "token" {
-  if (credential.type === "api_key") {
-    return "api_key";
+async function runModelsAuthLoginFlow(
+  opts: ModelsAuthLoginFlowOptions,
+  showScopeNote: (config: OpenClawConfig) => boolean | Promise<boolean>,
+): Promise<ModelsAuthLoginFlowResult> {
+  const requestedProviderId = opts.provider
+    ? normalizeManualAuthProvider(opts.provider)
+    : undefined;
+  let context = await resolveModelsAuthContext({
+    requestedProvider: requestedProviderId,
+    rawAgentId: opts.agent,
+    config: opts.config,
+    ownerPluginId: opts.ownerPluginId,
+  });
+  const prompter = opts.prompter;
+  let authProviders = context.providers.filter((provider) => provider.auth.length > 0);
+  let requestedProvider = requestedProviderId
+    ? resolveProviderMatch(authProviders, requestedProviderId)
+    : null;
+  const useProviderPicker =
+    !opts.ownerPluginId &&
+    requestedProviderId !== undefined &&
+    requestedProvider === null &&
+    isCliProvider(requestedProviderId, context.config);
+  if (useProviderPicker) {
+    context = await resolveModelsAuthContext({
+      rawAgentId: opts.agent,
+      config: context.config,
+    });
+    authProviders = context.providers.filter((provider) => provider.auth.length > 0);
   }
-  if (credential.type === "token") {
-    return "token";
-  }
-  return "oauth";
-}
-
-export async function modelsAuthLoginCommand(opts: LoginOptions, runtime: RuntimeEnv) {
-  if (!process.stdin.isTTY) {
-    throw new Error("models auth login requires an interactive TTY.");
-  }
-
-  const { config, agentDir, workspaceDir, providers } = await resolveModelsAuthContext();
-  const prompter = createClackPrompter();
-  const authProviders = listProvidersWithAuthMethods(providers);
   if (authProviders.length === 0) {
     throw new Error(
       `No provider plugins found. Install one via \`${formatCliCommand("openclaw plugins install")}\`.`,
     );
   }
-
-  const requestedProvider = resolveRequestedLoginProviderOrThrow(authProviders, opts.provider);
+  if (useProviderPicker) {
+    await prompter.note(
+      `Provider "${requestedProviderId}" uses its own CLI login. Select a provider with an OpenClaw auth flow.`,
+      "Provider auth",
+    );
+  } else if (requestedProviderId && !requestedProvider) {
+    requestedProvider = resolveRequestedLoginProviderOrThrow(authProviders, requestedProviderId);
+  }
+  if (await showScopeNote(context.config)) {
+    await showModelsAuthScopeNote(prompter, context.agentId);
+  }
   const selectedProvider =
     requestedProvider ??
     (await prompter
       .select({
         message: "Select a provider",
-        options: authProviders.map((provider) => ({
+        searchable: true,
+        options: sortProvidersForLogin(authProviders, context).map((provider) => ({
           value: provider.id,
           label: provider.label,
           hint: provider.docsPath ? `Docs: ${provider.docsPath}` : undefined,
         })),
       })
-      .then((id) => resolveProviderMatch(authProviders, String(id))));
+      .then((id) => resolveProviderMatch(authProviders, id)));
 
   if (!selectedProvider) {
-    throw new Error("Unknown provider. Use --provider <id> to pick a provider plugin.");
+    throw new Error(
+      `Unknown provider. Run ${formatCliCommand("openclaw models status")} or ${formatCliCommand("openclaw plugins list")} to see available provider plugins.`,
+    );
   }
-  const chosenMethod = await pickProviderAuthMethod({
-    provider: selectedProvider,
-    requestedMethod: opts.method,
-    prompter,
-  });
+
+  if (opts.ownerPluginId && selectedProvider.id !== opts.provider) {
+    throw new Error("The selected provider login is no longer available.");
+  }
+
+  const chosenMethod = opts.ownerPluginId
+    ? selectedProvider.auth.find((method) => method.id === opts.method)
+    : await pickAuthMethod({
+        provider: selectedProvider,
+        requestedMethod: opts.method,
+        prompter,
+        config: context.config,
+      });
 
   if (!chosenMethod) {
-    throw new Error("Unknown auth method. Use --method <id> to select one.");
+    throw new Error(
+      opts.ownerPluginId
+        ? "The selected provider login is no longer available."
+        : `Unknown auth method. Run ${formatCliCommand("openclaw models auth login --provider " + selectedProvider.id)} without --method to choose interactively.`,
+    );
   }
 
-  await runProviderAuthMethod({
-    config,
-    agentDir,
-    workspaceDir,
+  // Snapshot before --force removes cached credentials. Provider-owned identity
+  // matching may safely keep the old profile id for the same authenticated account.
+  const existingProfiles = await snapshotReloginAuthProfiles({
+    agentDir: context.agentDir,
+    method: chosenMethod,
+  });
+  const imported =
+    !opts.credentialOnly && !opts.force && !opts.profileId && !opts.setDefault
+      ? await tryImportProviderCredential({
+          method: chosenMethod,
+          providerId: selectedProvider.id,
+          config: context.config,
+          agentId: context.agentId,
+          runtime: opts.runtime,
+          signal: opts.signal,
+          beforePersistentEffect: opts.beforePersistentEffect,
+        })
+      : undefined;
+  if (imported && "unavailableReason" in imported) {
+    await prompter.note(imported.unavailableReason, "Existing CLI sign-in");
+  } else if (imported) {
+    await promotePersistedAuthProfile({
+      config: context.config,
+      agentDir: context.agentDir,
+      provider: imported.provider,
+      profileId: imported.profileId,
+      assertCurrent: opts.assertCurrent,
+    });
+    const authRefresh = await refreshProviderAuthAfterLogin({ ...opts, agentId: context.agentId });
+    if (imported.configUpdated) {
+      logConfigUpdated(opts.runtime);
+    }
+    opts.runtime.log(
+      `Auth profile: ${imported.profileId} (${imported.provider}/${imported.mode}, imported)`,
+    );
+    const modelAccess = await allowLoginProviderModels(
+      { ...opts, config: context.config },
+      context.agentId,
+      selectedProvider.id,
+    );
+    return {
+      providerId: selectedProvider.id,
+      methodId: chosenMethod.id,
+      authRefresh,
+      ...(modelAccess ? { modelAccess } : {}),
+      imported: true,
+      profiles: [
+        { profileId: imported.profileId, provider: imported.provider, mode: imported.mode },
+      ],
+    };
+  }
+
+  const forceLogin = Boolean(opts.force);
+  if (forceLogin) {
+    await opts.beforePersistentEffect?.();
+    try {
+      const clearedStore = await removeProviderAuthProfilesWithLock({
+        cfg: context.config,
+        provider: selectedProvider.id,
+        agentDir: context.agentDir,
+      });
+      if (!clearedStore) {
+        throw new Error(
+          "auth store is busy; close other OpenClaw commands using this state directory and retry",
+        );
+      }
+      opts.runtime.log(
+        `Removed cached auth profiles for provider "${selectedProvider.id}" (--force). Running fresh auth flow.`,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Could not clear cached profiles for "${selectedProvider.id}" before re-login: ${message}. Re-login was not started because --force must remove cached profiles first.`,
+        { cause: err },
+      );
+    }
+    await refreshRunningGatewayAuthState(context.agentId, "logout", opts.runtime);
+  }
+
+  const { result, profiles, authRefresh, modelAccess } = await runProviderAuthMethod({
+    ...opts,
+    ...context,
     provider: selectedProvider,
     method: chosenMethod,
-    runtime,
     prompter,
-    setDefault: opts.setDefault,
+    existingProfiles,
+    allowMissingReusedProfile: forceLogin,
   });
+  return {
+    providerId: selectedProvider.id,
+    methodId: chosenMethod.id,
+    authRefresh,
+    ...(result.defaultModel ? { defaultModel: result.defaultModel } : {}),
+    ...(modelAccess ? { modelAccess } : {}),
+    profiles: profiles.map((profile) => ({
+      profileId: profile.profileId,
+      provider: profile.credential.provider,
+      mode: profile.credential.type,
+    })),
+  };
 }
+
+export async function modelsAuthLoginCommand(opts: ModelsAuthLoginOptions, runtime: RuntimeEnv) {
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      `models auth login requires an interactive TTY. In automation, use ${formatCliCommand("openclaw models auth paste-token --provider <provider>")} when token auth is available.`,
+    );
+  }
+
+  const result = await runModelsAuthLoginFlow(
+    { ...opts, runtime, prompter: createClackPrompter(process.stdout, opts.signal) },
+    isSharedGatewayForCliLogin,
+  ).catch((error: unknown) => {
+    const failure = readProviderAuthFailure(error);
+    throw failure
+      ? new Error(formatProviderAuthFailureForCli(failure.reason, failure.message, opts.provider), {
+          cause: error,
+        })
+      : error;
+  });
+  if (opts.refreshAfterLogin && result.authRefresh !== "refreshed") {
+    throw new ProviderCredentialsSavedError(
+      "Sign-in was saved, but this session could not refresh its credentials. Restart the local TUI and retry your message.",
+    );
+  }
+}
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

@@ -1,499 +1,683 @@
-import path from "node:path";
-import { z } from "openclaw/plugin-sdk/zod";
+import { setImmediate } from "node:timers/promises";
+import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { loadRuntimeApiExportTypesViaJiti } from "../../../../../test/helpers/plugins/jiti-runtime-api.ts";
+import type { MatrixConfig, MatrixStreamingMode } from "../../types.js";
+import {
+  getMatrixMonitorIndexTestHarness,
+  type DirectRoomTrackerOptions,
+} from "./index.test-helpers.js";
 
-const hoisted = vi.hoisted(() => {
-  const callOrder: string[] = [];
-  const state = {
-    startClientError: null as Error | null,
-  };
-  const inboundDeduper = {
-    claimEvent: vi.fn(() => true),
-    commitEvent: vi.fn(async () => undefined),
-    releaseEvent: vi.fn(),
-    flush: vi.fn(async () => undefined),
-    stop: vi.fn(async () => undefined),
-  };
-  const client = {
-    id: "matrix-client",
-    hasPersistedSyncState: vi.fn(() => false),
-    stopSyncWithoutPersist: vi.fn(),
-    drainPendingDecryptions: vi.fn(async () => undefined),
-  };
-  const createMatrixRoomMessageHandler = vi.fn(() => vi.fn());
-  const resolveTextChunkLimit = vi.fn<
-    (cfg: unknown, channel: unknown, accountId?: unknown) => number
-  >(() => 4000);
-  const logger = {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  };
-  const stopThreadBindingManager = vi.fn();
-  const releaseSharedClientInstance = vi.fn(async () => true);
-  const setActiveMatrixClient = vi.fn();
-  const setMatrixRuntime = vi.fn();
-  return {
-    callOrder,
-    client,
-    createMatrixRoomMessageHandler,
-    inboundDeduper,
-    logger,
-    registeredOnRoomMessage: null as null | ((roomId: string, event: unknown) => Promise<void>),
-    releaseSharedClientInstance,
-    resolveTextChunkLimit,
-    setActiveMatrixClient,
-    setMatrixRuntime,
-    state,
-    stopThreadBindingManager,
-  };
+const hoisted = getMatrixMonitorIndexTestHarness();
+import { monitorMatrixProvider } from "./index.js";
+import type { MatrixRoomInfo } from "./room-info.js";
+
+const roomInfo = (overrides: Partial<MatrixRoomInfo> = {}): MatrixRoomInfo => ({
+  altAliases: [],
+  nameResolved: true,
+  aliasesResolved: true,
+  ...overrides,
 });
 
-vi.mock("../../runtime-api.js", () => {
-  const normalizeAccountId = (value: string | null | undefined) => value?.trim() || "default";
-  return {
-    DEFAULT_ACCOUNT_ID: "default",
-    GROUP_POLICY_BLOCKED_LABEL: {
-      room: "room",
-    },
-    MarkdownConfigSchema: z.any().optional(),
-    PAIRING_APPROVED_MESSAGE: "paired",
-    ToolPolicySchema: z.any().optional(),
-    buildChannelConfigSchema: (schema: unknown) => schema,
-    buildChannelKeyCandidates: () => [],
-    buildProbeChannelStatusSummary: (
-      snapshot: Record<string, unknown>,
-      extra?: Record<string, unknown>,
-    ) => ({
-      ...snapshot,
-      ...(extra ?? {}),
-    }),
-    buildSecretInputSchema: () => z.string(),
-    chunkTextForOutbound: vi.fn((text: string) => [text]),
-    collectStatusIssuesFromLastError: () => [],
-    createActionGate: () => () => true,
-    createReplyPrefixOptions: () => ({}),
-    createTypingCallbacks: () => ({}),
-    formatDocsLink: (input: string) => input,
-    formatZonedTimestamp: () => "2026-03-27T00:00:00.000Z",
-    getAgentScopedMediaLocalRoots: () => [],
-    getSessionBindingService: () => ({}),
-    hasConfiguredSecretInput: (value: unknown) => Boolean(value),
-    mergeAllowlist: ({ existing, additions }: { existing: string[]; additions: string[] }) => [
-      ...existing,
-      ...additions,
-    ],
-    normalizeAccountId,
-    normalizeOptionalAccountId: normalizeAccountId,
-    resolveThreadBindingIdleTimeoutMsForChannel: () => 24 * 60 * 60 * 1000,
-    resolveThreadBindingMaxAgeMsForChannel: () => 0,
-    resolveAllowlistProviderRuntimeGroupPolicy: () => ({
-      groupPolicy: "allowlist",
-      providerMissingFallbackApplied: false,
-    }),
-    resolveChannelEntryMatch: () => null,
-    resolveDefaultGroupPolicy: () => "allowlist",
-    resolveOutboundSendDep: () => null,
-    resolveThreadBindingFarewellText: () => null,
-    resolveAckReaction: () => null,
-    readJsonFileWithFallback: vi.fn(),
-    readNumberParam: vi.fn(),
-    readReactionParams: vi.fn(),
-    readStringArrayParam: vi.fn(),
-    readStringParam: vi.fn(),
-    summarizeMapping: vi.fn(),
-    warnMissingProviderGroupPolicyFallbackOnce: vi.fn(),
-  };
-});
-
-vi.mock("../../resolve-targets.js", () => ({
-  resolveMatrixTargets: vi.fn(async () => []),
-}));
-
-vi.mock("../../runtime.js", () => ({
-  getMatrixRuntime: () => ({
-    config: {
-      loadConfig: () => ({
-        channels: {
-          matrix: {},
-        },
-      }),
-      writeConfigFile: vi.fn(),
-    },
-    logging: {
-      getChildLogger: () => hoisted.logger,
-      shouldLogVerbose: () => false,
-    },
-    channel: {
-      mentions: {
-        buildMentionRegexes: () => [],
+function rejectOnAbort<T>(signal?: AbortSignal): Promise<T> {
+  return new Promise((_resolve, reject) => {
+    signal?.addEventListener(
+      "abort",
+      () => {
+        reject(Object.assign(new Error("Matrix startup aborted"), { name: "AbortError" }));
       },
-      text: {
-        resolveTextChunkLimit: (cfg: unknown, channel: unknown, accountId?: unknown) =>
-          hoisted.resolveTextChunkLimit(cfg, channel, accountId),
-      },
-    },
-    system: {
-      formatNativeDependencyHint: () => "",
-    },
-    media: {
-      loadWebMedia: vi.fn(),
-    },
-  }),
-  setMatrixRuntime: hoisted.setMatrixRuntime,
-}));
-
-vi.mock("../accounts.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../accounts.js")>();
-  return {
-    ...actual,
-    resolveConfiguredMatrixBotUserIds: vi.fn(() => new Set<string>()),
-    resolveMatrixAccount: () => ({
-      accountId: "default",
-      config: {
-        dm: {},
-      },
-    }),
-  };
-});
-
-vi.mock("../active-client.js", () => ({
-  setActiveMatrixClient: hoisted.setActiveMatrixClient,
-}));
-
-vi.mock("../client.js", () => ({
-  isBunRuntime: () => false,
-  resolveMatrixAuth: vi.fn(async () => ({
-    accountId: "default",
-    homeserver: "https://matrix.example.org",
-    userId: "@bot:example.org",
-    accessToken: "token",
-    initialSyncLimit: 20,
-    encryption: false,
-  })),
-  resolveMatrixAuthContext: vi.fn(() => ({
-    accountId: "default",
-  })),
-  resolveSharedMatrixClient: vi.fn(async (params: { startClient?: boolean }) => {
-    if (params.startClient === false) {
-      hoisted.callOrder.push("prepare-client");
-      return hoisted.client;
-    }
-    if (!hoisted.callOrder.includes("create-manager")) {
-      throw new Error("Matrix client started before thread bindings were registered");
-    }
-    if (hoisted.state.startClientError) {
-      throw hoisted.state.startClientError;
-    }
-    hoisted.callOrder.push("start-client");
-    return hoisted.client;
-  }),
-}));
-
-vi.mock("../client/shared.js", () => ({
-  releaseSharedClientInstance: hoisted.releaseSharedClientInstance,
-}));
-
-vi.mock("../config-update.js", () => ({
-  updateMatrixAccountConfig: vi.fn((cfg: unknown) => cfg),
-}));
-
-vi.mock("../device-health.js", () => ({
-  summarizeMatrixDeviceHealth: vi.fn(() => ({
-    staleOpenClawDevices: [],
-  })),
-}));
-
-vi.mock("../profile.js", () => ({
-  syncMatrixOwnProfile: vi.fn(async () => ({
-    displayNameUpdated: false,
-    avatarUpdated: false,
-    convertedAvatarFromHttp: false,
-    resolvedAvatarUrl: undefined,
-  })),
-}));
-
-vi.mock("../thread-bindings.js", () => ({
-  createMatrixThreadBindingManager: vi.fn(async () => {
-    hoisted.callOrder.push("create-manager");
-    return {
-      accountId: "default",
-      stop: hoisted.stopThreadBindingManager,
-    };
-  }),
-}));
-
-vi.mock("./allowlist.js", () => ({
-  normalizeMatrixUserId: (value: string) => value,
-}));
-
-vi.mock("./auto-join.js", () => ({
-  registerMatrixAutoJoin: vi.fn(),
-}));
-
-vi.mock("./direct.js", () => ({
-  createDirectRoomTracker: vi.fn(() => ({
-    isDirectMessage: vi.fn(async () => false),
-  })),
-}));
-
-vi.mock("./events.js", () => ({
-  registerMatrixMonitorEvents: vi.fn(
-    (params: { onRoomMessage: (roomId: string, event: unknown) => Promise<void> }) => {
-      hoisted.callOrder.push("register-events");
-      hoisted.registeredOnRoomMessage = params.onRoomMessage;
-    },
-  ),
-}));
-
-vi.mock("./handler.js", () => ({
-  createMatrixRoomMessageHandler: hoisted.createMatrixRoomMessageHandler,
-}));
-
-vi.mock("./inbound-dedupe.js", () => ({
-  createMatrixInboundEventDeduper: vi.fn(async () => hoisted.inboundDeduper),
-}));
-
-vi.mock("./legacy-crypto-restore.js", () => ({
-  maybeRestoreLegacyMatrixBackup: vi.fn(),
-}));
-
-vi.mock("./room-info.js", () => ({
-  createMatrixRoomInfoResolver: vi.fn(() => ({
-    getRoomInfo: vi.fn(async () => ({
-      altAliases: [],
-    })),
-    getMemberDisplayName: vi.fn(async () => "Bot"),
-  })),
-}));
-
-vi.mock("./startup-verification.js", () => ({
-  ensureMatrixStartupVerification: vi.fn(),
-}));
+      { once: true },
+    );
+  });
+}
 
 describe("monitorMatrixProvider", () => {
+  async function flushUntil(predicate: () => boolean, message: string): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+      if (predicate()) {
+        return;
+      }
+      await Promise.resolve();
+    }
+    throw new Error(message);
+  }
+
+  async function waitForCallOrderEntry(entry: string): Promise<void> {
+    await flushUntil(
+      () => hoisted.callOrder.includes(entry),
+      `expected call order to include ${entry}`,
+    );
+  }
+
+  async function startMonitorAndAbortAfterStartup(): Promise<void> {
+    const abortController = new AbortController();
+    const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
+    await waitForCallOrderEntry("start-client");
+    abortController.abort();
+    await monitorPromise;
+  }
+
+  const registeredRoomMessageHandler = () =>
+    expectDefined(hoisted.registeredOnRoomMessage, "room message handler");
+
+  function expectPersistRelease() {
+    expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "persist" }),
+    );
+  }
+
+  function mockCallArg(mock: { mock: { calls: unknown[][] } }, index = 0, argIndex = 0): unknown {
+    const call = mock.mock.calls.at(index);
+    if (!call) {
+      throw new Error(`expected mock call ${index}`);
+    }
+    return call[argIndex];
+  }
+
+  function directRoomTrackerOptions(): DirectRoomTrackerOptions {
+    const opts = mockCallArg(hoisted.createDirectRoomTracker, 0, 1);
+    if (!opts || typeof opts !== "object") {
+      throw new Error("expected direct room tracker options");
+    }
+    return opts as DirectRoomTrackerOptions;
+  }
+
+  function expectStatusCallFields(fields: Record<string, unknown>) {
+    expect(hoisted.setStatus).toHaveBeenCalledWith(expect.objectContaining(fields));
+  }
+
+  function expectLastStatusFields(fields: Record<string, unknown>) {
+    expect(hoisted.setStatus).toHaveBeenLastCalledWith(expect.objectContaining(fields));
+  }
+
   beforeEach(() => {
-    vi.resetModules();
     hoisted.callOrder.length = 0;
+    hoisted.state.leaseAbortController = new AbortController();
+    hoisted.state.monitorRetirement = null;
+    hoisted.state.monitorRetirementPromise = null;
     hoisted.state.startClientError = null;
-    hoisted.resolveTextChunkLimit.mockReset().mockReturnValue(4000);
-    hoisted.releaseSharedClientInstance.mockReset().mockResolvedValue(true);
+    hoisted.accountConfig.dm = {};
+    delete (hoisted.accountConfig as { streaming?: unknown }).streaming;
+    delete (hoisted.accountConfig as { rooms?: Record<string, unknown> }).rooms;
+    hoisted.acquireSharedMatrixClient
+      .mockReset()
+      .mockImplementation(hoisted.acquireSharedMatrixClientImpl);
+    hoisted.releaseSharedClientInstance.mockReset().mockImplementation(hoisted.finalReleaseImpl);
+    hoisted.registerMonitorRetirement.mockClear();
+    hoisted.resolveSharedMatrixClient
+      .mockReset()
+      .mockImplementation(hoisted.resolveSharedMatrixClientImpl);
+    hoisted.createDirectRoomTracker.mockReset().mockReturnValue({
+      isDirectMessage: vi.fn(async () => false),
+    });
+    hoisted.createThreadBindingManager.mockReset().mockImplementation(async () => {
+      hoisted.callOrder.push("create-manager");
+      return {
+        accountId: "default",
+        stop: hoisted.stopThreadBindingManager,
+      };
+    });
+    hoisted.getRoomInfo.mockReset().mockResolvedValue(roomInfo());
+    hoisted.getMemberDisplayName.mockReset().mockResolvedValue("Bot");
     hoisted.registeredOnRoomMessage = null;
-    hoisted.setActiveMatrixClient.mockReset();
-    hoisted.stopThreadBindingManager.mockReset();
-    hoisted.client.hasPersistedSyncState.mockReset().mockReturnValue(false);
-    hoisted.client.stopSyncWithoutPersist.mockReset();
-    hoisted.client.drainPendingDecryptions.mockReset().mockResolvedValue(undefined);
-    hoisted.inboundDeduper.claimEvent.mockReset().mockReturnValue(true);
-    hoisted.inboundDeduper.commitEvent.mockReset().mockResolvedValue(undefined);
-    hoisted.inboundDeduper.releaseEvent.mockReset();
-    hoisted.inboundDeduper.flush.mockReset().mockResolvedValue(undefined);
-    hoisted.inboundDeduper.stop.mockReset().mockResolvedValue(undefined);
+    hoisted.registeredHealthySyncGetter = undefined;
+    hoisted.stopThreadBindingManager.mockReset().mockResolvedValue(undefined);
+    hoisted.client.removeAllListeners();
+    hoisted.client.bindSyncIngress.mockClear();
+    hoisted.ingress.start.mockClear();
+    hoisted.ingress.stop.mockClear();
+    hoisted.createMatrixIngressMonitor.mockClear();
+    hoisted.backfillMatrixAuthDeviceIdAfterStartup.mockReset().mockResolvedValue(undefined);
+    hoisted.registerChannelRuntimeContext.mockReset();
+    hoisted.runMatrixStartupMaintenance.mockReset().mockResolvedValue(undefined);
     hoisted.createMatrixRoomMessageHandler.mockReset().mockReturnValue(vi.fn());
+    hoisted.disposeAutoJoin.mockClear();
+    hoisted.disposeMonitorEvents.mockClear();
+    hoisted.registerMatrixAutoJoin.mockClear();
+    hoisted.registerMatrixMonitorEvents.mockClear();
+    hoisted.setStatus.mockReset();
     Object.values(hoisted.logger).forEach((mock) => mock.mockReset());
   });
 
-  it("registers Matrix thread bindings before starting the client", async () => {
-    const { monitorMatrixProvider } = await import("./index.js");
+  it.each([
+    [{ mode: "quiet" }, "quiet", true],
+    [{ mode: "progress" }, "progress", false],
+    [{ mode: "progress", progress: { toolProgress: true } }, "progress", true],
+    [{ mode: "quiet", preview: { toolProgress: false } }, "quiet", false],
+  ] satisfies Array<[MatrixConfig["streaming"], MatrixStreamingMode, boolean]>)(
+    "resolves streaming=%j to mode=%s and toolProgress=%s",
+    async (streaming, expectedMode, expectedPreviewToolProgressEnabled) => {
+      (hoisted.accountConfig as { streaming?: unknown }).streaming = streaming;
+
+      await startMonitorAndAbortAfterStartup();
+
+      expect(mockCallArg(hoisted.createMatrixRoomMessageHandler)).toMatchObject({
+        streaming: expectedMode,
+        previewToolProgressEnabled: expectedPreviewToolProgressEnabled,
+      });
+    },
+  );
+
+  it("returns immediately when the abort signal is already canceled", async () => {
     const abortController = new AbortController();
     abortController.abort();
 
     await monitorMatrixProvider({ abortSignal: abortController.signal });
+
+    expect(hoisted.callOrder).toStrictEqual([]);
+    expect(hoisted.createMatrixRoomMessageHandler).not.toHaveBeenCalled();
+    expect(hoisted.acquireSharedMatrixClient).not.toHaveBeenCalled();
+  });
+
+  it("re-arms the healthy-sync milestone across reconnect transitions", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-10T16:21:00.000Z"));
+    const abortController = new AbortController();
+    try {
+      const monitorPromise = monitorMatrixProvider({
+        abortSignal: abortController.signal,
+        setStatus: hoisted.setStatus,
+      });
+
+      await waitForCallOrderEntry("start-client");
+
+      const getHealthySyncSinceMs = hoisted.registeredHealthySyncGetter;
+      if (!getHealthySyncSinceMs) {
+        throw new Error("expected healthy sync getter to be registered");
+      }
+
+      expect(getHealthySyncSinceMs()).toBeUndefined();
+
+      hoisted.client.emit("sync.state", "SYNCING", "RECONNECTING", undefined);
+      const firstHealthySyncSinceMs = Date.now();
+      expect(getHealthySyncSinceMs()).toBe(firstHealthySyncSinceMs);
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      hoisted.client.emit("sync.state", "CATCHUP", "SYNCING", undefined);
+      expect(getHealthySyncSinceMs()).toBe(firstHealthySyncSinceMs);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      hoisted.client.emit("sync.state", "PREPARED", "CATCHUP", undefined);
+      expect(getHealthySyncSinceMs()).toBe(firstHealthySyncSinceMs);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      hoisted.client.emit("sync.state", "RECONNECTING", "SYNCING", new Error("network flap"));
+      expect(getHealthySyncSinceMs()).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(7_000);
+      hoisted.client.emit("sync.state", "SYNCING", "RECONNECTING", undefined);
+      const rearmedHealthySyncSinceMs = Date.now();
+      expect(getHealthySyncSinceMs()).toBe(rearmedHealthySyncSinceMs);
+
+      abortController.abort();
+      await expect(monitorPromise).resolves.toBeUndefined();
+
+      hoisted.client.emit("sync.state", "RECONNECTING", "SYNCING", new Error("late noise"));
+      expect(getHealthySyncSinceMs()).toBe(rearmedHealthySyncSinceMs);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("propagates room-message handler failures to the ingress owner", async () => {
+    const abortController = new AbortController();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+
+    hoisted.createMatrixRoomMessageHandler.mockReturnValue(
+      vi.fn(async () => {
+        throw new Error("room handler exploded");
+      }),
+    );
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
+      await waitForCallOrderEntry("start-client");
+
+      const onRoomMessage = registeredRoomMessageHandler();
+
+      await expect(onRoomMessage("!room:example.org", { event_id: "$event" })).rejects.toThrow(
+        "room handler exploded",
+      );
+      await Promise.resolve();
+
+      expect(unhandled).toHaveLength(0);
+
+      abortController.abort();
+      await monitorPromise;
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("fails the channel task when Matrix sync emits an unexpected fatal error", async () => {
+    const abortController = new AbortController();
+    const monitorPromise = monitorMatrixProvider({
+      abortSignal: abortController.signal,
+      setStatus: hoisted.setStatus,
+    });
+
+    await waitForCallOrderEntry("start-client");
+
+    hoisted.client.emit("sync.unexpected_error", new Error("sync exploded"));
+
+    await expect(monitorPromise).rejects.toThrow("sync exploded");
+    expectPersistRelease();
+    expectStatusCallFields({
+      accountId: "default",
+      connected: false,
+      healthState: "error",
+      lastError: "sync exploded",
+    });
+  });
+
+  it("releases the prepared client when startup fails before later resources exist", async () => {
+    hoisted.client.bindSyncIngress.mockRejectedValueOnce(new Error("ingress failed"));
+
+    await expect(
+      monitorMatrixProvider({
+        setStatus: hoisted.setStatus,
+      }),
+    ).rejects.toThrow("ingress failed");
+
+    expectPersistRelease();
+    expectLastStatusFields({
+      accountId: "default",
+      connected: false,
+      healthState: "error",
+      lastError: "ingress failed",
+    });
+  });
+
+  it("aborts stalled startup promptly and releases the shared client without persist", async () => {
+    const abortController = new AbortController();
+    hoisted.resolveSharedMatrixClient.mockImplementation(async (abortSignal?: AbortSignal) => {
+      hoisted.callOrder.push("start-client");
+      return await rejectOnAbort<typeof hoisted.client>(abortSignal);
+    });
+
+    const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
+
+    await waitForCallOrderEntry("start-client");
+
+    abortController.abort();
+
+    await expect(monitorPromise).resolves.toBeUndefined();
+    expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "stop" }),
+    );
+  });
+
+  it("publishes ready only after startup maintenance completes", async () => {
+    const abortController = new AbortController();
+    let finishMaintenance: (() => void) | undefined;
+    hoisted.runMatrixStartupMaintenance.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishMaintenance = resolve;
+        }),
+    );
+    const isReady = () =>
+      hoisted.setStatus.mock.calls.some(
+        ([status]) => (status as Record<string, unknown>).lifecycle === "ready",
+      );
+
+    const monitorPromise = monitorMatrixProvider({
+      abortSignal: abortController.signal,
+      setStatus: hoisted.setStatus,
+    });
+    await flushUntil(
+      () => hoisted.runMatrixStartupMaintenance.mock.calls.length === 1,
+      "expected startup maintenance to run",
+    );
+
+    hoisted.client.emit("sync.state", "SYNCING", "PREPARED", undefined);
+    expectLastStatusFields({ connected: false, lifecycle: "starting" });
+    expect(isReady()).toBe(false);
+
+    finishMaintenance?.();
+    await flushUntil(isReady, "expected ready status after startup maintenance");
+    expectLastStatusFields({ connected: true, lifecycle: "ready", healthState: "healthy" });
+
+    abortController.abort();
+    await expect(monitorPromise).resolves.toBeUndefined();
+  });
+
+  it("aborts during startup maintenance and releases the shared client without persist", async () => {
+    const abortController = new AbortController();
+    const handler = vi.fn(async () => {});
+    hoisted.createMatrixRoomMessageHandler.mockReturnValue(handler);
+    hoisted.runMatrixStartupMaintenance.mockImplementation(
+      async (params: { abortSignal?: AbortSignal }) =>
+        await rejectOnAbort<void>(params.abortSignal),
+    );
+
+    const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
+
+    await flushUntil(
+      () => hoisted.runMatrixStartupMaintenance.mock.calls.length === 1,
+      "expected startup maintenance to run",
+    );
+
+    abortController.abort();
+
+    await expect(monitorPromise).resolves.toBeUndefined();
+    expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "stop" }),
+    );
+    await expect(
+      registeredRoomMessageHandler()("!room:example.org", { event_id: "$late" }),
+    ).rejects.toThrow("Matrix monitor is stopped");
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("disposes resources installed after forced retirement wins setup", async () => {
+    const stopLateManager = vi.fn();
+    const managerReady = createDeferred<{
+      accountId: string;
+      stop: typeof stopLateManager;
+    }>();
+    hoisted.createThreadBindingManager.mockImplementation(async () => {
+      hoisted.callOrder.push("create-manager");
+      return await managerReady.promise;
+    });
+
+    const monitorPromise = monitorMatrixProvider();
+    await waitForCallOrderEntry("create-manager");
+
+    await hoisted.runRegisteredMonitorRetirement();
+    expect(hoisted.disposeAutoJoin).toHaveBeenCalledTimes(1);
+    expect(hoisted.client.listenerCount("sync.state")).toBe(0);
+    expect(hoisted.registerMatrixMonitorEvents).not.toHaveBeenCalled();
+
+    managerReady.resolve({
+      accountId: "default",
+      stop: stopLateManager,
+    });
+    await expect(monitorPromise).resolves.toBeUndefined();
+
+    expect(stopLateManager).toHaveBeenCalledTimes(1);
+    expect(hoisted.resolveSharedMatrixClient).not.toHaveBeenCalled();
+    expect(hoisted.registerMatrixMonitorEvents).not.toHaveBeenCalled();
+    expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "stop" }),
+    );
+    expect(hoisted.disposeAutoJoin).toHaveBeenCalledTimes(1);
+    expect(hoisted.client.listenerCount("sync.state")).toBe(0);
+  });
+
+  it("registers Matrix thread bindings before starting the client", async () => {
+    await startMonitorAndAbortAfterStartup();
 
     expect(hoisted.callOrder).toEqual([
       "prepare-client",
       "create-manager",
       "register-events",
       "start-client",
+      "dispose-auto-join",
+      "dispose-monitor-events",
     ]);
     expect(hoisted.stopThreadBindingManager).toHaveBeenCalledTimes(1);
   });
 
-  it("resolves text chunk limit for the effective Matrix account", async () => {
-    const { monitorMatrixProvider } = await import("./index.js");
+  it("starts monitoring without waiting for backfill but joins it during retirement", async () => {
+    const backfill = createDeferred<undefined>();
+    hoisted.backfillMatrixAuthDeviceIdAfterStartup.mockImplementation(() => backfill.promise);
+
     const abortController = new AbortController();
+    const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
+
+    await waitForCallOrderEntry("start-client");
+    expect(hoisted.backfillMatrixAuthDeviceIdAfterStartup).toHaveBeenCalledTimes(1);
+    const backfillParams = mockCallArg(hoisted.backfillMatrixAuthDeviceIdAfterStartup) as {
+      abortSignal?: AbortSignal;
+    };
+    expect(backfillParams.abortSignal).not.toBe(abortController.signal);
+    expect(backfillParams.abortSignal?.aborted).toBe(false);
+
+    let retired = false;
+    void monitorPromise.then(() => {
+      retired = true;
+    });
     abortController.abort();
+    expect(backfillParams.abortSignal?.aborted).toBe(true);
+    await setImmediate();
+    expect(retired).toBe(false);
+    expect(hoisted.stopThreadBindingManager).not.toHaveBeenCalled();
+    backfill.resolve(undefined);
+    await expect(monitorPromise).resolves.toBeUndefined();
+  });
 
-    await monitorMatrixProvider({ abortSignal: abortController.signal });
-
-    expect(hoisted.resolveTextChunkLimit).toHaveBeenCalledWith(
-      expect.anything(),
-      "matrix",
-      "default",
+  it("terminates a fully started monitor when forced retirement aborts its lease", async () => {
+    const monitorPromise = monitorMatrixProvider();
+    await flushUntil(
+      () =>
+        hoisted.runMatrixStartupMaintenance.mock.calls.length === 1 &&
+        hoisted.registerChannelRuntimeContext.mock.calls.length === 1,
+      "expected monitor startup consumers to be registered",
     );
+
+    const startSignal = mockCallArg(hoisted.resolveSharedMatrixClient, 0, 0) as AbortSignal;
+    const backfillParams = mockCallArg(hoisted.backfillMatrixAuthDeviceIdAfterStartup) as {
+      abortSignal?: AbortSignal;
+    };
+    const runtimeContextParams = mockCallArg(hoisted.registerChannelRuntimeContext) as {
+      abortSignal?: AbortSignal;
+    };
+    const maintenanceParams = mockCallArg(hoisted.runMatrixStartupMaintenance) as {
+      abortSignal?: AbortSignal;
+    };
+    expect(backfillParams.abortSignal?.aborted).toBe(false);
+    expect(runtimeContextParams.abortSignal).toBe(startSignal);
+    expect(maintenanceParams.abortSignal).toBe(startSignal);
+    expect(startSignal.aborted).toBe(false);
+
+    hoisted.state.leaseAbortController.abort();
+    expect(backfillParams.abortSignal?.aborted).toBe(true);
+    await hoisted.runRegisteredMonitorRetirement();
+    await expect(monitorPromise).resolves.toBeUndefined();
+
+    expect(startSignal.aborted).toBe(true);
+    expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledTimes(1);
+    expect(hoisted.stopThreadBindingManager).toHaveBeenCalledTimes(1);
+    expect(hoisted.client.listenerCount("sync.state")).toBe(0);
   });
 
   it("cleans up thread bindings and shared clients when startup fails", async () => {
-    const { monitorMatrixProvider } = await import("./index.js");
     hoisted.state.startClientError = new Error("start failed");
 
     await expect(monitorMatrixProvider()).rejects.toThrow("start failed");
 
     expect(hoisted.stopThreadBindingManager).toHaveBeenCalledTimes(1);
     expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledTimes(1);
-    expect(hoisted.releaseSharedClientInstance).toHaveBeenCalledWith(hoisted.client, "persist");
-    expect(hoisted.setActiveMatrixClient).toHaveBeenNthCalledWith(1, hoisted.client, "default");
-    expect(hoisted.setActiveMatrixClient).toHaveBeenNthCalledWith(2, null, "default");
+    expectPersistRelease();
   });
 
-  it("disables cold-start backlog dropping only when sync state is cleanly persisted", async () => {
-    hoisted.client.hasPersistedSyncState.mockReturnValue(true);
-    const { monitorMatrixProvider } = await import("./index.js");
+  it("detaches listeners, closes admission, waits for handlers, then releases", async () => {
     const abortController = new AbortController();
-    abortController.abort();
-
-    await monitorMatrixProvider({ abortSignal: abortController.signal });
-
-    expect(hoisted.createMatrixRoomMessageHandler).toHaveBeenCalledWith(
-      expect.objectContaining({
-        dropPreStartupMessages: false,
-      }),
-    );
-  });
-
-  it("stops sync, drains decryptions, then waits for in-flight handlers before persisting", async () => {
-    const { monitorMatrixProvider } = await import("./index.js");
-    const abortController = new AbortController();
-    let resolveHandler: (() => void) | null = null;
+    const handlerDone = createDeferred<void>();
+    const managerDone = createDeferred<void>();
 
     hoisted.createMatrixRoomMessageHandler.mockReturnValue(
-      vi.fn(() => {
-        hoisted.callOrder.push("handler-start");
-        return new Promise<void>((resolve) => {
-          resolveHandler = () => {
-            hoisted.callOrder.push("handler-done");
-            resolve();
-          };
-        });
+      vi.fn(async (_roomId: string, event: unknown) => {
+        const eventId = (event as { event_id: string }).event_id;
+        hoisted.callOrder.push(`handler-start:${eventId}`);
+        await handlerDone.promise;
+        hoisted.callOrder.push(`handler-done:${eventId}`);
       }),
     );
-    hoisted.client.stopSyncWithoutPersist.mockImplementation(() => {
-      hoisted.callOrder.push("pause-client");
+    hoisted.stopThreadBindingManager.mockImplementation(async () => {
+      hoisted.callOrder.push("stop-manager");
+      await managerDone.promise;
+      hoisted.callOrder.push("manager-stopped");
     });
-    hoisted.client.drainPendingDecryptions.mockImplementation(async () => {
-      hoisted.callOrder.push("drain-decrypts");
+    hoisted.releaseSharedClientInstance.mockImplementation(async () => {
+      await hoisted.runRegisteredMonitorRetirement();
+      hoisted.callOrder.push("release-client");
     });
+
+    const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
+    await waitForCallOrderEntry("start-client");
+    const onRoomMessage = registeredRoomMessageHandler();
+
+    const roomMessagePromise = onRoomMessage("!room:example.org", { event_id: "$event" });
+    abortController.abort();
+    await waitForCallOrderEntry("dispose-monitor-events");
+    expect(hoisted.callOrder).not.toContain("stop-manager");
+    expect(hoisted.callOrder).not.toContain("release-client");
+
+    await expect(onRoomMessage("!room:example.org", { event_id: "$late" })).rejects.toThrow(
+      "Matrix monitor is stopped",
+    );
+    expect(hoisted.callOrder).not.toContain("handler-start:$late");
+
+    handlerDone.resolve();
+    await roomMessagePromise;
+    await waitForCallOrderEntry("stop-manager");
+    expect(hoisted.callOrder).not.toContain("release-client");
+
+    managerDone.resolve();
+    await monitorPromise;
+
+    expect(hoisted.callOrder.indexOf("dispose-auto-join")).toBeLessThan(
+      hoisted.callOrder.indexOf("handler-done:$event"),
+    );
+    expect(hoisted.callOrder.indexOf("dispose-monitor-events")).toBeLessThan(
+      hoisted.callOrder.indexOf("handler-done:$event"),
+    );
+    expect(hoisted.callOrder.indexOf("handler-done:$event")).toBeLessThan(
+      hoisted.callOrder.indexOf("stop-manager"),
+    );
+    expect(hoisted.callOrder.indexOf("stop-manager")).toBeLessThan(
+      hoisted.callOrder.indexOf("manager-stopped"),
+    );
+    expect(hoisted.callOrder.indexOf("manager-stopped")).toBeLessThan(
+      hoisted.callOrder.indexOf("release-client"),
+    );
+  });
+
+  it("cleans up local monitor work after a retained shared-client release", async () => {
+    const abortController = new AbortController();
+    const handlerDone = createDeferred<void>();
+    hoisted.createMatrixRoomMessageHandler.mockReturnValue(
+      vi.fn(async () => {
+        hoisted.callOrder.push("handler-start");
+        await handlerDone.promise;
+        hoisted.callOrder.push("handler-done");
+      }),
+    );
     hoisted.stopThreadBindingManager.mockImplementation(() => {
       hoisted.callOrder.push("stop-manager");
     });
     hoisted.releaseSharedClientInstance.mockImplementation(async () => {
-      hoisted.callOrder.push("release-client");
-      return true;
-    });
-    hoisted.inboundDeduper.stop.mockImplementation(async () => {
-      hoisted.callOrder.push("stop-deduper");
+      await hoisted.runRegisteredMonitorRetirement();
+      hoisted.callOrder.push("release-retained");
     });
 
     const monitorPromise = monitorMatrixProvider({ abortSignal: abortController.signal });
-    await vi.waitFor(() => {
-      expect(hoisted.callOrder).toContain("start-client");
-    });
-    const onRoomMessage = hoisted.registeredOnRoomMessage;
-    if (!onRoomMessage) {
-      throw new Error("expected room message handler to be registered");
-    }
+    await waitForCallOrderEntry("start-client");
+    const onRoomMessage = registeredRoomMessageHandler();
 
     const roomMessagePromise = onRoomMessage("!room:example.org", { event_id: "$event" });
+    await waitForCallOrderEntry("handler-start");
     abortController.abort();
-    await vi.waitFor(() => {
-      expect(hoisted.callOrder).toContain("pause-client");
-    });
-    expect(hoisted.callOrder).not.toContain("stop-deduper");
+    await waitForCallOrderEntry("dispose-monitor-events");
 
-    if (resolveHandler === null) {
-      throw new Error("expected in-flight handler to be pending");
-    }
-    (resolveHandler as () => void)();
+    expect(hoisted.callOrder).not.toContain("release-retained");
+
+    handlerDone.resolve();
     await roomMessagePromise;
     await monitorPromise;
 
-    expect(hoisted.callOrder.indexOf("pause-client")).toBeLessThan(
-      hoisted.callOrder.indexOf("drain-decrypts"),
-    );
-    expect(hoisted.callOrder.indexOf("drain-decrypts")).toBeLessThan(
-      hoisted.callOrder.indexOf("handler-done"),
-    );
     expect(hoisted.callOrder.indexOf("handler-done")).toBeLessThan(
       hoisted.callOrder.indexOf("stop-manager"),
     );
     expect(hoisted.callOrder.indexOf("stop-manager")).toBeLessThan(
-      hoisted.callOrder.indexOf("stop-deduper"),
-    );
-    expect(hoisted.callOrder.indexOf("stop-deduper")).toBeLessThan(
-      hoisted.callOrder.indexOf("release-client"),
+      hoisted.callOrder.indexOf("release-retained"),
     );
   });
-});
 
-describe("matrix plugin registration", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  it("wires exact room config as a direct-room classifier veto", async () => {
+    (hoisted.accountConfig as { rooms?: Record<string, unknown> }).rooms = {
+      "!room:example.org": { requireMention: true },
+      "*": { requireMention: false },
+    };
+
+    await startMonitorAndAbortAfterStartup();
+
+    const trackerOpts = directRoomTrackerOptions();
+    if (!trackerOpts?.isExplicitlyConfiguredRoom) {
+      throw new Error("explicit room config callback was not wired");
+    }
+
+    expect(await trackerOpts.isExplicitlyConfiguredRoom("!room:example.org")).toBe(true);
+    expect(await trackerOpts.isExplicitlyConfiguredRoom("!other:example.org")).toBe(false);
+    expect(hoisted.getRoomInfo).not.toHaveBeenCalled();
   });
 
-  it("loads the matrix runtime api through Jiti", () => {
-    const runtimeApiPath = path.join(process.cwd(), "extensions", "matrix", "runtime-api.ts");
-    expect(
-      loadRuntimeApiExportTypesViaJiti({
-        modulePath: runtimeApiPath,
-        exportNames: [
-          "requiresExplicitMatrixDefaultAccount",
-          "resolveMatrixDefaultOrOnlyAccountId",
-        ],
-        realPluginSdkSpecifiers: [],
-      }),
-    ).toEqual({
-      requiresExplicitMatrixDefaultAccount: "function",
-      resolveMatrixDefaultOrOnlyAccountId: "function",
-    });
-  }, 240_000);
-
-  it("loads the matrix src runtime api through Jiti without duplicate export errors", () => {
-    const runtimeApiPath = path.join(
-      process.cwd(),
-      "extensions",
-      "matrix",
-      "src",
-      "runtime-api.ts",
-    );
-    expect(
-      loadRuntimeApiExportTypesViaJiti({
-        modulePath: runtimeApiPath,
-        exportNames: [],
-        realPluginSdkSpecifiers: [
-          "openclaw/plugin-sdk/account-helpers",
-          "openclaw/plugin-sdk/allow-from",
-          "openclaw/plugin-sdk/channel-config-helpers",
-          "openclaw/plugin-sdk/channel-policy",
-          "openclaw/plugin-sdk/core",
-          "openclaw/plugin-sdk/directory-runtime",
-          "openclaw/plugin-sdk/extension-shared",
-          "openclaw/plugin-sdk/irc",
-          "openclaw/plugin-sdk/signal",
-          "openclaw/plugin-sdk/status-helpers",
-          "openclaw/plugin-sdk/text-runtime",
-        ],
-      }),
-    ).toEqual({});
-  }, 240_000);
-
-  it("registers the channel without bootstrapping crypto runtime", async () => {
-    const { default: matrixPlugin } = await import("../../../index.js");
-    const runtime = {} as never;
-    const registerChannel = vi.fn();
-    matrixPlugin.register({
-      runtime,
-      logger: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-        debug: vi.fn(),
+  it("wires alias room config as a direct-room classifier veto", async () => {
+    (hoisted.accountConfig as { rooms?: Record<string, unknown> }).rooms = {
+      "#ops:example.org": { requireMention: true },
+      "*": { requireMention: false },
+    };
+    const { resolveMatrixTargets } = await import("../../resolve-targets.js");
+    vi.mocked(resolveMatrixTargets).mockResolvedValueOnce([
+      {
+        input: "#ops:example.org",
+        resolved: true,
+        id: "!room:example.org",
       },
-      registerChannel,
-    } as never);
+    ]);
 
-    expect(hoisted.setMatrixRuntime).toHaveBeenCalledWith(runtime);
-    expect(registerChannel).toHaveBeenCalledWith({ plugin: expect.any(Object) });
+    await startMonitorAndAbortAfterStartup();
+
+    const trackerOpts = directRoomTrackerOptions();
+    if (!trackerOpts?.isExplicitlyConfiguredRoom) {
+      throw new Error("explicit room config callback was not wired");
+    }
+
+    hoisted.getRoomInfo.mockResolvedValueOnce(roomInfo({ canonicalAlias: "#ops:example.org" }));
+
+    expect(await trackerOpts.isExplicitlyConfiguredRoom("!room:example.org")).toBe(true);
+  });
+
+  it.each([
+    ["canPromoteRecentInvite", { nameResolved: false, aliasesResolved: false }, false, false],
+    ["canPromoteRecentInvite", {}, false, true],
+    ["canPromoteUnmappedStrictRoom", {}, true, false],
+    ["canPromoteUnmappedStrictRoom", { name: "Ops Room" }, false, false],
+    [
+      "shouldKeepLocallyPromotedDirectRoom",
+      { nameResolved: false, aliasesResolved: false },
+      undefined,
+      false,
+    ],
+  ] satisfies Array<
+    [
+      (
+        | "canPromoteRecentInvite"
+        | "canPromoteUnmappedStrictRoom"
+        | "shouldKeepLocallyPromotedDirectRoom"
+      ),
+      Partial<MatrixRoomInfo>,
+      boolean | undefined,
+      boolean,
+    ]
+  >)("wires %s through metadata %j to %s (wildcard=%s)", async (key, info, expected, wildcard) => {
+    if (key === "canPromoteUnmappedStrictRoom") {
+      hoisted.accountConfig.dm = { sessionScope: "per-room" };
+    }
+    if (wildcard) {
+      (hoisted.accountConfig as { rooms?: Record<string, unknown> }).rooms = {
+        "*": { enabled: false },
+      };
+    }
+    await startMonitorAndAbortAfterStartup();
+    const callback = expectDefined(directRoomTrackerOptions()[key], key);
+    hoisted.getRoomInfo.mockResolvedValueOnce(roomInfo(info));
+    await expect(callback("!room:example.org")).resolves.toBe(expected);
   });
 });

@@ -1,6 +1,9 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
+import { createPluginPackagingConfigIssues } from "../../commands/test-runtime-config-helpers.js";
+import type { ConfigFileSnapshot, OpenClawConfig } from "../../config/config.js";
 import {
-  defaultRuntime,
+  createGatewayServiceRunArgs as createServiceRunArgs,
+  lifecycleTestRuntime,
   resetLifecycleRuntimeLogs,
   resetLifecycleServiceMocks,
   service,
@@ -9,8 +12,37 @@ import {
 
 const readConfigFileSnapshotMock = vi.fn();
 const loadConfig = vi.fn(() => ({}));
+const invalidConfigRecoveryHint = [
+  'Run "openclaw doctor --fix" to repair, then retry.',
+  "If startup is still blocked, inspect the adjacent .bak backup before restoring it manually.",
+].join("\n");
+const pluginPackagingRecoveryHints = [
+  "This is a plugin packaging issue, not a local config problem.",
+  "Update or reinstall the plugin after the publisher ships compiled JavaScript, or disable/uninstall the plugin until then.",
+] as const;
+const pluginPackagingHintItems = pluginPackagingRecoveryHints.map((text) => ({
+  kind: "generic",
+  text,
+}));
+
+function expectLatestRuntimeJson(payload: Record<string, unknown>) {
+  expect(lifecycleTestRuntime.writeJson).toHaveBeenLastCalledWith({
+    ok: false,
+    hints: undefined,
+    hintItems: undefined,
+    warnings: undefined,
+    ...payload,
+  });
+}
+
+function expectWarning(result: string, warning: string) {
+  expect(lifecycleTestRuntime.writeJson).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ok: true, result, warnings: [expect.stringContaining(warning)] }),
+  );
+}
 
 vi.mock("../../config/config.js", () => ({
+  getRuntimeConfig: () => loadConfig(),
   loadConfig: () => loadConfig(),
   readConfigFileSnapshot: () => readConfigFileSnapshotMock(),
 }));
@@ -23,120 +55,135 @@ vi.mock("../../config/issue-format.js", () => ({
   ) => issues.map((i) => `${i.path}: ${i.message}`),
 }));
 
-vi.mock("../../runtime.js", () => ({
-  defaultRuntime,
+vi.mock("../../runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../runtime.js")>()),
+  defaultRuntime: lifecycleTestRuntime,
 }));
 
-function setConfigSnapshot(params: {
-  exists: boolean;
-  valid: boolean;
-  issues?: Array<{ path: string; message: string }>;
-}) {
+function setConfigSnapshot(
+  params: Partial<Pick<ConfigFileSnapshot, "valid" | "issues" | "warnings">> = {},
+  config: OpenClawConfig = {},
+) {
   readConfigFileSnapshotMock.mockResolvedValue({
-    exists: params.exists,
-    valid: params.valid,
-    config: {},
-    issues: params.issues ?? [],
+    exists: true,
+    valid: true,
+    config,
+    sourceConfig: config,
+    issues: [],
+    warnings: [],
+    legacyIssues: [],
+    ...params,
   });
 }
 
-function createServiceRunArgs() {
-  return {
-    serviceNoun: "Gateway",
-    service,
-    renderStartHints: () => [],
-    opts: { json: true },
-  };
+function setInvalidConfig(path: string) {
+  setConfigSnapshot({
+    valid: false,
+    issues: [{ path, message: "Unrecognized key" }],
+  });
 }
 
-describe("runServiceRestart config pre-flight (#35862)", () => {
-  let runServiceRestart: typeof import("./lifecycle-core.js").runServiceRestart;
+import {
+  runServiceRestart,
+  runServiceStart,
+  runServiceStop,
+  runServiceUninstall,
+} from "./lifecycle-core.js";
 
-  beforeAll(async () => {
-    ({ runServiceRestart } = await import("./lifecycle-core.js"));
-  });
-
-  beforeEach(() => {
-    resetLifecycleRuntimeLogs();
-    readConfigFileSnapshotMock.mockReset();
-    setConfigSnapshot({ exists: true, valid: true });
-    loadConfig.mockReset();
-    loadConfig.mockReturnValue({});
-    resetLifecycleServiceMocks();
-    stubEmptyGatewayEnv();
-  });
-
-  it("aborts restart when config is invalid", async () => {
-    setConfigSnapshot({
-      exists: true,
-      valid: false,
-      issues: [{ path: "agents.defaults.pdfModel", message: "Unrecognized key" }],
-    });
-
-    await expect(runServiceRestart(createServiceRunArgs())).rejects.toThrow("__exit__:1");
-
-    expect(service.restart).not.toHaveBeenCalled();
-  });
-
-  it("proceeds with restart when config is valid", async () => {
-    setConfigSnapshot({ exists: true, valid: true });
-
-    const result = await runServiceRestart(createServiceRunArgs());
-
-    expect(result).toBe(true);
-    expect(service.restart).toHaveBeenCalledTimes(1);
-  });
-
-  it("proceeds with restart when config file does not exist", async () => {
-    setConfigSnapshot({ exists: false, valid: true });
-
-    const result = await runServiceRestart(createServiceRunArgs());
-
-    expect(result).toBe(true);
-    expect(service.restart).toHaveBeenCalledTimes(1);
-  });
-
-  it("proceeds with restart when snapshot read throws", async () => {
-    readConfigFileSnapshotMock.mockRejectedValue(new Error("read failed"));
-
-    const result = await runServiceRestart(createServiceRunArgs());
-
-    expect(result).toBe(true);
-    expect(service.restart).toHaveBeenCalledTimes(1);
-  });
+beforeEach(() => {
+  resetLifecycleRuntimeLogs();
+  readConfigFileSnapshotMock.mockReset();
+  setConfigSnapshot();
+  loadConfig.mockReset();
+  loadConfig.mockReturnValue({});
+  resetLifecycleServiceMocks();
+  stubEmptyGatewayEnv();
 });
 
-describe("runServiceStart config pre-flight (#35862)", () => {
-  let runServiceStart: typeof import("./lifecycle-core.js").runServiceStart;
+it("restarts the recorded service and warns without repairing from invalid config (#35862)", async () => {
+  setInvalidConfig("agents.defaults.pdfModel");
+  const repairLoadedService = vi.fn();
+  const postRestartCheck = vi.fn();
 
-  beforeAll(async () => {
-    ({ runServiceStart } = await import("./lifecycle-core.js"));
+  await expect(
+    runServiceRestart({
+      ...createServiceRunArgs(() => ({ config: loadConfig(), command: null })),
+      repairLoadedService,
+      postRestartCheck,
+    }),
+  ).resolves.toBe(true);
+
+  expect(service.restart).toHaveBeenCalledWith(
+    expect.objectContaining({ preserveDefinition: true }),
+  );
+  expect(repairLoadedService).not.toHaveBeenCalled();
+  expect(loadConfig).not.toHaveBeenCalled();
+  expect(postRestartCheck).toHaveBeenCalledWith(
+    expect.objectContaining({
+      activationAccepted: true,
+      preserveDefinition: true,
+      warnings: [expect.stringContaining("agents.defaults.pdfModel: Unrecognized key")],
+    }),
+  );
+  expectWarning("restarted", "openclaw doctor --fix");
+});
+
+it("restarts the recorded service when config was written by a newer binary", async () => {
+  setConfigSnapshot({}, { meta: { lastTouchedVersion: "9999.1.1" } });
+
+  await expect(runServiceRestart(createServiceRunArgs())).resolves.toBe(true);
+  expect(service.restart).toHaveBeenCalledTimes(1);
+});
+it.each([
+  {
+    name: "invalid config",
+    issues: { issues: [{ path: "agents.defaults.pdfModel", message: "Unrecognized key" }] },
+    failure: {
+      error: `Gateway aborted: config is invalid.\nagents.defaults.pdfModel: Unrecognized key\n${invalidConfigRecoveryHint}`,
+    },
+  },
+  {
+    name: "plugin packaging recovery",
+    issues: createPluginPackagingConfigIssues(),
+    failure: {
+      error: "Gateway start blocked: plugins.slots.memory: plugin not found: source-only-pack",
+      hints: pluginPackagingRecoveryHints,
+      hintItems: pluginPackagingHintItems,
+    },
+  },
+])("blocks start with $name", async ({ issues, failure }) => {
+  setConfigSnapshot({ valid: false, ...issues });
+  await expect(runServiceStart(createServiceRunArgs())).rejects.toThrow("__exit__:1");
+  expect(service.start).not.toHaveBeenCalled();
+  expectLatestRuntimeJson({ action: "start", ...failure });
+});
+
+it("proceeds with start when config is valid", async () => {
+  await runServiceStart(createServiceRunArgs());
+  expect(service.start).toHaveBeenCalledTimes(1);
+});
+it("stops the service before warning about invalid config", async () => {
+  setInvalidConfig("meta.lastTouchedAt");
+  await runServiceStop(createServiceRunArgs());
+  expect(service.stop).toHaveBeenCalledTimes(1);
+  expect(service.stop.mock.invocationCallOrder[0]).toBeLessThan(
+    readConfigFileSnapshotMock.mock.invocationCallOrder[0]!,
+  );
+  expectWarning("stopped", "meta.lastTouchedAt: Unrecognized key");
+});
+
+it("uninstalls the service and warns without rewriting invalid config", async () => {
+  setInvalidConfig("memory.qmd");
+  service.isLoaded.mockResolvedValueOnce(true).mockResolvedValue(false);
+  await runServiceUninstall({
+    ...createServiceRunArgs(),
+    stopBeforeUninstall: true,
+    assertNotLoadedAfterUninstall: true,
   });
-
-  beforeEach(() => {
-    resetLifecycleRuntimeLogs();
-    readConfigFileSnapshotMock.mockReset();
-    setConfigSnapshot({ exists: true, valid: true });
-    resetLifecycleServiceMocks();
-  });
-
-  it("aborts start when config is invalid", async () => {
-    setConfigSnapshot({
-      exists: true,
-      valid: false,
-      issues: [{ path: "agents.defaults.pdfModel", message: "Unrecognized key" }],
-    });
-
-    await expect(runServiceStart(createServiceRunArgs())).rejects.toThrow("__exit__:1");
-
-    expect(service.restart).not.toHaveBeenCalled();
-  });
-
-  it("proceeds with start when config is valid", async () => {
-    setConfigSnapshot({ exists: true, valid: true });
-
-    await runServiceStart(createServiceRunArgs());
-
-    expect(service.restart).toHaveBeenCalledTimes(1);
-  });
+  expect(service.stop).toHaveBeenCalledTimes(1);
+  expect(service.uninstall).toHaveBeenCalledTimes(1);
+  expect(service.uninstall.mock.invocationCallOrder[0]).toBeLessThan(
+    readConfigFileSnapshotMock.mock.invocationCallOrder[0]!,
+  );
+  expectWarning("uninstalled", "memory.qmd: Unrecognized key");
 });

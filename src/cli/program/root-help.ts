@@ -1,59 +1,51 @@
 import { Command } from "commander";
-import { getPluginCliCommandDescriptors } from "../../plugins/cli.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { getPluginCliCommandDescriptors } from "../../plugins/cli-root-descriptors.js";
 import { VERSION } from "../../version.js";
+import {
+  addCommandDescriptorsToProgram,
+  collectUniqueCommandDescriptors,
+} from "./command-descriptor-utils.js";
+import type { NamedCommandDescriptor } from "./command-group-descriptors.js";
 import { getCoreCliCommandDescriptors } from "./core-command-descriptors.js";
-import { configureProgramHelp } from "./help.js";
-import { getSubCliEntries } from "./subcli-descriptors.js";
+import { configureProgramHelp, formatProgramHelpOutput } from "./help.js";
+import { getSubCliCommandMetadata } from "./subcli-command-metadata.js";
 
-async function buildRootHelpProgram(): Promise<Command> {
+/** Options for rendering root help without fully registering the live CLI. */
+export type RootHelpRenderOptions = {
+  config?: OpenClawConfig;
+  env?: NodeJS.ProcessEnv;
+};
+
+/** Write root help without registering command runtimes. */
+export async function outputRootHelp(renderOptions?: RootHelpRenderOptions): Promise<void> {
   const program = new Command();
-  configureProgramHelp(program, {
-    programVersion: VERSION,
-    channelOptions: [],
-    messageChannelOptions: "",
-    agentChannelOptions: "",
-  });
+  const pluginDescriptors = renderOptions?.config
+    ? await getPluginCliCommandDescriptors(renderOptions.config, renderOptions.env)
+    : [];
+  configureProgramHelp(
+    program,
+    { programVersion: VERSION },
+    {
+      commandsWithSubcommands: new Set(
+        pluginDescriptors
+          .filter((descriptor) => descriptor.hasSubcommands)
+          .map((descriptor) => descriptor.name),
+      ),
+    },
+  );
 
-  const existingCommands = new Set<string>();
-  for (const command of getCoreCliCommandDescriptors()) {
-    program.command(command.name).description(command.description);
-    existingCommands.add(command.name);
-  }
-  for (const command of getSubCliEntries()) {
-    if (existingCommands.has(command.name)) {
-      continue;
-    }
-    program.command(command.name).description(command.description);
-    existingCommands.add(command.name);
-  }
-  for (const command of await getPluginCliCommandDescriptors()) {
-    if (existingCommands.has(command.name)) {
-      continue;
-    }
-    program.command(command.name).description(command.description);
-    existingCommands.add(command.name);
-  }
+  addCommandDescriptorsToProgram(
+    program,
+    collectUniqueCommandDescriptors<NamedCommandDescriptor>([
+      getCoreCliCommandDescriptors(),
+      getSubCliCommandMetadata(),
+      pluginDescriptors,
+    ]),
+  );
 
-  return program;
-}
-
-export async function renderRootHelpText(): Promise<string> {
-  const program = await buildRootHelpProgram();
   let output = "";
-  const originalWrite = process.stdout.write.bind(process.stdout);
-  const captureWrite: typeof process.stdout.write = ((chunk: string | Uint8Array) => {
-    output += String(chunk);
-    return true;
-  }) as typeof process.stdout.write;
-  process.stdout.write = captureWrite;
-  try {
-    program.outputHelp();
-  } finally {
-    process.stdout.write = originalWrite;
-  }
-  return output;
-}
-
-export async function outputRootHelp(): Promise<void> {
-  process.stdout.write(await renderRootHelpText());
+  program.configureOutput({ writeOut: (chunk) => (output += formatProgramHelpOutput(chunk)) });
+  program.outputHelp();
+  process.stdout.write(output);
 }

@@ -1,111 +1,141 @@
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
 import { resolveUserTimezone } from "../../agents/date-time.js";
-import type { OpenClawConfig } from "../../config/config.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { buildChannelSummary } from "../../infra/channel-summary.js";
 import {
   formatUtcTimestamp,
   formatZonedTimestamp,
   resolveTimezone,
 } from "../../infra/format-time/format-datetime.ts";
-import { drainSystemEventEntries } from "../../infra/system-events.js";
+import {
+  isSystemEventStoreCurrent,
+  resolveSystemEventQueueKey,
+} from "../../infra/system-event-ownership.js";
+import {
+  adoptSelectedSystemEventEntries,
+  isSystemEventTurnOwned,
+  peekDeliverableSystemEventEntries,
+  type SystemEvent,
+} from "../../infra/system-events.js";
+import { SESSION_CREATED_NOTICE_CONTEXT_PREFIX } from "../../sessions/session-state-event-kinds.js";
+import { acknowledgeSessionStateNotices } from "../../sessions/session-state-events.js";
+import { decodeSessionStateNoticeContextKey } from "../../sessions/session-state-notices.js";
 
-/** Drain queued system events, format as `System:` lines, return the block (or undefined). */
+function compactSystemEvent(event: SystemEvent): string | null {
+  const trimmed = event.text.trim();
+  if (!trimmed) {
+    return null;
+  }
+  // Creation metadata may mention heartbeat work; it is not a retired wake prompt.
+  if (event.contextKey?.startsWith(SESSION_CREATED_NOTICE_CONTEXT_PREFIX)) {
+    return trimmed;
+  }
+  const lower = normalizeLowercaseStringOrEmpty(trimmed);
+  // Keep retired heartbeat prompts out of replayed legacy system events.
+  if (
+    lower.includes("reason periodic") ||
+    lower.startsWith("read heartbeat.md") ||
+    /^heartbeat (?:poll|wake)/i.test(trimmed)
+  ) {
+    return null;
+  }
+  if (trimmed.startsWith("Node:")) {
+    return trimmed.replace(/ · last input [^·]+/i, "").trim();
+  }
+  return trimmed;
+}
+
+function resolveSystemEventTimezone(cfg: OpenClawConfig) {
+  const raw = normalizeOptionalString(cfg.agents?.defaults?.userTimezone);
+  const lowered = normalizeLowercaseStringOrEmpty(raw);
+  if (lowered === "utc" || lowered === "gmt") {
+    return { mode: "utc" as const };
+  }
+  if (!raw || lowered === "local" || lowered === "host") {
+    return { mode: "local" as const };
+  }
+  const timeZone =
+    lowered === "user"
+      ? resolveUserTimezone(cfg.agents?.defaults?.userTimezone)
+      : resolveTimezone(raw);
+  return timeZone ? { mode: "iana" as const, timeZone } : { mode: "local" as const };
+}
+
+function formatSystemEventTimestamp(ts: number, cfg: OpenClawConfig) {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) {
+    return "unknown-time";
+  }
+  const zone = resolveSystemEventTimezone(cfg);
+  if (zone.mode === "utc") {
+    return formatUtcTimestamp(date, { displaySeconds: true });
+  }
+  return (
+    formatZonedTimestamp(date, {
+      ...(zone.mode === "iana" ? { timeZone: zone.timeZone } : {}),
+      displaySeconds: true,
+    }) ?? "unknown-time"
+  );
+}
+
+/** Drain queued system events, format as `System:` lines, return the block text (or undefined). */
 export async function drainFormattedSystemEvents(params: {
   cfg: OpenClawConfig;
+  agentId: string;
   sessionKey: string;
   isMainSession: boolean;
   isNewSession: boolean;
+  events?: readonly SystemEvent[];
+  onEventsAdmitted?: (events: readonly SystemEvent[]) => void;
 }): Promise<string | undefined> {
-  const compactSystemEvent = (line: string): string | null => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return null;
-    }
-    const lower = trimmed.toLowerCase();
-    if (lower.includes("reason periodic")) {
-      return null;
-    }
-    // Filter out the actual heartbeat prompt, but not cron jobs that mention "heartbeat".
-    // The heartbeat prompt starts with "Read HEARTBEAT.md" - cron payloads won't match this.
-    if (lower.startsWith("read heartbeat.md")) {
-      return null;
-    }
-    if (lower.includes("heartbeat poll") || lower.includes("heartbeat wake")) {
-      return null;
-    }
-    if (trimmed.startsWith("Node:")) {
-      return trimmed.replace(/ · last input [^·]+/i, "").trim();
-    }
-    return trimmed;
-  };
-
-  const resolveSystemEventTimezone = (cfg: OpenClawConfig) => {
-    const raw = cfg.agents?.defaults?.envelopeTimezone?.trim();
-    if (!raw) {
-      return { mode: "local" as const };
-    }
-    const lowered = raw.toLowerCase();
-    if (lowered === "utc" || lowered === "gmt") {
-      return { mode: "utc" as const };
-    }
-    if (lowered === "local" || lowered === "host") {
-      return { mode: "local" as const };
-    }
-    if (lowered === "user") {
-      return {
-        mode: "iana" as const,
-        timeZone: resolveUserTimezone(cfg.agents?.defaults?.userTimezone),
-      };
-    }
-    const explicit = resolveTimezone(raw);
-    return explicit ? { mode: "iana" as const, timeZone: explicit } : { mode: "local" as const };
-  };
-
-  const formatSystemEventTimestamp = (ts: number, cfg: OpenClawConfig) => {
-    const date = new Date(ts);
-    if (Number.isNaN(date.getTime())) {
-      return "unknown-time";
-    }
-    const zone = resolveSystemEventTimezone(cfg);
-    if (zone.mode === "utc") {
-      return formatUtcTimestamp(date, { displaySeconds: true });
-    }
-    if (zone.mode === "local") {
-      return formatZonedTimestamp(date, { displaySeconds: true }) ?? "unknown-time";
-    }
-    return (
-      formatZonedTimestamp(date, { timeZone: zone.timeZone, displaySeconds: true }) ??
-      "unknown-time"
-    );
-  };
-
   const systemLines: string[] = [];
-  const queued = drainSystemEventEntries(params.sessionKey);
-  systemLines.push(
-    ...queued.flatMap((event) => {
-      const compacted = compactSystemEvent(event.text);
-      if (!compacted) {
-        return [];
-      }
-      const prefix = event.trusted === false ? "System (untrusted)" : "System";
-      const timestamp = `[${formatSystemEventTimestamp(event.ts, params.cfg)}]`;
-      return compacted
-        .split("\n")
-        .map((subline, index) => `${prefix}: ${index === 0 ? `${timestamp} ` : ""}${subline}`);
-    }),
+  const queueKey = resolveSystemEventQueueKey(params.sessionKey, params.agentId);
+  // Passive selection leaves held notices with their delivery owner.
+  const queued = adoptSelectedSystemEventEntries(
+    queueKey,
+    (params.events ?? peekDeliverableSystemEventEntries(queueKey)).filter(
+      (event) => !isSystemEventTurnOwned(queueKey, event),
+    ),
   );
-  if (params.isMainSession && params.isNewSession) {
-    const summary = await buildChannelSummary(params.cfg);
-    if (summary.length > 0) {
-      systemLines.unshift(
-        ...summary.flatMap((line) => line.split("\n").map((subline) => `System: ${subline}`)),
-      );
+  params.onEventsAdmitted?.(queued);
+  const sessionStateNotices = queued.flatMap((event) => {
+    const targetSessionKey = event.contextKey
+      ? decodeSessionStateNoticeContextKey(event.contextKey)
+      : undefined;
+    return targetSessionKey === undefined
+      ? []
+      : [{ targetSessionKey, watcherStorePath: event.sessionStorePath ?? null }];
+  });
+  if (sessionStateNotices.length > 0) {
+    await acknowledgeSessionStateNotices(params.sessionKey, sessionStateNotices);
+  }
+  for (const event of queued) {
+    // A same-store resolver handoff does not retire already-consumed events.
+    if (!isSystemEventStoreCurrent(params.sessionKey, event.sessionStorePath, params.agentId)) {
+      continue;
+    }
+    const compacted = compactSystemEvent(event);
+    if (!compacted) {
+      continue;
+    }
+    const timestamp = `[${formatSystemEventTimestamp(event.ts, params.cfg)}]`;
+    // Inbound text is deliberately not rewritten to neutralize look-alike `System:` lines.
+    // Role separation plus external-content wrapping is the boundary.
+    // This is an explicit product decision.
+    for (const [index, subline] of compacted.split("\n").entries()) {
+      systemLines.push(`System: ${index === 0 ? `${timestamp} ` : ""}${subline}`);
     }
   }
-  if (systemLines.length === 0) {
-    return undefined;
-  }
-
   // Each sub-line gets its own prefix so continuation lines can't be mistaken
   // for regular user content.
-  return systemLines.join("\n");
+  const summaryLines =
+    params.isMainSession && params.isNewSession
+      ? (await buildChannelSummary(params.cfg)).flatMap((line) =>
+          line.split("\n").map((subline) => `System: ${subline}`),
+        )
+      : [];
+  return [...summaryLines, ...systemLines].join("\n") || undefined;
 }

@@ -1,141 +1,148 @@
-export type {
-  AgentToAgentPolicy,
-  SessionAccessAction,
-  SessionAccessResult,
-  SessionToolsVisibility,
-} from "./sessions-access.js";
-export {
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { Type, type Static } from "typebox";
+import {
+  SessionCreatedActorSchema,
+  SessionRowSchema,
+} from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
+import { getRuntimeConfig } from "../../config/config.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { GatewaySessionRow } from "../../gateway/session-utils.types.js";
+import { parseRawSessionConversationRef } from "../../sessions/session-key-utils.js";
+import { stringEnum } from "../schema/typebox.js";
+import {
   createAgentToAgentPolicy,
-  createSessionVisibilityGuard,
   resolveEffectiveSessionToolsVisibility,
-  resolveSandboxSessionToolsVisibility,
   resolveSandboxedSessionToolContext,
-  resolveSessionToolsVisibility,
 } from "./sessions-access.js";
-import { resolveSandboxedSessionToolContext } from "./sessions-access.js";
-export type { SessionReferenceResolution } from "./sessions-resolution.js";
 export {
-  isRequesterSpawnedSessionVisible,
-  isResolvedSessionVisibleToRequester,
-  listSpawnedSessionKeys,
-  looksLikeSessionId,
-  looksLikeSessionKey,
+  createSessionVisibilityRowChecker,
+  formatSessionToolAccessDenial,
+  recordSessionToolActionFact,
+  resolveEffectiveSessionToolsVisibility,
+  resolveSandboxedSessionToolContext,
+  resolveSessionToolAccess,
+} from "./sessions-access.js";
+export {
+  resolveCurrentSessionClientAlias,
   resolveDisplaySessionKey,
   resolveInternalSessionKey,
   resolveMainSessionAlias,
   resolveSessionReference,
   resolveVisibleSessionReference,
+  isSessionToolMainAlias,
+  isExpectedSessionLookupMiss,
   shouldResolveSessionIdInput,
-  shouldVerifyRequesterSpawnedSessionVisibility,
 } from "./sessions-resolution.js";
-import { type OpenClawConfig, loadConfig } from "../../config/config.js";
-import { extractTextFromChatContent } from "../../shared/chat-content.js";
-import { sanitizeUserFacingText } from "../pi-embedded-helpers.js";
-import {
-  stripDowngradedToolCallText,
-  stripMinimaxToolCallXml,
-  stripModelSpecialTokens,
-  stripThinkingTagsFromText,
-} from "../pi-embedded-utils.js";
 
-export type SessionKind = "main" | "group" | "cron" | "hook" | "node" | "other";
+export const SESSION_LIST_KINDS = ["main", "group", "cron", "hook", "node", "other"] as const;
+type SessionKind = (typeof SESSION_LIST_KINDS)[number];
 
-export type SessionListDeliveryContext = {
-  channel?: string;
-  to?: string;
-  accountId?: string;
-  threadId?: string | number;
+const SESSION_KIND_BY_CLASSIFICATION: Readonly<Record<string, SessionKind>> = {
+  main: "main",
+  global: "main",
+  group: "group",
+  channel: "group",
+  cron: "cron",
+  hook: "hook",
+  node: "node",
 };
 
-export type SessionRunStatus = "running" | "done" | "failed" | "killed" | "timeout";
+const SessionInventoryActorSchema = Type.Omit(SessionCreatedActorSchema, ["avatarUrl"]);
 
-export type SessionListRow = {
-  key: string;
-  kind: SessionKind;
-  channel: string;
-  origin?: {
-    provider?: string;
-    accountId?: string;
-  };
-  spawnedBy?: string;
-  label?: string;
-  displayName?: string;
-  parentSessionKey?: string;
-  deliveryContext?: SessionListDeliveryContext;
-  updatedAt?: number | null;
-  sessionId?: string;
-  model?: string;
+export const SessionListRowSchema = Type.Object(
+  {
+    ...Type.Pick(SessionRowSchema, [
+      "key",
+      "sessionId",
+      "label",
+      "worktree",
+      "repositoryWorkspaceId",
+      "repository",
+      "execCwd",
+      "spawnedCwd",
+      "spawnedWorkspaceDir",
+      "projectId",
+      "workspaceDir",
+      "displayName",
+      "derivedTitle",
+      "lastMessagePreview",
+      "parentSessionKey",
+      "sidebarRoot",
+      "hasBoard",
+      "model",
+      "contextTokens",
+      "totalTokens",
+      "status",
+      "childSessions",
+    ]).properties,
+    agentId: Type.String(),
+    kind: stringEnum(SESSION_LIST_KINDS),
+    channel: Type.String(),
+    archived: Type.Boolean(),
+    pinned: Type.Optional(Type.Boolean()),
+    createdActor: Type.Optional(SessionInventoryActorSchema),
+    owner: Type.Optional(
+      Type.Object({ actor: SessionInventoryActorSchema }, { additionalProperties: false }),
+    ),
+    group: Type.Optional(
+      Type.String({
+        description: 'Custom sidebar group membership; unrelated to kind "group" (group chats).',
+      }),
+    ),
+    updatedAt: Type.Optional(Type.Number()),
+    stateVersion: Type.Optional(Type.Number()),
+    abortedLastRun: Type.Optional(Type.Boolean()),
+    messages: Type.Optional(Type.Array(Type.Unknown())),
+  },
+  { additionalProperties: false },
+);
+
+export type GatewaySessionListRow = Omit<
+  GatewaySessionRow,
+  "classification" | "contextTokens" | "totalTokens" | "updatedAt"
+> & {
+  classification: NonNullable<GatewaySessionRow["classification"]>;
   contextTokens?: number | null;
   totalTokens?: number | null;
-  estimatedCostUsd?: number;
-  status?: SessionRunStatus;
-  startedAt?: number;
-  endedAt?: number;
-  runtimeMs?: number;
-  childSessions?: string[];
-  thinkingLevel?: string;
-  fastMode?: boolean;
-  verboseLevel?: string;
-  reasoningLevel?: string;
-  elevatedLevel?: string;
-  responseUsage?: string;
-  systemSent?: boolean;
-  abortedLastRun?: boolean;
-  sendPolicy?: string;
-  lastChannel?: string;
-  lastTo?: string;
-  lastAccountId?: string;
-  transcriptPath?: string;
-  messages?: unknown[];
+  updatedAt?: number;
 };
 
-function normalizeKey(value?: string) {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
-}
+export type SessionListRow = Static<typeof SessionListRowSchema>;
 
 export function resolveSessionToolContext(opts?: {
+  agentId?: string;
   agentSessionKey?: string;
+  sessionReadScopeKey?: string;
+  requesterAgentIdOverride?: string;
   sandboxed?: boolean;
   config?: OpenClawConfig;
 }) {
-  const cfg = opts?.config ?? loadConfig();
+  const cfg = opts?.config ?? getRuntimeConfig();
   return {
     cfg,
+    a2aPolicy: createAgentToAgentPolicy(cfg, { sandboxed: opts?.sandboxed }),
+    // Only read-tool constructors accept this host-bound scope. The temporary
+    // auxiliary run keeps its execution identity but can read just the observed session.
+    sessionVisibility: opts?.sessionReadScopeKey
+      ? ("self" as const)
+      : resolveEffectiveSessionToolsVisibility({ cfg, sandboxed: opts?.sandboxed === true }),
     ...resolveSandboxedSessionToolContext({
       cfg,
-      agentSessionKey: opts?.agentSessionKey,
+      agentSessionKey: opts?.sessionReadScopeKey ?? opts?.agentSessionKey,
+      requesterAgentId: opts?.requesterAgentIdOverride ?? opts?.agentId,
       sandboxed: opts?.sandboxed,
     }),
   };
 }
 
-export function classifySessionKind(params: {
-  key: string;
-  gatewayKind?: string | null;
-  alias: string;
-  mainKey: string;
+export function classifySessionListKind(params: {
+  classification: NonNullable<GatewaySessionListRow["classification"]>;
+  peerKind?: GatewaySessionListRow["peerKind"];
 }): SessionKind {
-  const key = params.key;
-  if (key === params.alias || key === params.mainKey) {
-    return "main";
+  if (params.classification === "thread") {
+    return params.peerKind === "group" || params.peerKind === "channel" ? "group" : "other";
   }
-  if (key.startsWith("cron:")) {
-    return "cron";
-  }
-  if (key.startsWith("hook:")) {
-    return "hook";
-  }
-  if (key.startsWith("node-") || key.startsWith("node:")) {
-    return "node";
-  }
-  if (params.gatewayKind === "group") {
-    return "group";
-  }
-  if (key.includes(":group:") || key.includes(":channel:")) {
-    return "group";
-  }
-  return "other";
+  return SESSION_KIND_BY_CLASSIFICATION[params.classification] ?? "other";
 }
 
 export function deriveChannel(params: {
@@ -147,65 +154,10 @@ export function deriveChannel(params: {
   if (params.kind === "cron" || params.kind === "hook" || params.kind === "node") {
     return "internal";
   }
-  const channel = normalizeKey(params.channel ?? undefined);
-  if (channel) {
-    return channel;
-  }
-  const lastChannel = normalizeKey(params.lastChannel ?? undefined);
-  if (lastChannel) {
-    return lastChannel;
-  }
-  const parts = params.key.split(":").filter(Boolean);
-  if (parts.length >= 3 && (parts[1] === "group" || parts[1] === "channel")) {
-    return parts[0];
-  }
-  return "unknown";
-}
-
-export function stripToolMessages(messages: unknown[]): unknown[] {
-  return messages.filter((msg) => {
-    if (!msg || typeof msg !== "object") {
-      return true;
-    }
-    const role = (msg as { role?: unknown }).role;
-    return role !== "toolResult" && role !== "tool";
-  });
-}
-
-/**
- * Sanitize text content to strip tool call markers and thinking tags.
- * This ensures user-facing text doesn't leak internal tool representations.
- */
-export function sanitizeTextContent(text: string): string {
-  if (!text) {
-    return text;
-  }
-  return stripThinkingTagsFromText(
-    stripDowngradedToolCallText(stripModelSpecialTokens(stripMinimaxToolCallXml(text))),
+  return (
+    normalizeOptionalString(params.channel) ??
+    normalizeOptionalString(params.lastChannel) ??
+    parseRawSessionConversationRef(params.key)?.channel ??
+    "unknown"
   );
-}
-
-export function extractAssistantText(message: unknown): string | undefined {
-  if (!message || typeof message !== "object") {
-    return undefined;
-  }
-  if ((message as { role?: unknown }).role !== "assistant") {
-    return undefined;
-  }
-  const content = (message as { content?: unknown }).content;
-  if (!Array.isArray(content)) {
-    return undefined;
-  }
-  const joined =
-    extractTextFromChatContent(content, {
-      sanitizeText: sanitizeTextContent,
-      joinWith: "",
-      normalizeText: (text) => text.trim(),
-    }) ?? "";
-  const stopReason = (message as { stopReason?: unknown }).stopReason;
-  // Gate on stopReason only — a non-error response with a stale/background errorMessage
-  // should not have its content rewritten with error templates (#13935).
-  const errorContext = stopReason === "error";
-
-  return joined ? sanitizeUserFacingText(joined, { errorContext }) : undefined;
 }

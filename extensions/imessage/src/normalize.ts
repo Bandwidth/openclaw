@@ -1,100 +1,113 @@
 import { normalizeE164 } from "openclaw/plugin-sdk/account-resolution";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  isIMessagePhoneLikeHandle,
+  normalizeBareIMessageChatIdentifier,
+} from "./target-identifiers.js";
 
-const SERVICE_PREFIXES = ["imessage:", "sms:", "auto:"] as const;
-const CHAT_TARGET_PREFIX_RE =
-  /^(chat_id:|chatid:|chat:|chat_guid:|chatguid:|guid:|chat_identifier:|chatidentifier:|chatident:)/i;
+export const IMESSAGE_SERVICE_PREFIXES = (["imessage", "sms", "auto"] as const).map((service) => ({
+  service,
+  prefix: `${service}:`,
+}));
+export const IMESSAGE_CHAT_TARGET_PREFIXES = {
+  chatIdPrefixes: ["chat_id:", "chatid:", "chat:"],
+  chatGuidPrefixes: ["chat_guid:", "chatguid:", "guid:"],
+  chatIdentifierPrefixes: ["chat_identifier:", "chatidentifier:", "chatident:"],
+};
+export const IMESSAGE_CHAT_TARGET_PREFIX_RE = new RegExp(
+  `^(${Object.values(IMESSAGE_CHAT_TARGET_PREFIXES).flat().join("|")})`,
+  "i",
+);
 
-function trimMessagingTarget(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  return trimmed || undefined;
-}
-
-function looksLikeHandleOrPhoneTarget(params: {
-  raw: string;
-  prefixPattern: RegExp;
-  phonePattern?: RegExp;
-}): boolean {
-  const trimmed = params.raw.trim();
-  if (!trimmed) {
-    return false;
-  }
-  if (params.prefixPattern.test(trimmed)) {
-    return true;
-  }
+function normalizeIMessageHandleValue(trimmed: string): string | undefined {
   if (trimmed.includes("@")) {
-    return true;
+    return normalizeLowercaseStringOrEmpty(trimmed);
   }
-  return (params.phonePattern ?? /^\+?\d{3,}$/).test(trimmed);
+  const bareChatIdentifier = normalizeBareIMessageChatIdentifier(trimmed);
+  if (bareChatIdentifier) {
+    return `chat_identifier:${bareChatIdentifier}`;
+  }
+  const normalized = isIMessagePhoneLikeHandle(trimmed) ? normalizeE164(trimmed) : "";
+  if (normalized) {
+    return normalized;
+  }
+  return undefined;
 }
 
-export function normalizeIMessageHandle(raw: string): string {
+export function normalizeIMessageHandleInput(
+  raw: string,
+  mode: "sender" | "target",
+  allowContactName = false,
+): string {
   const trimmed = raw.trim();
   if (!trimmed) {
     return "";
   }
-  const lowered = trimmed.toLowerCase();
-  if (lowered.startsWith("imessage:")) {
-    return normalizeIMessageHandle(trimmed.slice("imessage:".length));
-  }
-  if (lowered.startsWith("sms:")) {
-    return normalizeIMessageHandle(trimmed.slice("sms:".length));
-  }
-  if (lowered.startsWith("auto:")) {
-    return normalizeIMessageHandle(trimmed.slice("auto:".length));
-  }
-  if (CHAT_TARGET_PREFIX_RE.test(trimmed)) {
-    const prefix = trimmed.match(CHAT_TARGET_PREFIX_RE)?.[0];
-    if (!prefix) {
-      return "";
+  const lowered = normalizeLowercaseStringOrEmpty(trimmed);
+  for (const { prefix } of IMESSAGE_SERVICE_PREFIXES) {
+    if (lowered.startsWith(prefix)) {
+      return normalizeIMessageHandleInput(trimmed.slice(prefix.length), mode);
     }
+  }
+  const prefix = trimmed.match(IMESSAGE_CHAT_TARGET_PREFIX_RE)?.[0];
+  if (prefix) {
     const value = trimmed.slice(prefix.length).trim();
-    return `${prefix.toLowerCase()}${value}`;
+    const normalizedPrefix = normalizeLowercaseStringOrEmpty(prefix);
+    const canonicalPrefix = IMESSAGE_CHAT_TARGET_PREFIXES.chatIdPrefixes.includes(normalizedPrefix)
+      ? "chat_id:"
+      : IMESSAGE_CHAT_TARGET_PREFIXES.chatGuidPrefixes.includes(normalizedPrefix)
+        ? "chat_guid:"
+        : "chat_identifier:";
+    return `${mode === "sender" ? canonicalPrefix : normalizedPrefix}${value}`;
   }
-  if (trimmed.includes("@")) {
-    return trimmed.toLowerCase();
-  }
-  const normalized = normalizeE164(trimmed);
-  if (normalized) {
-    return normalized;
-  }
-  return trimmed.replace(/\s+/g, "");
+  return (
+    normalizeIMessageHandleValue(trimmed) ??
+    (mode === "sender" || allowContactName ? trimmed.replace(/\s+/g, "") : "")
+  );
 }
 
 export function normalizeIMessageMessagingTarget(raw: string): string | undefined {
-  const trimmed = trimMessagingTarget(raw);
+  const trimmed = normalizeOptionalString(raw);
   if (!trimmed) {
     return undefined;
   }
 
-  const lower = trimmed.toLowerCase();
-  for (const prefix of SERVICE_PREFIXES) {
+  const lower = normalizeLowercaseStringOrEmpty(trimmed);
+  for (const { prefix } of IMESSAGE_SERVICE_PREFIXES) {
     if (lower.startsWith(prefix)) {
       const remainder = trimmed.slice(prefix.length).trim();
-      const normalizedHandle = normalizeIMessageHandle(remainder);
+      const normalizedHandle = normalizeIMessageHandleInput(remainder, "target", true);
       if (!normalizedHandle) {
         return undefined;
       }
-      if (CHAT_TARGET_PREFIX_RE.test(normalizedHandle)) {
+      if (IMESSAGE_CHAT_TARGET_PREFIX_RE.test(normalizedHandle)) {
         return normalizedHandle;
       }
       return `${prefix}${normalizedHandle}`;
     }
   }
 
-  const normalized = normalizeIMessageHandle(trimmed);
+  const normalized = normalizeIMessageHandleInput(trimmed, "target");
   return normalized || undefined;
 }
 
 export function looksLikeIMessageTargetId(raw: string): boolean {
-  const trimmed = trimMessagingTarget(raw);
+  const trimmed = normalizeOptionalString(raw);
   if (!trimmed) {
     return false;
   }
-  if (CHAT_TARGET_PREFIX_RE.test(trimmed)) {
+  if (IMESSAGE_CHAT_TARGET_PREFIX_RE.test(trimmed)) {
     return true;
   }
-  return looksLikeHandleOrPhoneTarget({
-    raw: trimmed,
-    prefixPattern: /^(imessage:|sms:|auto:)/i,
-  });
+  if (normalizeBareIMessageChatIdentifier(trimmed)) {
+    return true;
+  }
+  return (
+    /^(imessage:|sms:|auto:)/i.test(trimmed) ||
+    trimmed.includes("@") ||
+    (isIMessagePhoneLikeHandle(trimmed) && Boolean(normalizeE164(trimmed)))
+  );
 }

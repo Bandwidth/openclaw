@@ -1,266 +1,268 @@
-import { ChannelType } from "@buape/carbon";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { installDiscordIngressTestRuntime } from "../test-support/ingress-runtime.js";
+import { shouldIgnoreBoundThreadWebhookMessage } from "./message-handler.preflight-helpers.js";
+import * as preflightRuntime from "./message-handler.preflight.js";
+import { processDiscordMessage } from "./message-handler.process.js";
+
+installDiscordIngressTestRuntime();
+import { ComponentType, MessageReferenceType } from "discord-api-types/v10";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as discordMessagesApi from "../internal/api.messages.js";
+import { ChannelType, MessageType } from "../internal/discord.js";
 
 const transcribeFirstAudioMock = vi.hoisted(() => vi.fn());
+const fetchPluralKitMessageInfoMock = vi.hoisted(() => vi.fn());
+const resolveDiscordDmCommandAccessMock = vi.hoisted(() => vi.fn());
+const handleDiscordDmCommandDecisionMock = vi.hoisted(() => vi.fn(async () => {}));
+const saveRemoteMediaMock = vi.hoisted(() => vi.fn());
 
-vi.mock("./preflight-audio.runtime.js", () => ({
-  transcribeFirstAudio: (...args: unknown[]) => transcribeFirstAudioMock(...args),
+vi.mock("../pluralkit.js", () => ({
+  fetchPluralKitMessageInfo: (...args: unknown[]) => fetchPluralKitMessageInfoMock(...args),
+}));
+vi.mock("openclaw/plugin-sdk/media-understanding-runtime", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("openclaw/plugin-sdk/media-understanding-runtime")>();
+  return {
+    ...actual,
+    createChannelPreflightAudio: (
+      params: Parameters<typeof actual.createChannelPreflightAudio>[0],
+    ) =>
+      actual.createChannelPreflightAudio({
+        ...params,
+        transcribeFirstAudio: transcribeFirstAudioMock,
+      }),
+  };
+});
+vi.mock("./dm-command-auth.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./dm-command-auth.js")>()),
+  resolveDiscordDmCommandAccess: resolveDiscordDmCommandAccessMock,
+}));
+vi.mock("./dm-command-decision.js", () => ({
+  handleDiscordDmCommandDecision: handleDiscordDmCommandDecisionMock,
 }));
 import {
-  __testing as sessionBindingTesting,
+  isRecentOutboundMessageIdentity,
+  recordOutboundMessageIdentity,
+} from "openclaw/plugin-sdk/channel-outbound";
+import {
+  testing as sessionBindingTesting,
   registerSessionBindingAdapter,
 } from "openclaw/plugin-sdk/conversation-runtime";
+import { saveRemoteMedia } from "openclaw/plugin-sdk/media-runtime";
 import {
+  createThreadBinding,
   createDiscordMessage,
   createDiscordPreflightArgs,
+  runThreadBoundPreflight,
   createGuildEvent,
   createGuildTextClient,
+  createThreadClient,
   DEFAULT_PREFLIGHT_CFG,
   type DiscordClient,
   type DiscordConfig,
   type DiscordMessageEvent,
 } from "./message-handler.preflight.test-helpers.js";
+
+vi.mock("openclaw/plugin-sdk/media-runtime", { spy: true });
+vi.mock("./message-handler.process.js", { spy: true });
 let preflightDiscordMessage: typeof import("./message-handler.preflight.js").preflightDiscordMessage;
-let resolvePreflightMentionRequirement: typeof import("./message-handler.preflight.js").resolvePreflightMentionRequirement;
-let shouldIgnoreBoundThreadWebhookMessage: typeof import("./message-handler.preflight.js").shouldIgnoreBoundThreadWebhookMessage;
-let threadBindingTesting: typeof import("./thread-bindings.js").__testing;
+let defaultThreadBindings: import("./thread-bindings.js").ThreadBindingManager;
+let createNoopThreadBindingManager: typeof import("./thread-bindings.js").createNoopThreadBindingManager;
 let createThreadBindingManager: typeof import("./thread-bindings.js").createThreadBindingManager;
+let createDiscordMessageDispatcher: typeof import("./message-dispatcher.js").createDiscordMessageDispatcher;
 
 beforeAll(async () => {
-  ({
-    preflightDiscordMessage,
-    resolvePreflightMentionRequirement,
-    shouldIgnoreBoundThreadWebhookMessage,
-  } = await import("./message-handler.preflight.js"));
-  ({ __testing: threadBindingTesting, createThreadBindingManager } =
+  ({ preflightDiscordMessage } = await import("./message-handler.preflight.js"));
+  ({ createThreadBindingManager, createNoopThreadBindingManager } =
     await import("./thread-bindings.js"));
+  ({ createDiscordMessageDispatcher } = await import("./message-dispatcher.js"));
 });
 
-function createThreadBinding(
-  overrides?: Partial<import("openclaw/plugin-sdk/conversation-runtime").SessionBindingRecord>,
+beforeEach(() => {
+  sessionBindingTesting.resetSessionBindingAdaptersForTests();
+  defaultThreadBindings = createNoopThreadBindingManager("default");
+  fetchPluralKitMessageInfoMock.mockReset();
+  saveRemoteMediaMock.mockReset();
+  saveRemoteMediaMock.mockImplementation(
+    async (options: { fallbackContentType?: string; filePathHint?: string }) => ({
+      id: "test-media",
+      path: `/tmp/openclaw-discord-test/${options.filePathHint ?? "media"}`,
+      size: 5,
+      contentType: options.fallbackContentType,
+    }),
+  );
+  vi.mocked(saveRemoteMedia).mockImplementation((...args) => saveRemoteMediaMock(...args));
+});
+
+afterEach(async () => {
+  await defaultThreadBindings.stop();
+  sessionBindingTesting.resetSessionBindingAdaptersForTests();
+});
+
+function createPreflightArgs(
+  params: Parameters<typeof createDiscordPreflightArgs>[0],
+): Parameters<typeof preflightDiscordMessage>[0] {
+  return createDiscordPreflightArgs({ threadBindings: defaultThreadBindings, ...params });
+}
+
+const ALICE = { id: "user-1", bot: false, username: "alice" };
+const HUMAN = { id: "user-1", bot: false, username: "Alice" };
+function makeMessage(
+  id: string,
+  channelId: string,
+  content: string,
+  overrides: Partial<Parameters<typeof createDiscordMessage>[0]> = {},
 ) {
-  return {
-    bindingId: "default:thread-1",
-    targetSessionKey: "agent:main:subagent:child-1",
-    targetKind: "subagent",
-    conversation: {
-      channel: "discord",
-      accountId: "default",
-      conversationId: "thread-1",
-      parentConversationId: "parent-1",
-    },
-    status: "active",
-    boundAt: 1,
-    metadata: {
-      agentId: "main",
-      boundBy: "test",
-      webhookId: "wh-1",
-      webhookToken: "tok-1",
-    },
-    ...overrides,
-  } satisfies import("openclaw/plugin-sdk/conversation-runtime").SessionBindingRecord;
+  return createDiscordMessage({ id, channelId, content, author: HUMAN, ...overrides });
 }
 
-function createPreflightArgs(params: {
-  cfg: import("openclaw/plugin-sdk/config-runtime").OpenClawConfig;
-  discordConfig: DiscordConfig;
-  data: DiscordMessageEvent;
-  client: DiscordClient;
-}): Parameters<typeof preflightDiscordMessage>[0] {
-  return createDiscordPreflightArgs(params);
-}
+const RELAY = { id: "relay-bot-1", bot: true, username: "Relay" };
 
-function createThreadClient(params: { threadId: string; parentId: string }): DiscordClient {
-  return {
-    fetchChannel: async (channelId: string) => {
-      if (channelId === params.threadId) {
-        return {
-          id: params.threadId,
-          type: ChannelType.PublicThread,
-          name: "focus",
-          parentId: params.parentId,
-          ownerId: "owner-1",
-        };
-      }
-      if (channelId === params.parentId) {
-        return {
-          id: params.parentId,
-          type: ChannelType.GuildText,
-          name: "general",
-        };
-      }
-      return null;
-    },
-  } as unknown as DiscordClient;
+const MENTION_CFG = {
+  ...DEFAULT_PREFLIGHT_CFG,
+  messages: { groupChat: { mentionPatterns: ["openclaw"] } },
+};
+const VOICE_ATTACHMENT = {
+  id: "voice",
+  url: "https://cdn.discordapp.com/attachments/voice.ogg",
+  content_type: "audio/ogg",
+  filename: "voice.ogg",
+};
+
+type DiscordPreflightResult = NonNullable<Awaited<ReturnType<typeof preflightDiscordMessage>>>;
+
+function expectPreflightResult(
+  result: Awaited<ReturnType<typeof preflightDiscordMessage>>,
+): DiscordPreflightResult {
+  if (result === null) {
+    throw new Error("Expected Discord preflight result");
+  }
+  return result;
 }
 
 function createDmClient(channelId: string): DiscordClient {
   return {
-    fetchChannel: async (id: string) => {
-      if (id === channelId) {
-        return {
-          id: channelId,
-          type: ChannelType.DM,
-        };
-      }
-      return null;
-    },
+    fetchChannel: async (id: string) =>
+      id === channelId ? { id: channelId, type: ChannelType.DM } : null,
   } as unknown as DiscordClient;
 }
 
-async function runThreadBoundPreflight(params: {
-  threadId: string;
-  parentId: string;
-  message: import("@buape/carbon").Message;
-  threadBinding: import("openclaw/plugin-sdk/conversation-runtime").SessionBindingRecord;
-  discordConfig: DiscordConfig;
-  registerBindingAdapter?: boolean;
-}) {
-  if (params.registerBindingAdapter) {
-    registerSessionBindingAdapter({
-      channel: "discord",
-      accountId: "default",
-      listBySession: () => [],
-      resolveByConversation: (ref) =>
-        ref.conversationId === params.threadId ? params.threadBinding : null,
-    });
-  }
+function allowedChannel(guildId: string, channelId: string, requireMention: boolean) {
+  return { [guildId]: { channels: { [channelId]: { enabled: true, requireMention } } } };
+}
 
-  const client = createThreadClient({
-    threadId: params.threadId,
-    parentId: params.parentId,
-  });
-
+async function runGuildPreflight({
+  channelId,
+  guildId,
+  message,
+  includeGuildObject,
+  cfg = DEFAULT_PREFLIGHT_CFG,
+  discordConfig = {},
+  client = createGuildTextClient(channelId),
+  botUserId = "openclaw-bot",
+  ...overrides
+}: {
+  channelId: string;
+  guildId: string;
+  message: import("../internal/discord.js").Message;
+  includeGuildObject?: boolean;
+} & Partial<Omit<Parameters<typeof preflightDiscordMessage>[0], "data">>) {
   return preflightDiscordMessage({
     ...createPreflightArgs({
-      cfg: DEFAULT_PREFLIGHT_CFG,
-      discordConfig: params.discordConfig,
+      cfg,
+      discordConfig,
       data: createGuildEvent({
-        channelId: params.threadId,
-        guildId: "guild-1",
-        author: params.message.author,
-        message: params.message,
+        channelId,
+        guildId,
+        author: message.author,
+        message,
+        includeGuildObject,
       }),
       client,
     }),
-    threadBindings: {
-      getByThreadId: (id: string) => (id === params.threadId ? params.threadBinding : undefined),
-    } as import("./thread-bindings.js").ThreadBindingManager,
+    botUserId,
+    ...overrides,
   });
 }
 
-async function runGuildPreflight(params: {
+async function runDmPreflight({
+  channelId,
+  message,
+  discordConfig = { dmPolicy: "open" },
+  cfg = DEFAULT_PREFLIGHT_CFG,
+  client = createDmClient(channelId),
+}: {
   channelId: string;
-  guildId: string;
-  message: import("@buape/carbon").Message;
-  discordConfig: DiscordConfig;
-  cfg?: import("openclaw/plugin-sdk/config-runtime").OpenClawConfig;
-  guildEntries?: Parameters<typeof preflightDiscordMessage>[0]["guildEntries"];
-  includeGuildObject?: boolean;
+  message: import("../internal/discord.js").Message;
+  discordConfig?: DiscordConfig;
+  cfg?: import("openclaw/plugin-sdk/config-contracts").OpenClawConfig;
+  client?: DiscordClient;
 }) {
-  return preflightDiscordMessage({
-    ...createPreflightArgs({
-      cfg: params.cfg ?? DEFAULT_PREFLIGHT_CFG,
-      discordConfig: params.discordConfig,
-      data: createGuildEvent({
-        channelId: params.channelId,
-        guildId: params.guildId,
-        author: params.message.author,
-        message: params.message,
-        includeGuildObject: params.includeGuildObject,
-      }),
-      client: createGuildTextClient(params.channelId),
+  return preflightDiscordMessage(
+    createPreflightArgs({
+      cfg,
+      discordConfig,
+      client,
+      data: { channel_id: channelId, author: message.author, message } as DiscordMessageEvent,
     }),
-    guildEntries: params.guildEntries,
-  });
+  );
 }
 
-async function runDmPreflight(params: {
-  channelId: string;
-  message: import("@buape/carbon").Message;
-  discordConfig: DiscordConfig;
-}) {
-  return preflightDiscordMessage({
-    ...createPreflightArgs({
-      cfg: DEFAULT_PREFLIGHT_CFG,
-      discordConfig: params.discordConfig,
-      data: {
-        channel_id: params.channelId,
-        author: params.message.author,
-        message: params.message,
-      } as DiscordMessageEvent,
-      client: createDmClient(params.channelId),
+async function runBotReply(
+  id: string,
+  message: Partial<Parameters<typeof createDiscordMessage>[0]>,
+  patterns?: string[],
+  botUserId = "openclaw-bot",
+) {
+  const channelId = `channel-${id}`;
+  return runGuildPreflight({
+    channelId,
+    guildId: `guild-${id}`,
+    botUserId,
+    discordConfig: { allowBots: "mentions" },
+    cfg: patterns
+      ? { ...DEFAULT_PREFLIGHT_CFG, messages: { groupChat: { mentionPatterns: patterns } } }
+      : DEFAULT_PREFLIGHT_CFG,
+    message: createDiscordMessage({
+      id,
+      channelId,
+      content: "",
+      author: RELAY,
+      type: MessageType.Reply,
+      mentionedUsers: [{ id: botUserId }],
+      ...message,
     }),
   });
 }
-
-async function runMentionOnlyBotPreflight(params: {
-  channelId: string;
-  guildId: string;
-  message: import("@buape/carbon").Message;
-}) {
-  return runGuildPreflight({
-    channelId: params.channelId,
-    guildId: params.guildId,
-    message: params.message,
-    discordConfig: {
-      allowBots: "mentions",
-    } as DiscordConfig,
-  });
-}
-
-async function runIgnoreOtherMentionsPreflight(params: {
-  channelId: string;
-  guildId: string;
-  message: import("@buape/carbon").Message;
-}) {
-  return runGuildPreflight({
-    channelId: params.channelId,
-    guildId: params.guildId,
-    message: params.message,
-    discordConfig: {} as DiscordConfig,
-    guildEntries: {
-      [params.guildId]: {
-        requireMention: false,
-        ignoreOtherMentions: true,
-      },
-    },
-  });
-}
-
-describe("resolvePreflightMentionRequirement", () => {
-  it("requires mention when config requires mention and thread is not bound", () => {
-    expect(
-      resolvePreflightMentionRequirement({
-        shouldRequireMention: true,
-        bypassMentionRequirement: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("disables mention requirement when the route explicitly bypasses mentions", () => {
-    expect(
-      resolvePreflightMentionRequirement({
-        shouldRequireMention: true,
-        bypassMentionRequirement: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("keeps mention requirement disabled when config already disables it", () => {
-    expect(
-      resolvePreflightMentionRequirement({
-        shouldRequireMention: false,
-        bypassMentionRequirement: false,
-      }),
-    ).toBe(false);
-  });
-});
 
 describe("preflightDiscordMessage", () => {
   beforeEach(() => {
-    sessionBindingTesting.resetSessionBindingAdaptersForTests();
     transcribeFirstAudioMock.mockReset();
+    resolveDiscordDmCommandAccessMock.mockReset();
+    resolveDiscordDmCommandAccessMock.mockResolvedValue({
+      senderAccess: { allowed: true, decision: "allow", reasonCode: "dm_policy_allowlisted" },
+      commandAccess: { authorized: true },
+    });
+    handleDiscordDmCommandDecisionMock.mockReset();
+    handleDiscordDmCommandDecisionMock.mockResolvedValue(undefined);
+  });
+
+  it("admits embed-only messages when their text appears after a textless first embed", async () => {
+    const channelId = "dm-channel-multiple-embeds";
+    const message = makeMessage("m-multiple-embeds", channelId, "", {
+      author: ALICE,
+      embeds: [
+        { image: { url: "https://cdn.discordapp.com/image.png" } },
+        { title: "Alert", description: "Details" },
+        { description: "Follow-up" },
+      ],
+    });
+
+    const result = await runDmPreflight({ channelId, message });
+
+    const preflight = expectPreflightResult(result);
+    expect(preflight.baseText).toBe("Alert\nDetails\nFollow-up");
+    expect(preflight.messageText).toBe("Alert\nDetails\nFollow-up");
   });
 
   it("drops bound-thread bot system messages to prevent ACP self-loop", async () => {
@@ -270,171 +272,308 @@ describe("preflightDiscordMessage", () => {
     });
     const threadId = "thread-system-1";
     const parentId = "channel-parent-1";
-    const message = createDiscordMessage({
-      id: "m-system-1",
-      channelId: threadId,
-      content:
-        "⚙️ codex-acp session active (auto-unfocus in 24h). Messages here go directly to this session.",
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "OpenClaw",
+    const message = makeMessage(
+      "m-system-1",
+      threadId,
+      "⚙️ codex-acp session active (idle expiry in 24h). Messages here go directly to this session.",
+      {
+        author: { id: "relay-bot-1", bot: true, username: "OpenClaw" },
       },
-    });
+    );
 
     const result = await runThreadBoundPreflight({
+      threadBindings: defaultThreadBindings,
       threadId,
       parentId,
       message,
       threadBinding,
-      discordConfig: {
-        allowBots: true,
-      } as DiscordConfig,
+      discordConfig: { allowBots: true },
     });
 
     expect(result).toBeNull();
   });
 
   it("restores direct-message bindings by user target instead of DM channel id", async () => {
+    const binding = createThreadBinding({
+      conversation: { channel: "discord", accountId: "default", conversationId: "user:user-1" },
+      metadata: {
+        pluginBindingOwner: "plugin",
+        pluginId: "openclaw-codex-app-server",
+        pluginRoot: "/test/plugins/codex-app-server",
+      },
+    });
     registerSessionBindingAdapter({
       channel: "discord",
       accountId: "default",
       listBySession: () => [],
-      resolveByConversation: (ref) =>
-        ref.conversationId === "user:user-1"
-          ? createThreadBinding({
-              conversation: {
-                channel: "discord",
-                accountId: "default",
-                conversationId: "user:user-1",
-              },
-              metadata: {
-                pluginBindingOwner: "plugin",
-                pluginId: "openclaw-codex-app-server",
-                pluginRoot: "/Users/huntharo/github/openclaw-app-server",
-              },
-            })
-          : null,
+      resolveByConversation: (ref) => (ref.conversationId === "user:user-1" ? binding : null),
     });
 
     const result = await runDmPreflight({
       channelId: "dm-channel-1",
+      message: makeMessage("m-dm-1", "dm-channel-1", "who are you", {
+        author: ALICE,
+      }),
+      discordConfig: { allowBots: true, dmPolicy: "open" },
+    });
+
+    const preflight = expectPreflightResult(result);
+    expect(preflight.threadBinding).toEqual(binding);
+  });
+
+  it("ignores stale route-shaped bindings after the configured agent changes", async () => {
+    const channelId = "stale-route";
+    const binding = createThreadBinding({
+      targetKind: "session",
+      targetSessionKey: `agent:oldagent:discord:channel:${channelId}`,
+      conversation: { channel: "discord", accountId: "default", conversationId: channelId },
+      metadata: undefined,
+    });
+    registerSessionBindingAdapter({
+      channel: "discord",
+      accountId: "default",
+      listBySession: () => [],
+      resolveByConversation: (ref) => (ref.conversationId === channelId ? binding : null),
+    });
+    const result = await runGuildPreflight({
+      channelId,
+      guildId: "guild-stale-route",
+      message: makeMessage("stale-route", channelId, "which agent is this?", {
+        author: ALICE,
+      }),
+      cfg: {
+        agents: { entries: { newagent: {} } },
+        bindings: [
+          {
+            agentId: "newagent",
+            match: {
+              channel: "discord",
+              accountId: "default",
+              peer: { kind: "channel", id: channelId },
+            },
+          },
+        ],
+        channels: { discord: {} },
+      },
+      discordConfig: { allowBots: true },
+      guildEntries: allowedChannel("guild-stale-route", channelId, false),
+    });
+    const preflight = expectPreflightResult(result);
+    expect(preflight.route.agentId).toBe("newagent");
+    expect(preflight.route.sessionKey).toBe(`agent:newagent:discord:channel:${channelId}`);
+    expect(preflight.boundSessionKey).toBeUndefined();
+    expect(preflight.threadBinding).toBeUndefined();
+  });
+
+  it("preflights direct-message voice notes without mention gating", async () => {
+    transcribeFirstAudioMock.mockResolvedValue("hello openclaw from dm audio");
+
+    const result = await runDmPreflight({
+      channelId: "dm-channel-audio-1",
       message: createDiscordMessage({
-        id: "m-dm-1",
-        channelId: "dm-channel-1",
-        content: "who are you",
-        author: {
-          id: "user-1",
-          bot: false,
-          username: "alice",
+        id: "m-dm-audio-1",
+        channelId: "dm-channel-audio-1",
+        content: "",
+        attachments: [VOICE_ATTACHMENT],
+        author: ALICE,
+      }),
+    });
+
+    expect(transcribeFirstAudioMock).toHaveBeenCalledTimes(1);
+    expect(transcribeFirstAudioMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ctx: {
+          media: [
+            { url: "https://cdn.discordapp.com/attachments/voice.ogg", contentType: "audio/ogg" },
+          ],
         },
       }),
-      discordConfig: {
-        allowBots: true,
-        dmPolicy: "open",
-      } as DiscordConfig,
-    });
-
-    expect(result).not.toBeNull();
-    expect(result?.threadBinding).toMatchObject({
-      conversation: {
-        channel: "discord",
-        accountId: "default",
-        conversationId: "user:user-1",
+    );
+    const preflight = expectPreflightResult(result);
+    expect(preflight.isDirectMessage).toBe(true);
+    expect(preflight.preflightAudioTranscript).toBe("hello openclaw from dm audio");
+    // CDN URLs can expire while queued; preflight must already own the local media.
+    expect(saveRemoteMediaMock).toHaveBeenCalledTimes(1);
+    expect(preflight.preparedMedia).toEqual([
+      {
+        path: "/tmp/openclaw-discord-test/voice.ogg",
+        contentType: "audio/ogg",
+        fileName: "voice.ogg",
+        kind: "audio",
       },
-      metadata: {
-        pluginBindingOwner: "plugin",
-        pluginId: "openclaw-codex-app-server",
-      },
-    });
+    ]);
   });
 
-  it("keeps bound-thread regular bot messages flowing when allowBots=true", async () => {
-    const threadBinding = createThreadBinding({
-      targetKind: "session",
-      targetSessionKey: "agent:main:acp:discord-thread-1",
-    });
-    const threadId = "thread-bot-regular-1";
-    const parentId = "channel-parent-regular-1";
-    const message = createDiscordMessage({
-      id: "m-bot-regular-1",
-      channelId: threadId,
-      content: "here is tool output chunk",
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "Relay",
+  it("keeps no-guild messages direct when channel lookup is unavailable", async () => {
+    const result = await runDmPreflight({
+      client: { fetchChannel: async () => null } as unknown as DiscordClient,
+      cfg: {
+        ...DEFAULT_PREFLIGHT_CFG,
+        session: {
+          ...DEFAULT_PREFLIGHT_CFG.session,
+          dmScope: "per-channel-peer",
+        },
       },
+      channelId: "dm-channel-unresolved-1",
+      message: makeMessage(
+        "m-dm-unresolved-1",
+        "dm-channel-unresolved-1",
+        "hello from a degraded dm",
+        {
+          author: ALICE,
+        },
+      ),
     });
 
-    const result = await runThreadBoundPreflight({
-      threadId,
-      parentId,
+    const preflight = expectPreflightResult(result);
+    expect(preflight.channelInfo).toBeNull();
+    expect(preflight.isDirectMessage).toBe(true);
+    expect(preflight.isGroupDm).toBe(false);
+    expect(preflight.route.sessionKey).toBe("agent:main:discord:direct:user-1");
+  });
+
+  it("suppresses repeated bot messages before downloading attachments (#58789)", async () => {
+    const channelId = "channel-bot-loop";
+    const guildId = "guild-bot-loop";
+    const senderBotId = "relay-bot-1";
+    const messageTimestamp = "2026-05-13T05:00:00.000Z";
+
+    const cfg = {
+      ...DEFAULT_PREFLIGHT_CFG,
+      channels: { defaults: { botLoopProtection: { maxEventsPerWindow: 1, cooldownSeconds: 60 } } },
+    };
+    const message = makeMessage("m-loop-1", channelId, "chatter <@openclaw-bot>", {
+      mentionedUsers: [{ id: "openclaw-bot" }],
+      author: { id: senderBotId, bot: true, username: "Relay" },
+      timestamp: messageTimestamp,
+    });
+    const result = await runGuildPreflight({
+      cfg,
+      discordConfig: { allowBots: true, pluralkit: { enabled: true } },
+      channelId,
+      guildId,
       message,
-      threadBinding,
-      discordConfig: {
-        allowBots: true,
-      } as DiscordConfig,
-      registerBindingAdapter: true,
     });
 
     expect(result).not.toBeNull();
-    expect(result?.boundSessionKey).toBe(threadBinding.targetSessionKey);
+    expect(fetchPluralKitMessageInfoMock).not.toHaveBeenCalled();
+
+    const repeatedMessage = makeMessage("m-loop-2", channelId, "more chatter <@openclaw-bot>", {
+      mentionedUsers: [{ id: "openclaw-bot" }],
+      attachments: [
+        {
+          id: "att-loop",
+          url: "https://cdn.discordapp.com/attachments/1/loop.png",
+          content_type: "image/png",
+          filename: "loop.png",
+        },
+      ],
+      author: { id: senderBotId, bot: true, username: "Relay" },
+      timestamp: "2026-05-13T05:00:00.001Z",
+    });
+
+    expect(
+      await runGuildPreflight({
+        cfg,
+        channelId,
+        guildId,
+        message: repeatedMessage,
+        discordConfig: { allowBots: true, pluralkit: { enabled: true } },
+      }),
+    ).toBeNull();
+    expect(saveRemoteMediaMock).not.toHaveBeenCalled();
   });
 
-  it("drops hydrated bound-thread webhook echoes after fetching an empty payload", async () => {
+  it("does not count bot messages that earlier preflight gates drop (#58789)", async () => {
+    const channelId = "channel-bot-loop-dropped";
+    const guildId = "guild-bot-loop-dropped";
+    const run = (id: string, content: string, mentionedUsers: Array<{ id: string }> = []) =>
+      runGuildPreflight({
+        channelId,
+        guildId,
+        message: createDiscordMessage({
+          id,
+          channelId,
+          content,
+          mentionedUsers,
+          author: { id: "relay-bot-dropped", bot: true, username: "Relay" },
+        }),
+        discordConfig: {
+          allowBots: true,
+          botLoopProtection: { enabled: true, maxEventsPerWindow: 1, cooldownSeconds: 60 },
+        },
+        guildEntries: { [guildId]: { requireMention: false, ignoreOtherMentions: true } },
+      });
+    expect(await run("dropped", "cc <@999>", [{ id: "999" }])).toBeNull();
+    expect(await run("accepted", "legitimate bot relay")).not.toBeNull();
+  });
+
+  it.each([undefined, false])(
+    "handles bound-thread bot messages with allowBots=%s",
+    async (allowBots) => {
+      const threadBinding = createThreadBinding({
+        targetKind: "session",
+        targetSessionKey: "agent:main:acp:discord-thread-1",
+      });
+      const threadId = "thread-bot-regular-1";
+      const parentId = "channel-parent-regular-1";
+      const message = makeMessage("m-bot-regular-1", threadId, "here is tool output chunk", {
+        author: RELAY,
+      });
+
+      const result = await runThreadBoundPreflight({
+        threadBindings: defaultThreadBindings,
+        threadId,
+        parentId,
+        message,
+        threadBinding,
+        discordConfig: { allowBots },
+        registerBindingAdapter: true,
+      });
+
+      if (allowBots === false) {
+        expect(result).toBeNull();
+      } else {
+        const preflight = expectPreflightResult(result);
+        expect(preflight.boundSessionKey).toBe(threadBinding.targetSessionKey);
+        expect(preflight.shouldRequireMention).toBe(false);
+        expect(preflight.groupRequireMention).toBe(true);
+      }
+    },
+  );
+
+  it("drops hydrated bound-thread webhook copies after fetching an empty payload", async () => {
     const threadBinding = createThreadBinding({
       targetKind: "session",
       targetSessionKey: "agent:main:acp:discord-thread-1",
     });
     const threadId = "thread-webhook-hydrated-1";
     const parentId = "channel-parent-webhook-hydrated-1";
-    const message = createDiscordMessage({
-      id: "m-webhook-hydrated-1",
-      channelId: threadId,
-      content: "",
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "Relay",
-      },
+    const message = makeMessage("1001", threadId, "", {
+      author: RELAY,
     });
     const restGet = vi.fn(async () => ({
+      ...message.rawData,
       id: message.id,
       content: "webhook relay",
-      webhook_id: "wh-1",
+      webhook_id: "foreign-webhook",
       attachments: [],
       embeds: [],
       mentions: [],
       mention_roles: [],
       mention_everyone: false,
-      author: {
-        id: "relay-bot-1",
-        username: "Relay",
-        bot: true,
-      },
+      author: { id: "relay-bot-1", username: "Relay", bot: true },
     }));
-    const client = {
-      ...createThreadClient({ threadId, parentId }),
-      rest: {
-        get: restGet,
-      },
-    } as unknown as DiscordClient;
+    const client = Object.assign(createThreadClient({ threadId, parentId }), {
+      rest: { get: restGet },
+    }) as unknown as DiscordClient;
 
-    const result = await preflightDiscordMessage({
-      ...createPreflightArgs({
-        cfg: DEFAULT_PREFLIGHT_CFG,
-        discordConfig: {
-          allowBots: true,
-        } as DiscordConfig,
-        data: createGuildEvent({
-          channelId: threadId,
-          guildId: "guild-1",
-          author: message.author,
-          message,
-        }),
-        client,
-      }),
+    const result = await runGuildPreflight({
+      discordConfig: { allowBots: true, pluralkit: { enabled: true } },
+      client,
+      channelId: threadId,
+      guildId: "guild-1",
+      message,
       threadBindings: {
         getByThreadId: (id: string) => (id === threadId ? threadBinding : undefined),
       } as import("./thread-bindings.js").ThreadBindingManager,
@@ -442,327 +581,672 @@ describe("preflightDiscordMessage", () => {
 
     expect(restGet).toHaveBeenCalledTimes(1);
     expect(result).toBeNull();
+    expect(fetchPluralKitMessageInfoMock).not.toHaveBeenCalled();
   });
 
-  it("bypasses mention gating in bound threads for allowed bot senders", async () => {
-    const threadBinding = createThreadBinding();
-    const threadId = "thread-bot-focus";
-    const parentId = "channel-parent-focus";
-    const client = createThreadClient({ threadId, parentId });
-    const message = createDiscordMessage({
-      id: "m-bot-1",
-      channelId: threadId,
-      content: "relay message without mention",
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "Relay",
-      },
-    });
-
-    registerSessionBindingAdapter({
-      channel: "discord",
-      accountId: "default",
-      listBySession: () => [],
-      resolveByConversation: (ref) => (ref.conversationId === threadId ? threadBinding : null),
-    });
-
-    const result = await preflightDiscordMessage(
-      createPreflightArgs({
-        cfg: {
-          ...DEFAULT_PREFLIGHT_CFG,
-        } as import("openclaw/plugin-sdk/config-runtime").OpenClawConfig,
-        discordConfig: {
-          allowBots: true,
-        } as DiscordConfig,
-        data: createGuildEvent({
-          channelId: threadId,
-          guildId: "guild-1",
-          author: message.author,
-          message,
-        }),
-        client,
-      }),
-    );
-
-    expect(result).not.toBeNull();
-    expect(result?.boundSessionKey).toBe(threadBinding.targetSessionKey);
-    expect(result?.shouldRequireMention).toBe(false);
-  });
-
-  it("drops bot messages without mention when allowBots=mentions", async () => {
-    const channelId = "channel-bot-mentions-off";
-    const guildId = "guild-bot-mentions-off";
-    const message = createDiscordMessage({
-      id: "m-bot-mentions-off",
-      channelId,
-      content: "relay chatter",
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "Relay",
-      },
-    });
-
-    const result = await runMentionOnlyBotPreflight({ channelId, guildId, message });
-
-    expect(result).toBeNull();
-  });
-
-  it("allows bot messages with explicit mention when allowBots=mentions", async () => {
-    const channelId = "channel-bot-mentions-on";
-    const guildId = "guild-bot-mentions-on";
-    const message = createDiscordMessage({
-      id: "m-bot-mentions-on",
-      channelId,
-      content: "hi <@openclaw-bot>",
-      mentionedUsers: [{ id: "openclaw-bot" }],
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "Relay",
-      },
-    });
-
-    const result = await runMentionOnlyBotPreflight({ channelId, guildId, message });
-
-    expect(result).not.toBeNull();
-  });
-
-  it("accepts allowlisted guild messages when guild object is missing", async () => {
-    const message = createDiscordMessage({
-      id: "m-guild-id-only",
-      channelId: "ch-1",
-      content: "hello from maintainers",
-      author: {
-        id: "user-1",
-        bot: false,
-        username: "Peter",
-      },
+  it("canonicalizes PluralKit webhook messages to the original Discord message id", async () => {
+    const abortController = new AbortController();
+    fetchPluralKitMessageInfoMock.mockResolvedValue({
+      id: "proxy-456",
+      original: "orig-123",
+      member: { id: "member-1", name: "Echo" },
+      system: { id: "system-1", name: "System" },
     });
 
     const result = await runGuildPreflight({
-      channelId: "ch-1",
-      guildId: "guild-1",
-      message,
-      discordConfig: {} as DiscordConfig,
-      guildEntries: {
-        "guild-1": {
-          channels: {
-            "ch-1": {
-              allow: true,
-              requireMention: false,
-            },
-          },
-        },
-      },
-      includeGuildObject: false,
+      channelId: "c1",
+      guildId: "g1",
+      message: makeMessage("proxy-456", "c1", "<@openclaw-bot> hello", {
+        webhookId: "pluralkit-webhook-1",
+        author: { id: "webhook-author", bot: true, username: "PluralKit" },
+        mentionedUsers: [{ id: "openclaw-bot" }],
+      }),
+      discordConfig: { pluralkit: { enabled: true } },
+      abortSignal: abortController.signal,
     });
 
-    expect(result).not.toBeNull();
-    expect(result?.guildInfo?.id).toBe("guild-1");
-    expect(result?.channelConfig?.allowed).toBe(true);
-    expect(result?.shouldRequireMention).toBe(false);
+    expect(fetchPluralKitMessageInfoMock).toHaveBeenCalledTimes(1);
+    expect(fetchPluralKitMessageInfoMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messageId: "proxy-456",
+        config: { enabled: true },
+        signal: abortController.signal,
+      }),
+    );
+    const preflight = expectPreflightResult(result);
+    expect(preflight.sender.isPluralKit).toBe(true);
+    expect(preflight.canonicalMessageId).toBe("orig-123");
   });
 
-  it("inherits parent thread allowlist when guild object is missing", async () => {
-    const threadId = "thread-1";
-    const parentId = "parent-1";
-    const message = createDiscordMessage({
-      id: "m-thread-id-only",
-      channelId: threadId,
-      content: "thread hello",
-      author: {
-        id: "user-1",
-        bot: false,
-        username: "Peter",
+  it("uses the resolved PluralKit member id when creating DM pairing requests", async () => {
+    fetchPluralKitMessageInfoMock.mockResolvedValue({
+      id: "proxy-dm-1",
+      original: "orig-dm-1",
+      member: { id: "pk-member-1", name: "Echo" },
+      system: { id: "system-1", name: "System" },
+    });
+    resolveDiscordDmCommandAccessMock.mockResolvedValue({
+      senderAccess: {
+        allowed: false,
+        decision: "pairing",
+        reasonCode: "dm_policy_pairing_required",
       },
+      commandAccess: { authorized: false },
     });
 
-    const result = await preflightDiscordMessage({
-      ...createPreflightArgs({
-        cfg: DEFAULT_PREFLIGHT_CFG,
-        discordConfig: {} as DiscordConfig,
-        data: createGuildEvent({
-          channelId: threadId,
-          guildId: "guild-1",
-          author: message.author,
-          message,
-          includeGuildObject: false,
-        }),
-        client: createThreadClient({
-          threadId,
-          parentId,
+    const result = await runDmPreflight({
+      channelId: "dm-channel-pk-1",
+      message: makeMessage("proxy-dm-1", "dm-channel-pk-1", "hello", {
+        webhookId: "pluralkit-webhook-1",
+        author: { id: "webhook-author", bot: true, username: "PluralKit" },
+      }),
+      discordConfig: { allowBots: true, dmPolicy: "pairing", pluralkit: { enabled: true } },
+    });
+
+    expect(result).toBeNull();
+    expect(resolveDiscordDmCommandAccessMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sender: {
+          id: "pk-member-1",
+          name: "Echo",
+          tag: "Echo",
+          isPluralKit: true,
+          authorKind: "bot",
+        },
+      }),
+    );
+    expect(handleDiscordDmCommandDecisionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sender: { id: "pk:pk-member-1", tag: "Echo", name: "Echo" } }),
+    );
+  });
+
+  it("drops bot control commands without a real mention in mention-only mode", async () => {
+    expect(
+      await runBotReply("bot-command", {
+        content: "/new incident room",
+        type: MessageType.Default,
+        mentionedUsers: [],
+      }),
+    ).toBeNull();
+  });
+
+  it("drops a bot reply whose only mention is the reply ping", async () => {
+    expect(
+      await runBotReply("reply-ping", {
+        content: "reply without an inline mention",
+        referencedMessage: createDiscordMessage({
+          id: "parent",
+          channelId: "channel-reply-ping",
+          content: "parent message",
+          author: { id: "openclaw-bot", bot: true, username: "OpenClaw" },
         }),
       }),
-      guildEntries: {
-        "guild-1": {
-          channels: {
-            [parentId]: {
-              allow: true,
-              requireMention: false,
-            },
-          },
-        },
-      },
-    });
-
-    expect(result).not.toBeNull();
-    expect(result?.guildInfo?.id).toBe("guild-1");
-    expect(result?.threadParentId).toBe(parentId);
-    expect(result?.channelConfig?.allowed).toBe(true);
-    expect(result?.shouldRequireMention).toBe(false);
+    ).toBeNull();
   });
 
-  it("drops guild messages that mention another user when ignoreOtherMentions=true", async () => {
-    const channelId = "channel-other-mention-1";
-    const guildId = "guild-other-mention-1";
-    const message = createDiscordMessage({
-      id: "m-other-mention-1",
+  it.each([
+    { name: "indented code", content: "    openclaw" },
+    { name: "escaped native token", content: "\\<@123456789012345678>" },
+  ])("does not re-admit reply-ping metadata through $name", async ({ content }) => {
+    expect(
+      await runBotReply("inactive-pattern", { content }, ["openclaw"], "123456789012345678"),
+    ).toBeNull();
+  });
+
+  it.each([
+    { content: "`example`\nopenclaw", pattern: "^openclaw$", accepted: false },
+    { content: "`example` openclaw", pattern: "(?<=`example` )openclaw", accepted: true },
+    { content: "hello `openclaw`", pattern: "hello.*openclaw", accepted: false },
+  ])(
+    "matches reply pattern $pattern against the whole document $content",
+    async ({ content, pattern, accepted }) => {
+      const result = await runBotReply("active-pattern", { content }, [pattern]);
+      if (accepted) {
+        expect(expectPreflightResult(result).message.id).toBe("active-pattern");
+      } else {
+        expect(result).toBeNull();
+      }
+    },
+  );
+
+  it.each<{
+    contents: [string, string];
+    mentions: [boolean, boolean];
+    patterns: string[];
+    accepted: boolean;
+    botId?: string;
+    hydrate?: { content: string; native: boolean };
+    expectedText?: string;
+  }>([
+    {
+      contents: ["<@openclaw-bot> without native mention metadata", "reply ping"],
+      mentions: [false, true],
+      patterns: [],
+      accepted: false,
+    },
+    {
+      contents: ["~~~\nexample", "openclaw"],
+      mentions: [true, true],
+      patterns: ["^openclaw$"],
+      accepted: true,
+    },
+    {
+      contents: ["prior context", "<@123456789012345678> missing metadata"],
+      mentions: [false, false],
+      patterns: [],
+      accepted: true,
+      botId: "123456789012345678",
+      hydrate: { content: "<@123456789012345678> take over", native: true },
+      expectedText: "prior context\n@OpenClaw take over",
+    },
+    {
+      contents: ["prior context", "<@123456789012345678> missing content"],
+      mentions: [false, false],
+      patterns: ["^openclaw take over$"],
+      accepted: true,
+      botId: "123456789012345678",
+      hydrate: { content: "openclaw take over", native: false },
+      expectedText: "prior context\nopenclaw take over",
+    },
+  ])(
+    "preserves mention documents through a reply batch: $contents",
+    async ({
+      contents,
+      mentions,
+      patterns,
+      accepted,
+      botId = "openclaw-bot",
+      hydrate,
+      expectedText,
+    }) => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const channelId = "channel-bot-reply-batch";
+      const guildId = "guild-bot-reply-batch";
+      const client = createGuildTextClient(channelId);
+      client.fetchGuild = async () => {
+        throw new Error("Guild icon unavailable");
+      };
+      if (hydrate) {
+        const payload = makeMessage("m-batch-1", channelId, hydrate.content, {
+          author: { id: "relay-bot", bot: true, username: "Relay" },
+          mentionedUsers: hydrate.native ? [{ id: botId, username: "OpenClaw" }] : [],
+          type: MessageType.Reply,
+        });
+        const fetchMessage = vi
+          .spyOn(discordMessagesApi, "getChannelMessage")
+          .mockResolvedValue({ ...payload.rawData });
+        onTestFinished(() => fetchMessage.mockRestore());
+      }
+      const parent = makeMessage("m-batch-parent", channelId, "handoff", {
+        author: { id: botId, bot: true },
+      });
+      const events = contents.map((content, index) => {
+        const message = createDiscordMessage({
+          id: `m-batch-${index}`,
+          channelId,
+          content,
+          mentionedUsers: mentions[index] ? [{ id: botId }] : [],
+          type: MessageType.Reply,
+          referencedMessage: parent,
+          author: { id: "relay-bot", bot: true },
+        });
+        return createGuildEvent({ channelId, guildId, author: message.author, message });
+      });
+      const evaluated = createDeferred<DiscordPreflightResult | null>();
+      const preflightSpy = vi
+        .spyOn(preflightRuntime, "preflightDiscordMessage")
+        .mockImplementation(async (params) => {
+          const result = await preflightDiscordMessage(params);
+          evaluated.resolve(result);
+          return result;
+        });
+      onTestFinished(() => preflightSpy.mockRestore());
+      const processSpy = vi.mocked(processDiscordMessage).mockImplementation(async () => {});
+      onTestFinished(() => processSpy.mockRestore());
+      const dispatcher = createDiscordMessageDispatcher({
+        ...createPreflightArgs({
+          cfg: {
+            ...DEFAULT_PREFLIGHT_CFG,
+            messages: { inbound: { debounceMs: 20 }, groupChat: { mentionPatterns: patterns } },
+          },
+          discordConfig: { allowBots: "mentions", groupPolicy: "open" },
+          data: events[0]!,
+          client,
+        }),
+        botUserId: botId,
+        runtime: {
+          log: vi.fn(),
+          error: (...args) => evaluated.reject(new Error(args.join(" "))),
+          exit: vi.fn(),
+        },
+      });
+      onTestFinished(() => dispatcher.deactivate());
+      for (const event of events) {
+        await dispatcher(event, client);
+      }
+      await vi.advanceTimersByTimeAsync(20);
+      const result = await evaluated.promise;
+      if (accepted) {
+        expect(expectPreflightResult(result).message.id).toBe("m-batch-1");
+        if (expectedText) {
+          expect(expectPreflightResult(result).messageText).toBe(expectedText);
+        }
+      } else {
+        expect(result).toBeNull();
+      }
+    },
+  );
+
+  it.each([
+    { requireMention: false, transcript: "hey openclaw", accepted: true },
+    { requireMention: false, transcript: "hello everyone", accepted: false },
+  ])(
+    "gates bot audio replies by transcript: $requireMention, $transcript",
+    async ({ requireMention, transcript, accepted }) => {
+      transcribeFirstAudioMock.mockResolvedValue(transcript);
+      const channelId = "channel-bot-audio-mention";
+      const guildId = "guild-bot-audio-mention";
+      const message = makeMessage("m-bot-audio-mention", channelId, "", {
+        type: MessageType.Reply,
+        mentionedUsers: [{ id: "openclaw-bot" }],
+        referencedMessage: createDiscordMessage({
+          id: "m-audio-parent",
+          channelId,
+          content: "audio handoff",
+          author: { id: "openclaw-bot", bot: true },
+        }),
+        attachments: [VOICE_ATTACHMENT],
+        author: RELAY,
+      });
+
+      const result = await runGuildPreflight({
+        cfg: MENTION_CFG,
+        channelId,
+        guildId,
+        message,
+        discordConfig: { allowBots: "mentions" },
+        guildEntries: { [guildId]: { requireMention } },
+      });
+
+      if (accepted) {
+        const preflight = expectPreflightResult(result);
+        expect(preflight.effectiveWasMentioned).toBe(true);
+        expect(preflight.preflightAudioTranscript).toBe(transcript);
+      } else {
+        expect(result).toBeNull();
+      }
+      expect(transcribeFirstAudioMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("parses component mention tokens as independent Markdown documents", async () => {
+    const result = await runBotReply("component-documents", {
+      components: [
+        { type: ComponentType.TextDisplay, content: "~~~\nexample" },
+        { type: ComponentType.TextDisplay, content: "hi <@openclaw-bot>" },
+      ],
+    });
+    expect(expectPreflightResult(result).message.id).toBe("component-documents");
+  });
+
+  it.each([
+    {
+      name: "authoritative mention",
+      content: "hi <@123456789012345678>",
+      mentions: true,
+      accepted: true,
+    },
+    { name: "authoritative absence", content: "hi <@123456789012345678>", accepted: false },
+    {
+      name: "raw nickname mention fallback",
+      content: "hi <@!123456789012345678>",
+      unavailable: true,
+      accepted: true,
+    },
+    {
+      name: "escaped fallback token",
+      content: "example: \\<@123456789012345678>",
+      unavailable: true,
+      accepted: false,
+    },
+  ])(
+    "uses $name when hydrating mention metadata",
+    async ({ content, mentions, unavailable, accepted }) => {
+      const channelId = "channel-bot-hydration";
+      const botUserId = "123456789012345678";
+      const message = createDiscordMessage({ id: "1002", channelId, content, author: RELAY });
+      const client = createGuildTextClient(channelId);
+      client.rest = {
+        get: vi.fn(async () => {
+          if (unavailable) {
+            throw new Error("Discord REST unavailable");
+          }
+          return {
+            ...message.rawData,
+            mentions: mentions ? [{ id: botUserId, username: "OpenClaw", bot: true }] : [],
+          };
+        }),
+      } as unknown as DiscordClient["rest"];
+      const result = await runGuildPreflight({
+        channelId,
+        guildId: "guild-bot-hydration",
+        message,
+        client,
+        botUserId,
+        discordConfig: { allowBots: "mentions" },
+      });
+      if (accepted) {
+        expect(expectPreflightResult(result).message.id).toBe(message.id);
+      } else {
+        expect(result).toBeNull();
+      }
+    },
+  );
+
+  it("routes ordinary guild text control commands through authorization instead of dropping them", async () => {
+    const channelId = "channel-text-control-command";
+    const guildId = "guild-text-control-command";
+    const message = makeMessage("m-text-control-command", channelId, "/steer keep digging");
+
+    const result = await runGuildPreflight({
       channelId,
-      content: "hello <@999>",
-      mentionedUsers: [{ id: "999" }],
-      author: {
-        id: "user-1",
-        bot: false,
-        username: "Alice",
-      },
+      guildId,
+      message,
+      allowFrom: ["discord:user-1"],
+      guildEntries: allowedChannel(guildId, channelId, true),
     });
 
-    const result = await runIgnoreOtherMentionsPreflight({ channelId, guildId, message });
+    const preflight = expectPreflightResult(result);
+    expect(preflight.baseText).toBe("/steer keep digging");
+    expect(preflight.commandAuthorized).toBe(true);
+    expect(preflight.shouldRequireMention).toBe(true);
+    expect(preflight.shouldBypassMention).toBe(true);
+  });
+
+  it("still drops Discord native command echo messages", async () => {
+    const channelId = "channel-native-command-echo";
+    const guildId = "guild-native-command-echo";
+    const message = makeMessage("m-native-command-echo", channelId, "/steer keep digging", {
+      type: MessageType.ChatInputCommand,
+    });
+
+    const result = await runGuildPreflight({
+      channelId,
+      guildId,
+      message,
+      allowFrom: ["discord:user-1"],
+      guildEntries: allowedChannel(guildId, channelId, true),
+    });
 
     expect(result).toBeNull();
   });
 
-  it("does not drop @everyone messages when ignoreOtherMentions=true", async () => {
-    const channelId = "channel-other-mention-everyone";
-    const guildId = "guild-other-mention-everyone";
-    const message = createDiscordMessage({
-      id: "m-other-mention-everyone",
+  it("does not mask mention gating when bot id is missing but mention patterns can detect", async () => {
+    const channelId = "channel-missing-bot-id-mention-gate";
+    const guildId = "guild-missing-bot-id-mention-gate";
+    const message = makeMessage(
+      "m-missing-bot-id-mention-gate",
       channelId,
-      content: "@everyone heads up",
-      mentionedEveryone: true,
-      author: {
-        id: "user-1",
-        bot: false,
-        username: "Alice",
-      },
+      "general update without the configured mention",
+    );
+
+    const result = await preflightDiscordMessage({
+      ...createPreflightArgs({
+        cfg: MENTION_CFG,
+        discordConfig: {},
+        data: createGuildEvent({ channelId, guildId, author: message.author, message }),
+        client: createGuildTextClient(channelId),
+      }),
+      botUserId: undefined,
+      guildEntries: allowedChannel(guildId, channelId, true),
     });
 
-    const result = await runIgnoreOtherMentionsPreflight({ channelId, guildId, message });
-
-    expect(result).not.toBeNull();
-    expect(result?.hasAnyMention).toBe(true);
+    expect(result).toBeNull();
   });
 
-  it("ignores bot-sent @everyone mentions for detection", async () => {
+  it("treats @everyone as a mention when requireMention is true", async () => {
+    const channelId = "channel-everyone-mention";
+    const guildId = "guild-everyone-mention";
+    const message = createDiscordMessage({
+      id: "m-everyone-mention",
+      channelId,
+      content: "@everyone standup time!",
+      mentionedEveryone: true,
+      author: HUMAN,
+    });
+
+    const result = await runGuildPreflight({
+      channelId,
+      guildId,
+      message,
+      guildEntries: { [guildId]: { requireMention: true, ignoreOtherMentions: true } },
+    });
+
+    const preflight = expectPreflightResult(result);
+    expect(preflight.shouldRequireMention).toBe(true);
+    expect(preflight.effectiveWasMentioned).toBe(true);
+  });
+
+  it.each([
+    { threadAgents: undefined, peerId: "parent-1", mentionedAgentIds: ["analyst"] },
+    { threadAgents: ["writer"], peerId: "thread-1", mentionedAgentIds: ["writer"] },
+  ])(
+    "resolves group thread admission with exact entry $threadAgents",
+    async ({ threadAgents, peerId, mentionedAgentIds }) => {
+      const threadId = "thread-1";
+      const parentId = "parent-1";
+      const message = makeMessage(
+        "group-thread-admission",
+        threadId,
+        "@Analyst @Writer please review",
+        {
+          author: { id: "user-1", bot: false, username: "Pat" },
+        },
+      );
+      const result = await runGuildPreflight({
+        cfg: {
+          ...DEFAULT_PREFLIGHT_CFG,
+          agents: {
+            entries: {
+              primary: { identity: { name: "Primary" } },
+              analyst: { identity: { name: "Analyst" } },
+              writer: { identity: { name: "Writer" } },
+            },
+          },
+          bindings: [{ agentId: "primary", match: { channel: "discord" } }],
+          broadcast: {
+            [`discord:${parentId}`]: ["analyst"],
+            ...(threadAgents ? { [`discord:${threadId}`]: threadAgents } : {}),
+          },
+        },
+        client: createThreadClient({ threadId, parentId }),
+        channelId: threadId,
+        guildId: "guild-1",
+        message,
+        guildEntries: allowedChannel("guild-1", parentId, true),
+      });
+      const preflight = expectPreflightResult(result);
+      expect(preflight.groupThread?.peerId).toBe(peerId);
+      expect(preflight.groupThread?.mentionedAgentIds).toEqual(mentionedAgentIds);
+      expect(preflight.messageChannelId).toBe(threadId);
+      expect(preflight.effectiveWasMentioned).toBe(true);
+    },
+  );
+
+  it("uses fetched thread metadata during mention preflight", async () => {
+    const threadId = "thread-partial-owner";
+    const parentId = "parent-partial-owner";
+    const message = makeMessage("m-thread-partial-owner", threadId, "thread hello");
+    const result = await runGuildPreflight({
+      client: createThreadClient({ threadId, parentId }),
+      channelId: threadId,
+      guildId: "guild-1",
+      message,
+      includeGuildObject: false,
+      guildEntries: allowedChannel("guild-1", parentId, false),
+    });
+
+    const preflight = expectPreflightResult(result);
+    expect(preflight.threadParentId).toBe(parentId);
+    expect(preflight.shouldRequireMention).toBe(false);
+  });
+
+  it.each([
+    {
+      name: "another bot",
+      accepted: false,
+    },
+    {
+      name: "forwarded bot message",
+      forwarded: true,
+      accepted: true,
+    },
+    {
+      name: "explicit current-bot mention",
+      mentioned: true,
+      accepted: true,
+    },
+    {
+      name: "webhook bot",
+      webhookId: "webhook-1",
+      accepted: true,
+    },
+  ])(
+    "applies ignoreOtherMentions to $name",
+    async ({ forwarded, mentioned, webhookId, accepted }) => {
+      const channelId = "channel-other-bot-reply";
+      const message = createDiscordMessage({
+        id: "other-bot-reply",
+        channelId,
+        author: HUMAN,
+        content: mentioned ? "<@openclaw-bot> please weigh in" : "following up",
+        mentionedUsers: mentioned ? [{ id: "openclaw-bot" }] : [],
+        messageReference: forwarded
+          ? { type: MessageReferenceType.Forward, channel_id: channelId }
+          : undefined,
+        referencedMessage: createDiscordMessage({
+          id: "other-bot",
+          channelId,
+          content: "earlier answer",
+          webhookId,
+          author: { id: "other-bot", bot: true, username: "OtherBot" },
+        }),
+      });
+      const result = await runGuildPreflight({
+        channelId,
+        guildId: "guild-other-bot-reply",
+        message,
+        guildEntries: {
+          "guild-other-bot-reply": { requireMention: false, ignoreOtherMentions: true },
+        },
+      });
+      if (!accepted) {
+        expect(result).toBeNull();
+      } else {
+        expect(expectPreflightResult(result).message.id).toBe(message.id);
+        if (mentioned) {
+          expect(expectPreflightResult(result).effectiveWasMentioned).toBe(true);
+        }
+      }
+    },
+  );
+
+  it.each([
+    { kind: "document", body: "<media:document>", count: 0 },
+    { kind: "sticker", body: "<media:sticker>", count: 1 },
+    { kind: "image", body: "<media:image>", count: 4 },
+  ])(
+    "records bounded local $kind media in skipped guild history",
+    async ({ kind, body, count }) => {
+      const channelId = "channel-history";
+      const guildId = "guild-history";
+      const guildHistories = new Map();
+      const sticker = { id: "sticker-history", name: "history-sticker", format_type: 1 };
+      if (kind === "sticker") {
+        saveRemoteMediaMock.mockResolvedValueOnce({
+          id: "test-sticker",
+          path: "/tmp/openclaw-discord-test/sticker.png",
+          size: 5,
+          contentType: "image/png",
+        });
+      }
+      const message = makeMessage("history", channelId, "", {
+        attachments:
+          kind === "document"
+            ? [
+                {
+                  id: "document",
+                  url: "https://cdn.discordapp.com/attachments/1/history.pdf",
+                  filename: "history.pdf",
+                  content_type: "application/pdf",
+                },
+              ]
+            : kind === "image"
+              ? Array.from({ length: 4 }, (_, index) => ({
+                  id: `image-${index}`,
+                  url: `https://cdn.discordapp.com/attachments/1/history-${index}.png`,
+                  filename: `history-${index}.png`,
+                  content_type: "image/png",
+                }))
+              : [],
+        stickers: kind === "document" ? [] : [sticker],
+      });
+      const result = await runGuildPreflight({
+        channelId,
+        guildId,
+        message,
+        guildHistories,
+        historyLimit: 4,
+        guildEntries: allowedChannel(guildId, channelId, true),
+      });
+      expect(result).toBeNull();
+      const entries = guildHistories.get(channelId);
+      expect(entries).toHaveLength(1);
+      // Image attachments consume the media cap before the trailing sticker.
+      expect(entries[0]).toMatchObject({ sender: "Alice", messageId: "history" });
+      if (kind !== "image") {
+        expect(entries[0].body).toBe(body);
+      }
+      expect(saveRemoteMediaMock).toHaveBeenCalledTimes(count);
+      if (kind === "document") {
+        expect(entries[0].media).toBeUndefined();
+      } else {
+        expect(entries[0].media).toEqual(
+          Array.from({ length: count }, (_, index) => ({
+            path: `/tmp/openclaw-discord-test/${kind === "sticker" ? "sticker" : `history-${index}`}.png`,
+            contentType: "image/png",
+            kind,
+            messageId: "history",
+          })),
+        );
+      }
+    },
+  );
+
+  it("does not count bot-sent @everyone as a mention", async () => {
     const channelId = "channel-everyone-1";
     const guildId = "guild-everyone-1";
     const client = createGuildTextClient(channelId);
-    const message = createDiscordMessage({
-      id: "m-everyone-1",
-      channelId,
-      content: "@everyone heads up",
+    const message = makeMessage("m-everyone-1", channelId, "@everyone heads up", {
       mentionedEveryone: true,
-      author: {
-        id: "relay-bot-1",
-        bot: true,
-        username: "Relay",
-      },
+      author: RELAY,
     });
 
-    const result = await preflightDiscordMessage({
-      ...createPreflightArgs({
-        cfg: DEFAULT_PREFLIGHT_CFG,
-        discordConfig: {
-          allowBots: true,
-        } as DiscordConfig,
-        data: createGuildEvent({
-          channelId,
-          guildId,
-          author: message.author,
-          message,
-        }),
-        client,
-      }),
-      guildEntries: {
-        [guildId]: {
-          requireMention: false,
-        },
-      },
-    });
-
-    expect(result).not.toBeNull();
-    expect(result?.hasAnyMention).toBe(false);
-  });
-
-  it("uses attachment content_type for guild audio preflight mention detection", async () => {
-    transcribeFirstAudioMock.mockResolvedValue("hey openclaw");
-
-    const channelId = "channel-audio-1";
-    const client = createGuildTextClient(channelId);
-
-    const message = createDiscordMessage({
-      id: "m-audio-1",
+    const result = await runGuildPreflight({
+      discordConfig: { allowBots: true },
+      client,
       channelId,
-      content: "",
-      attachments: [
-        {
-          id: "att-1",
-          url: "https://cdn.discordapp.com/attachments/voice.ogg",
-          content_type: "audio/ogg",
-          filename: "voice.ogg",
-        },
-      ],
-      author: {
-        id: "user-1",
-        bot: false,
-        username: "Alice",
-      },
+      guildId,
+      message,
+      guildEntries: { [guildId]: { requireMention: false } },
     });
 
-    const result = await preflightDiscordMessage({
-      ...createPreflightArgs({
-        cfg: {
-          ...DEFAULT_PREFLIGHT_CFG,
-          messages: {
-            groupChat: {
-              mentionPatterns: ["openclaw"],
-            },
-          },
-        } as import("openclaw/plugin-sdk/config-runtime").OpenClawConfig,
-        discordConfig: {} as DiscordConfig,
-        data: createGuildEvent({
-          channelId,
-          guildId: "guild-1",
-          author: message.author,
-          message,
-        }),
-        client,
-      }),
-      guildEntries: {
-        "guild-1": {
-          channels: {
-            [channelId]: {
-              allow: true,
-              requireMention: true,
-            },
-          },
-        },
-      },
-    });
-
-    expect(transcribeFirstAudioMock).toHaveBeenCalledTimes(1);
-    expect(transcribeFirstAudioMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ctx: expect.objectContaining({
-          MediaUrls: ["https://cdn.discordapp.com/attachments/voice.ogg"],
-          MediaTypes: ["audio/ogg"],
-        }),
-      }),
-    );
-    expect(result).not.toBeNull();
-    expect(result?.wasMentioned).toBe(true);
+    const preflight = expectPreflightResult(result);
+    expect(preflight.hasAnyMention).toBe(false);
+    expect(preflight.effectiveWasMentioned).toBe(false);
   });
 
   it("does not transcribe guild audio from unauthorized members", async () => {
@@ -770,53 +1254,20 @@ describe("preflightDiscordMessage", () => {
     const guildId = "guild-audio-unauthorized-1";
     const client = createGuildTextClient(channelId);
 
-    const message = createDiscordMessage({
-      id: "m-audio-unauthorized-1",
-      channelId,
-      content: "",
-      attachments: [
-        {
-          id: "att-1",
-          url: "https://cdn.discordapp.com/attachments/voice.ogg",
-          content_type: "audio/ogg",
-          filename: "voice.ogg",
-        },
-      ],
-      author: {
-        id: "user-2",
-        bot: false,
-        username: "Mallory",
-      },
+    const message = makeMessage("m-audio-unauthorized-1", channelId, "", {
+      attachments: [VOICE_ATTACHMENT],
+      author: { id: "user-2", bot: false, username: "Mallory" },
     });
 
-    const result = await preflightDiscordMessage({
-      ...createPreflightArgs({
-        cfg: {
-          ...DEFAULT_PREFLIGHT_CFG,
-          messages: {
-            groupChat: {
-              mentionPatterns: ["openclaw"],
-            },
-          },
-        } as import("openclaw/plugin-sdk/config-runtime").OpenClawConfig,
-        discordConfig: {} as DiscordConfig,
-        data: createGuildEvent({
-          channelId,
-          guildId,
-          author: message.author,
-          message,
-        }),
-        client,
-      }),
+    const result = await runGuildPreflight({
+      cfg: MENTION_CFG,
+      client,
+      channelId,
+      guildId,
+      message,
       guildEntries: {
         [guildId]: {
-          channels: {
-            [channelId]: {
-              allow: true,
-              requireMention: true,
-              users: ["user-1"],
-            },
-          },
+          channels: { [channelId]: { enabled: true, requireMention: true, users: ["user-1"] } },
         },
       },
     });
@@ -824,138 +1275,23 @@ describe("preflightDiscordMessage", () => {
     expect(transcribeFirstAudioMock).not.toHaveBeenCalled();
     expect(result).toBeNull();
   });
-
-  it("drops guild message without mention when channel has configuredBinding and requireMention: true", async () => {
-    const conversationRuntime = await import("openclaw/plugin-sdk/conversation-runtime");
-    const channelId = "ch-binding-1";
-    const bindingRoute = {
-      bindingResolution: {
-        record: {
-          targetSessionKey: "agent:main:acp:binding:discord:default:abc",
-          targetKind: "session",
-        },
-      } as never,
-      route: { agentId: "main", matchedBy: "binding.channel" } as never,
-      boundSessionKey: "agent:main:acp:binding:discord:default:abc",
-      boundAgentId: "main",
-    };
-    const routeSpy = vi
-      .spyOn(conversationRuntime, "resolveConfiguredBindingRoute")
-      .mockReturnValue(bindingRoute);
-    const ensureSpy = vi
-      .spyOn(conversationRuntime, "ensureConfiguredBindingRouteReady")
-      .mockResolvedValue({ ok: true });
-
-    try {
-      const result = await runGuildPreflight({
-        channelId,
-        guildId: "guild-1",
-        message: createDiscordMessage({
-          id: "m-binding-1",
-          channelId,
-          content: "hello without mention",
-          author: { id: "user-1", bot: false, username: "alice" },
-        }),
-        discordConfig: {} as DiscordConfig,
-        guildEntries: {
-          "guild-1": { channels: { [channelId]: { allow: true, requireMention: true } } },
-        },
-      });
-      expect(result).toBeNull();
-    } finally {
-      routeSpy.mockRestore();
-      ensureSpy.mockRestore();
-    }
-  });
-
-  it("allows guild message with mention when channel has configuredBinding and requireMention: true", async () => {
-    const conversationRuntime = await import("openclaw/plugin-sdk/conversation-runtime");
-    const channelId = "ch-binding-2";
-    const bindingRoute = {
-      bindingResolution: {
-        record: {
-          targetSessionKey: "agent:main:acp:binding:discord:default:def",
-          targetKind: "session",
-        },
-      } as never,
-      route: { agentId: "main", matchedBy: "binding.channel" } as never,
-      boundSessionKey: "agent:main:acp:binding:discord:default:def",
-      boundAgentId: "main",
-    };
-    const routeSpy = vi
-      .spyOn(conversationRuntime, "resolveConfiguredBindingRoute")
-      .mockReturnValue(bindingRoute);
-    const ensureSpy = vi
-      .spyOn(conversationRuntime, "ensureConfiguredBindingRouteReady")
-      .mockResolvedValue({ ok: true });
-
-    try {
-      const result = await runGuildPreflight({
-        channelId,
-        guildId: "guild-1",
-        message: createDiscordMessage({
-          id: "m-binding-2",
-          channelId,
-          content: "hello <@openclaw-bot>",
-          author: { id: "user-1", bot: false, username: "alice" },
-          mentionedUsers: [{ id: "openclaw-bot" }],
-        }),
-        discordConfig: {} as DiscordConfig,
-        guildEntries: {
-          "guild-1": { channels: { [channelId]: { allow: true, requireMention: true } } },
-        },
-      });
-      expect(result).not.toBeNull();
-    } finally {
-      routeSpy.mockRestore();
-      ensureSpy.mockRestore();
-    }
-  });
 });
 
 describe("shouldIgnoreBoundThreadWebhookMessage", () => {
-  beforeEach(() => {
-    sessionBindingTesting.resetSessionBindingAdaptersForTests();
-    threadBindingTesting.resetThreadBindingsForTests();
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it("returns true when inbound webhook id matches the bound thread webhook", () => {
-    expect(
-      shouldIgnoreBoundThreadWebhookMessage({
-        webhookId: "wh-1",
-        threadBinding: createThreadBinding(),
-      }),
-    ).toBe(true);
-  });
-
-  it("returns false when webhook ids differ", () => {
-    expect(
-      shouldIgnoreBoundThreadWebhookMessage({
-        webhookId: "wh-other",
-        threadBinding: createThreadBinding(),
-      }),
-    ).toBe(false);
-  });
-
-  it("returns false when there is no bound thread webhook", () => {
-    expect(
-      shouldIgnoreBoundThreadWebhookMessage({
-        webhookId: "wh-1",
-        threadBinding: createThreadBinding({
-          metadata: {
-            webhookId: undefined,
-          },
-        }),
-      }),
-    ).toBe(false);
-  });
-
-  it("returns true for recently unbound thread webhook echoes", async () => {
-    const manager = createThreadBindingManager({
+  it("leaves a sent webhook identity suppressible after the Discord thread is unbound", async () => {
+    let nowMs = 1_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const manager = await createThreadBindingManager({
+      cfg: DEFAULT_PREFLIGHT_CFG,
       accountId: "default",
       persist: false,
       enableSweeper: false,
     });
+    onTestFinished(() => manager.stop());
     const binding = await manager.bindTarget({
       threadId: "thread-1",
       channelId: "parent-1",
@@ -966,18 +1302,54 @@ describe("shouldIgnoreBoundThreadWebhookMessage", () => {
       webhookToken: "tok-1",
     });
     expect(binding).not.toBeNull();
-
-    manager.unbindThread({
-      threadId: "thread-1",
-      sendFarewell: false,
+    recordOutboundMessageIdentity({
+      channel: "discord",
+      accountId: "default",
+      conversationId: "thread-1",
+      sourceId: "wh-1",
     });
 
+    nowMs += 30_000;
+    await manager.unbindThread({ threadId: "thread-1", sendFarewell: false });
+
     expect(
-      shouldIgnoreBoundThreadWebhookMessage({
+      isRecentOutboundMessageIdentity({
+        channel: "discord",
         accountId: "default",
-        threadId: "thread-1",
-        webhookId: "wh-1",
+        conversationId: "thread-1",
+        sourceId: "wh-1",
       }),
     ).toBe(true);
+    expect(shouldIgnoreBoundThreadWebhookMessage({ threadId: "thread-1", webhookId: "wh-1" })).toBe(
+      false,
+    );
+
+    const guildHistories = new Map();
+    const message = makeMessage(
+      "m-unbound-webhook-echo-1",
+      "thread-1",
+      "outbound webhook echo without a mention",
+      {
+        webhookId: "wh-1",
+        author: { id: "relay-bot-1", bot: true, username: "OpenClaw" },
+      },
+    );
+    const result = await runGuildPreflight({
+      discordConfig: { allowBots: true },
+      client: createThreadClient({ threadId: "thread-1", parentId: "parent-1" }),
+      threadBindings: manager,
+      channelId: "thread-1",
+      guildId: "guild-1",
+      message,
+      guildHistories,
+      historyLimit: 4,
+      guildEntries: {
+        "guild-1": { channels: { "parent-1": { enabled: true, requireMention: true } } },
+      },
+    });
+
+    expect(result).toBeNull();
+    expect(guildHistories.get("thread-1")).toBeUndefined();
   });
 });
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

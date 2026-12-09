@@ -1,33 +1,33 @@
+import { promoteMatrixDirectRoomCandidate } from "../direct-management.js";
 import {
   hasDirectMatrixMemberFlag,
   isStrictDirectMembership,
   readJoinedMatrixMembers,
 } from "../direct-room.js";
 import type { MatrixClient } from "../sdk.js";
+import { setBoundedMap } from "./bounded-cache.js";
 
 type DirectMessageCheck = {
   roomId: string;
-  senderId?: string;
-  selfUserId?: string;
+  senderId: string;
+  selfUserId: string;
+  joinedMembers?: string[];
 };
 
 type DirectRoomTrackerOptions = {
   log?: (message: string) => void;
+  isExplicitlyConfiguredRoom?: (roomId: string) => boolean | Promise<boolean>;
+  canPromoteRecentInvite?: (roomId: string) => boolean | Promise<boolean>;
+  canPromoteUnmappedStrictRoom?: (roomId: string) => boolean | Promise<boolean>;
+  shouldKeepLocallyPromotedDirectRoom?:
+    | ((roomId: string) => boolean | undefined | Promise<boolean | undefined>)
+    | undefined;
 };
 
 const DM_CACHE_TTL_MS = 30_000;
-const MAX_TRACKED_DM_ROOMS = 1024;
-const MAX_TRACKED_DM_MEMBER_FLAGS = 2048;
-
-function rememberBounded<T>(map: Map<string, T>, key: string, value: T): void {
-  map.set(key, value);
-  if (map.size > MAX_TRACKED_DM_ROOMS) {
-    const oldest = map.keys().next().value;
-    if (typeof oldest === "string") {
-      map.delete(oldest);
-    }
-  }
-}
+const RECENT_INVITE_TTL_MS = 30_000;
+const MAX_DM_ROOMS = 1024;
+const MAX_DM_MEMBER_FLAGS = 2048;
 
 export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTrackerOptions = {}) {
   const log = opts.log ?? (() => {});
@@ -35,21 +35,10 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
   // Once m.direct has seeded successfully, prefer the explicit cache over
   // re-enabling the broad 2-person fallback after a later transient failure.
   let hasSeededDmCache = false;
-  let cachedSelfUserId: string | null = null;
   const joinedMembersCache = new Map<string, { members: string[]; ts: number }>();
-  const directMemberFlagCache = new Map<string, { isDirect: boolean; ts: number }>();
-
-  const ensureSelfUserId = async (): Promise<string | null> => {
-    if (cachedSelfUserId) {
-      return cachedSelfUserId;
-    }
-    try {
-      cachedSelfUserId = await client.getUserId();
-    } catch {
-      cachedSelfUserId = null;
-    }
-    return cachedSelfUserId;
-  };
+  const directMemberFlagCache = new Map<string, { isDirect: boolean | null; ts: number }>();
+  const recentInviteCandidates = new Map<string, { remoteUserId: string; ts: number }>();
+  const locallyPromotedDirectRooms = new Map<string, { remoteUserId: string }>();
 
   const refreshDmCache = async (): Promise<void> => {
     const now = Date.now();
@@ -71,7 +60,7 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
       if (!normalized) {
         throw new Error("membership unavailable");
       }
-      rememberBounded(joinedMembersCache, roomId, { members: normalized, ts: now });
+      setBoundedMap(joinedMembersCache, roomId, { members: normalized, ts: now }, MAX_DM_ROOMS);
       return normalized;
     } catch (err) {
       log(`matrix: dm member lookup failed room=${roomId} (${String(err)})`);
@@ -82,10 +71,10 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
   const resolveDirectMemberFlag = async (
     roomId: string,
     userId?: string | null,
-  ): Promise<boolean> => {
+  ): Promise<boolean | null> => {
     const normalizedUserId = userId?.trim();
     if (!normalizedUserId) {
-      return false;
+      return null;
     }
     const cacheKey = `${roomId}\n${normalizedUserId}`;
     const cached = directMemberFlagCache.get(cacheKey);
@@ -94,8 +83,61 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
       return cached.isDirect;
     }
     const isDirect = await hasDirectMatrixMemberFlag(client, roomId, normalizedUserId);
-    rememberBounded(directMemberFlagCache, cacheKey, { isDirect, ts: now });
+    setBoundedMap(directMemberFlagCache, cacheKey, { isDirect, ts: now }, MAX_DM_MEMBER_FLAGS);
     return isDirect;
+  };
+
+  const hasRecentInviteCandidate = (roomId: string, remoteUserId?: string | null): boolean => {
+    const normalizedRemoteUserId = remoteUserId?.trim();
+    if (!normalizedRemoteUserId) {
+      return false;
+    }
+    const cached = recentInviteCandidates.get(roomId);
+    if (!cached) {
+      return false;
+    }
+    if (Date.now() - cached.ts >= RECENT_INVITE_TTL_MS) {
+      recentInviteCandidates.delete(roomId);
+      return false;
+    }
+    return cached.remoteUserId === normalizedRemoteUserId;
+  };
+
+  const roomPolicies = {
+    canPromoteRecentInvite: [true, false, "recent invite promotion veto"],
+    canPromoteUnmappedStrictRoom: [false, false, "unmapped strict room promotion veto"],
+    shouldKeepLocallyPromotedDirectRoom: [undefined, undefined, "local promotion keep-check"],
+    isExplicitlyConfiguredRoom: [false, true, "configured room check"],
+  } as const;
+  const checkRoomPolicy = async (key: keyof typeof roomPolicies, roomId: string) => {
+    const [fallback, onError, label] = roomPolicies[key];
+    try {
+      return (await opts[key]?.(roomId)) ?? fallback;
+    } catch (err) {
+      log(`matrix: ${label} failed room=${roomId} (${String(err)})`);
+      return onError;
+    }
+  };
+
+  const hasLocallyPromotedDirectRoom = (roomId: string, remoteUserId?: string | null): boolean => {
+    const normalizedRemoteUserId = remoteUserId?.trim();
+    if (!normalizedRemoteUserId) {
+      return false;
+    }
+    return locallyPromotedDirectRooms.get(roomId)?.remoteUserId === normalizedRemoteUserId;
+  };
+
+  const rememberLocallyPromotedDirectRoom = (roomId: string, remoteUserId: string): void => {
+    const normalizedRemoteUserId = remoteUserId.trim();
+    if (!normalizedRemoteUserId) {
+      return;
+    }
+    setBoundedMap(
+      locallyPromotedDirectRooms,
+      roomId,
+      { remoteUserId: normalizedRemoteUserId },
+      MAX_DM_ROOMS,
+    );
   };
 
   return {
@@ -109,10 +151,22 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
       lastDmUpdateMs = 0;
       log(`matrix: invalidated dm cache room=${roomId}`);
     },
+    rememberInvite: (roomId: string, remoteUserId: string): void => {
+      const normalizedRemoteUserId = remoteUserId.trim();
+      if (!normalizedRemoteUserId) {
+        return;
+      }
+      const invite = { remoteUserId: normalizedRemoteUserId, ts: Date.now() };
+      setBoundedMap(recentInviteCandidates, roomId, invite, MAX_DM_ROOMS);
+      log(`matrix: remembered invite candidate room=${roomId} sender=${normalizedRemoteUserId}`);
+    },
     isDirectMessage: async (params: DirectMessageCheck): Promise<boolean> => {
-      const { roomId, senderId } = params;
-      const selfUserId = params.selfUserId ?? (await ensureSelfUserId());
-      const joinedMembers = await resolveJoinedMembers(roomId);
+      const { roomId, senderId, selfUserId } = params;
+      if (await checkRoomPolicy("isExplicitlyConfiguredRoom", roomId)) {
+        log(`matrix: dm rejected via explicit room config room=${roomId}`);
+        return false;
+      }
+      const joinedMembers = params.joinedMembers ?? (await resolveJoinedMembers(roomId));
       const strictDirectMembership = isStrictDirectMembership({
         selfUserId,
         remoteUserId: senderId,
@@ -134,18 +188,60 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
       }
 
       if (strictDirectMembership) {
-        const directViaState =
-          (await resolveDirectMemberFlag(roomId, senderId)) ||
-          (await resolveDirectMemberFlag(roomId, selfUserId));
-        if (directViaState) {
+        const directViaSelf = await resolveDirectMemberFlag(roomId, selfUserId);
+        if (directViaSelf === true) {
           log(`matrix: dm detected via member state room=${roomId}`);
           return true;
+        }
+        if (directViaSelf === false) {
+          log(`matrix: dm rejected via member state room=${roomId}`);
+          return false;
         }
 
         if (!hasSeededDmCache) {
           log(
             `matrix: dm detected via exact 2-member fallback before dm cache seed room=${roomId}`,
           );
+          return true;
+        }
+
+        if (hasLocallyPromotedDirectRoom(roomId, senderId)) {
+          const shouldKeep = await checkRoomPolicy("shouldKeepLocallyPromotedDirectRoom", roomId);
+          if (shouldKeep !== false) {
+            log(`matrix: dm detected via local promotion room=${roomId}`);
+            return true;
+          }
+          locallyPromotedDirectRooms.delete(roomId);
+          log(`matrix: local promotion cleared room=${roomId}`);
+        }
+
+        const promoteDirectRoom = async (source: string): Promise<boolean> => {
+          const promotion = await promoteMatrixDirectRoomCandidate({
+            client,
+            remoteUserId: senderId,
+            roomId,
+            selfUserId,
+          });
+          if (promotion.classifyAsDirect) {
+            rememberLocallyPromotedDirectRoom(roomId, senderId);
+            log(
+              `matrix: dm detected via ${source} room=${roomId} reason=${promotion.reason} repaired=${String(promotion.repaired)}`,
+            );
+          }
+          return promotion.classifyAsDirect;
+        };
+
+        if (
+          hasRecentInviteCandidate(roomId, senderId) &&
+          (await checkRoomPolicy("canPromoteRecentInvite", roomId)) &&
+          (await promoteDirectRoom("recent invite"))
+        ) {
+          return true;
+        }
+        if (
+          (await checkRoomPolicy("canPromoteUnmappedStrictRoom", roomId)) &&
+          (await promoteDirectRoom("per-room strict fallback"))
+        ) {
           return true;
         }
       }

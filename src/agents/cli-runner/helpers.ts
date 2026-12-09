@@ -2,86 +2,183 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AgentTool } from "@mariozechner/pi-agent-core";
-import type { ImageContent } from "@mariozechner/pi-ai";
-import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
-import type { ThinkLevel } from "../../auto-reply/thinking.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import type { CliBackendConfig } from "../../config/types.js";
-import { MAX_IMAGE_BYTES } from "../../media/constants.js";
-import { buildTtsSystemPromptHint } from "../../tts/tts.js";
-import { buildModelAliasLines } from "../model-alias-lines.js";
+import { stripSystemPromptCacheBoundary } from "@openclaw/ai/internal/shared";
+import { fileStore } from "@openclaw/fs-safe/store";
+import { tempWorkspace } from "@openclaw/fs-safe/temp";
+import { MAX_IMAGE_BYTES } from "@openclaw/media-core/constants";
+import { extensionForMime } from "@openclaw/media-core/mime";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { isAcpRuntimeSpawnAvailable } from "../../acp/runtime/availability.js";
+import type { SourceReplyDeliveryMode } from "../../auto-reply/get-reply-options.types.js";
+import type { ChatType } from "../../channels/chat-type.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { sha256Hex } from "../../infra/crypto-digest.js";
+import { resolveRuntimeOsLabel } from "../../infra/os-summary.js";
+import { privateFileStore } from "../../infra/private-file-store.js";
+import { resolvePreferredOpenClawTmpDir } from "../../infra/tmp-openclaw-dir.js";
+import type { ImageContent } from "../../llm/types.js";
+import { isMeaningfulMediaFact, type MediaFact } from "../../media/media-facts.js";
+import type { PromptImageOrderEntry } from "../../media/prompt-image-order.js";
+import type { CliBackendConfig } from "../../plugins/cli-backend.types.js";
+import { listRegisteredPluginAgentPromptGuidance } from "../../plugins/command-registry-state.js";
+import type { UserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.types.js";
+import type { BootstrapMode } from "../bootstrap-mode.js";
+import { formatCliImageTurnContext } from "../cli-image-turn-correlation.js";
+import type { EmbeddedContextFile } from "../embedded-agent-helpers/context-file.js";
+import {
+  detectAndLoadPromptImages,
+  detectImageReferences,
+} from "../embedded-agent-runner/run/images.js";
+import type { MediaImageLayout } from "../embedded-agent-runner/run/prompt-image-metadata.js";
+import { resolveImageSanitizationLimits } from "../image-sanitization.js";
 import { resolveDefaultModelForAgent } from "../model-selection.js";
-import { resolveOwnerDisplaySetting } from "../owner-display.js";
-import type { EmbeddedContextFile } from "../pi-embedded-helpers.js";
-import { detectImageReferences, loadImageFromRef } from "../pi-embedded-runner/run/images.js";
-import type { SandboxFsBridge } from "../sandbox/fs-bridge.js";
+import type { AgentTool } from "../runtime/index.js";
 import { detectRuntimeShell } from "../shell-utils.js";
+import { buildConfiguredAgentSystemPrompt } from "../system-prompt-config.js";
 import { buildSystemPromptParams } from "../system-prompt-params.js";
-import { buildAgentSystemPrompt } from "../system-prompt.js";
-import { sanitizeImageBlocks } from "../tool-images.js";
-export { buildCliSupervisorScopeKey, resolveCliNoOutputTimeoutMs } from "./reliability.js";
+import type { SilentReplyPromptMode } from "../system-prompt.types.js";
+import { cliBackendLog } from "./log.js";
+import { formatTomlConfigOverride } from "./toml-inline.js";
 
-const CLI_RUN_QUEUE = new KeyedAsyncQueue();
-export function enqueueCliRun<T>(key: string, task: () => Promise<T>): Promise<T> {
-  return CLI_RUN_QUEUE.enqueue(key, task);
+const CLI_IMAGE_SWEEP_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+const CLI_IMAGE_SWEEP_RECURRENCE_MS = 24 * 60 * 60 * 1_000;
+const lastCliImageRootSweepMs = new Map<string, number>();
+
+export function isClaudeCliBackendId(providerId: string): boolean {
+  return normalizeOptionalLowercaseString(providerId) === "claude-cli";
 }
 
-export function buildSystemPrompt(params: {
+export function resolveCliRunQueueKey(params: {
+  backendId: string;
+  liveSession?: CliBackendConfig["liveSession"];
+  serialize?: boolean;
+  runId: string;
   workspaceDir: string;
+  cliSessionId?: string;
+  ownerKey?: string;
+}): string {
+  const requiresLiveSessionSerialization = params.liveSession !== undefined;
+  if (params.serialize === false && !requiresLiveSessionSerialization) {
+    return `${params.backendId}:${params.runId}`;
+  }
+  const ownerKey = params.ownerKey?.trim();
+  if (requiresLiveSessionSerialization && ownerKey) {
+    return `${params.backendId}:owner:${ownerKey}`;
+  }
+  if (isClaudeCliBackendId(params.backendId)) {
+    const sessionId = params.cliSessionId?.trim();
+    if (sessionId) {
+      return `${params.backendId}:session:${sessionId}`;
+    }
+    if (ownerKey) {
+      return `${params.backendId}:owner:${ownerKey}`;
+    }
+    const workspaceDir = params.workspaceDir.trim();
+    if (workspaceDir) {
+      return `${params.backendId}:workspace:${workspaceDir}`;
+    }
+  }
+  return params.backendId;
+}
+
+export function buildCliAgentSystemPrompt(params: {
+  preparedTtsPreferences?: import("../../tts/tts-preferences.js").PreparedTtsPreferences;
+  requesterProfileId?: string;
+  prepareSessionProjectGuidance?: () => Promise<string | undefined>;
+  workspaceDir: string;
+  cwd?: string;
   config?: OpenClawConfig;
-  defaultThinkLevel?: ThinkLevel;
+  preparedModelRuntime?: Parameters<
+    typeof buildConfiguredAgentSystemPrompt
+  >[0]["preparedModelRuntime"];
+  preparedRepoRoot?: string | null;
+  preparedGitCoauthorPrompt?: string;
+  preparedSessionEntry?: Parameters<typeof buildSystemPromptParams>[0]["preparedSessionEntry"];
   extraSystemPrompt?: string;
+  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
+  requireExplicitMessageTarget?: boolean;
+  silentReplyPromptMode?: SilentReplyPromptMode;
+  runtimeChannel?: string;
+  runtimeChatType?: ChatType;
+  runtimeCapabilities?: string[];
+  customInlineButtonHint?: boolean;
+  messageToolHints?: string[];
   ownerNumbers?: string[];
-  heartbeatPrompt?: string;
   docsPath?: string;
+  sourcePath?: string;
   tools: AgentTool[];
   contextFiles?: EmbeddedContextFile[];
+  bootstrap?: { bootstrapMode: BootstrapMode; bootstrapCompleted: boolean };
+  bootstrapTruncationNotice?: string;
+  skillsPrompt?: string;
   modelDisplay: string;
   agentId?: string;
+  sessionKey?: string;
+  sessionId?: string;
 }) {
+  const runtimeCwd = params.cwd?.trim() || params.workspaceDir;
   const defaultModelRef = resolveDefaultModelForAgent({
     cfg: params.config ?? {},
     agentId: params.agentId,
   });
-  const defaultModelLabel = `${defaultModelRef.provider}/${defaultModelRef.model}`;
-  const { runtimeInfo, userTimezone, userTime, userTimeFormat } = buildSystemPromptParams({
+  const defaultModelLabel =
+    defaultModelRef && `${defaultModelRef.provider}/${defaultModelRef.model}`;
+  const { runtimeInfo } = buildSystemPromptParams({
     config: params.config,
     agentId: params.agentId,
-    workspaceDir: params.workspaceDir,
-    cwd: process.cwd(),
+    workspaceDir: runtimeCwd,
+    cwd: runtimeCwd,
+    preparedRepoRoot: params.preparedRepoRoot,
+    preparedGitCoauthorPrompt: params.preparedGitCoauthorPrompt,
+    preparedSessionEntry: params.preparedSessionEntry,
+    requesterProfileId: params.requesterProfileId,
     runtime: {
+      sessionKey: params.sessionKey,
+      sessionId: params.sessionId,
       host: "openclaw",
-      os: `${os.type()} ${os.release()}`,
+      os: resolveRuntimeOsLabel(),
       arch: os.arch(),
       node: process.version,
       model: params.modelDisplay,
       defaultModel: defaultModelLabel,
       shell: detectRuntimeShell(),
+      channel: params.runtimeChannel,
+      chatType: params.runtimeChatType,
+      capabilities: params.runtimeCapabilities,
+      customInlineButtonHint: params.customInlineButtonHint,
+      blind: params.preparedSessionEntry?.blindPrompt,
     },
   });
-  const ttsHint = params.config ? buildTtsSystemPromptHint(params.config) : undefined;
-  const ownerDisplay = resolveOwnerDisplaySetting(params.config);
-  return buildAgentSystemPrompt({
+  return buildConfiguredAgentSystemPrompt({
+    config: params.config,
+    prepareSessionProjectGuidance: params.prepareSessionProjectGuidance,
+    preparedModelRuntime: params.preparedModelRuntime,
+    preparedTtsPreferences: params.preparedTtsPreferences,
+    agentId: params.agentId,
     workspaceDir: params.workspaceDir,
-    defaultThinkLevel: params.defaultThinkLevel,
+    runtimeCwd,
     extraSystemPrompt: params.extraSystemPrompt,
+    sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
+    requireExplicitMessageTarget: params.requireExplicitMessageTarget,
+    silentReplyPromptMode: params.silentReplyPromptMode,
     ownerNumbers: params.ownerNumbers,
-    ownerDisplay: ownerDisplay.ownerDisplay,
-    ownerDisplaySecret: ownerDisplay.ownerDisplaySecret,
     reasoningTagHint: false,
-    heartbeatPrompt: params.heartbeatPrompt,
     docsPath: params.docsPath,
-    acpEnabled: params.config?.acp?.enabled !== false,
+    sourcePath: params.sourcePath,
+    acpEnabled: isAcpRuntimeSpawnAvailable({ config: params.config }),
+    promptSurface: "cli_backend",
+    nativeCommandGuidanceLines: listRegisteredPluginAgentPromptGuidance({
+      surface: "cli_backend",
+    }),
     runtimeInfo,
+    messageToolHints: params.messageToolHints,
     toolNames: params.tools.map((tool) => tool.name),
-    modelAliasLines: buildModelAliasLines(params.config),
-    userTimezone,
-    userTime,
-    userTimeFormat,
+    messageTool: params.tools.find((tool) => tool.name.trim().toLowerCase() === "message"),
+    skillsPrompt: params.skillsPrompt,
     contextFiles: params.contextFiles,
-    ttsHint,
-    memoryCitationsMode: params.config?.memory?.citations,
+    bootstrapMode: params.bootstrap?.bootstrapMode,
+    bootstrapCompleted: params.bootstrap?.bootstrapCompleted,
+    bootstrapTruncationNotice: params.bootstrapTruncationNotice,
   });
 }
 
@@ -90,16 +187,9 @@ export function normalizeCliModel(modelId: string, backend: CliBackendConfig): s
   if (!trimmed) {
     return trimmed;
   }
-  const direct = backend.modelAliases?.[trimmed];
-  if (direct) {
-    return direct;
-  }
-  const lower = trimmed.toLowerCase();
-  const mapped = backend.modelAliases?.[lower];
-  if (mapped) {
-    return mapped;
-  }
-  return trimmed;
+  return (
+    backend.modelAliases?.[trimmed] || backend.modelAliases?.[trimmed.toLowerCase()] || trimmed
+  );
 }
 
 export function resolveSystemPromptUsage(params: {
@@ -108,17 +198,15 @@ export function resolveSystemPromptUsage(params: {
   systemPrompt?: string;
 }): string | null {
   const systemPrompt = params.systemPrompt?.trim();
-  if (!systemPrompt) {
-    return null;
-  }
   const when = params.backend.systemPromptWhen ?? "first";
-  if (when === "never") {
-    return null;
-  }
-  if (when === "first" && !params.isNewSession) {
-    return null;
-  }
-  if (!params.backend.systemPromptArg?.trim()) {
+  if (
+    !systemPrompt ||
+    when === "never" ||
+    (when === "first" && !params.isNewSession) ||
+    (!params.backend.systemPromptArg?.trim() &&
+      !params.backend.systemPromptFileArg?.trim() &&
+      !params.backend.systemPromptFileConfigKey?.trim())
+  ) {
     return null;
   }
   return systemPrompt;
@@ -130,112 +218,190 @@ export function resolveSessionIdToSend(params: {
 }): { sessionId?: string; isNew: boolean } {
   const mode = params.backend.sessionMode ?? "always";
   const existing = params.cliSessionId?.trim();
-  if (mode === "none") {
-    return { sessionId: undefined, isNew: !existing };
-  }
-  if (mode === "existing") {
-    return { sessionId: existing, isNew: !existing };
-  }
-  if (existing) {
-    return { sessionId: existing, isNew: false };
-  }
-  return { sessionId: crypto.randomUUID(), isNew: true };
+  const sessionId =
+    mode === "none" ? undefined : mode === "existing" || existing ? existing : crypto.randomUUID();
+  return { sessionId, isNew: !existing };
 }
 
 export function resolvePromptInput(params: { backend: CliBackendConfig; prompt: string }): {
   argsPrompt?: string;
   stdin?: string;
 } {
-  const inputMode = params.backend.input ?? "arg";
-  if (inputMode === "stdin") {
-    return { stdin: params.prompt };
-  }
-  if (params.backend.maxPromptArgChars && params.prompt.length > params.backend.maxPromptArgChars) {
+  if (
+    params.backend.input === "stdin" ||
+    (params.backend.maxPromptArgChars && params.prompt.length > params.backend.maxPromptArgChars)
+  ) {
     return { stdin: params.prompt };
   }
   return { argsPrompt: params.prompt };
 }
 
-function resolveImageExtension(mimeType: string): string {
-  const normalized = mimeType.toLowerCase();
-  if (normalized.includes("png")) {
-    return "png";
-  }
-  if (normalized.includes("jpeg") || normalized.includes("jpg")) {
-    return "jpg";
-  }
-  if (normalized.includes("gif")) {
-    return "gif";
-  }
-  if (normalized.includes("webp")) {
-    return "webp";
-  }
-  return "bin";
+function resolveCliImageFileName(image: ImageContent): string {
+  const ext = extensionForMime(image.mimeType) ?? ".bin";
+  return `${sha256Hex(`${image.mimeType}\0${image.data}`)}${ext}`;
 }
 
-export function appendImagePathsToPrompt(prompt: string, paths: string[]): string {
+async function sweepCliImageRoot(imageRoot: string): Promise<void> {
+  const nowMs = Date.now();
+  const lastSweep = lastCliImageRootSweepMs.get(imageRoot);
+  if (lastSweep !== undefined && nowMs - lastSweep < CLI_IMAGE_SWEEP_RECURRENCE_MS) {
+    return;
+  }
+  lastCliImageRootSweepMs.set(imageRoot, nowMs);
+  try {
+    await fileStore({ rootDir: imageRoot }).pruneExpired({ ttlMs: CLI_IMAGE_SWEEP_TTL_MS });
+  } catch (error) {
+    lastCliImageRootSweepMs.delete(imageRoot);
+    cliBackendLog.debug(`cli image cache sweep failed: ${String(error)}`);
+  }
+}
+
+function appendImagePathsToPrompt(prompt: string, paths: string[], prefix = ""): string {
   if (!paths.length) {
     return prompt;
   }
   const trimmed = prompt.trimEnd();
   const separator = trimmed ? "\n\n" : "";
-  return `${trimmed}${separator}${paths.join("\n")}`;
+  return `${trimmed}${separator}${paths.map((entry) => `${prefix}${entry}`).join("\n")}`;
 }
 
-export async function loadPromptRefImages(params: {
-  prompt: string;
+async function writeCliImages(params: {
+  backend: CliBackendConfig;
   workspaceDir: string;
-  maxBytes?: number;
-  workspaceOnly?: boolean;
-  sandbox?: { root: string; bridge: SandboxFsBridge };
-}): Promise<ImageContent[]> {
-  const refs = detectImageReferences(params.prompt);
-  if (refs.length === 0) {
-    return [];
+  images: ImageContent[];
+}): Promise<string[]> {
+  const imageRoot =
+    params.backend.imagePathScope === "workspace"
+      ? path.join(params.workspaceDir, ".openclaw-cli-images")
+      : path.join(resolvePreferredOpenClawTmpDir(), "openclaw-cli-images");
+  await fs.mkdir(imageRoot, { recursive: true, mode: 0o700 });
+  await sweepCliImageRoot(imageRoot);
+  const store = privateFileStore(imageRoot);
+  const paths: string[] = [];
+  for (const image of params.images) {
+    const fileName = resolveCliImageFileName(image);
+    const buffer = Buffer.from(image.data, "base64");
+    await store.writeText(fileName, buffer, { durable: false });
+    paths.push(store.path(fileName));
   }
-
-  const maxBytes = params.maxBytes ?? MAX_IMAGE_BYTES;
-  const seen = new Set<string>();
-  const images: ImageContent[] = [];
-  for (const ref of refs) {
-    const key = `${ref.type}:${ref.resolved}`;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    const image = await loadImageFromRef(ref, params.workspaceDir, {
-      maxBytes,
-      workspaceOnly: params.workspaceOnly,
-      sandbox: params.sandbox,
-    });
-    if (image) {
-      images.push(image);
-    }
-  }
-
-  const { images: sanitizedImages } = await sanitizeImageBlocks(images, "prompt:images", {
-    maxBytes,
-  });
-  return sanitizedImages;
+  // Keep content-addressed image paths stable across Claude CLI runs so prompt
+  // text and argv don't churn on every turn with fresh temp-dir suffixes.
+  return paths;
 }
 
-export async function writeCliImages(
-  images: ImageContent[],
-): Promise<{ paths: string[]; cleanup: () => Promise<void> }> {
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-cli-images-"));
-  const paths: string[] = [];
-  for (let i = 0; i < images.length; i += 1) {
-    const image = images[i];
-    const ext = resolveImageExtension(image.mimeType);
-    const filePath = path.join(tempDir, `image-${i + 1}.${ext}`);
-    const buffer = Buffer.from(image.data, "base64");
-    await fs.writeFile(filePath, buffer, { mode: 0o600 });
-    paths.push(filePath);
+export async function writeCliSystemPromptFile(params: {
+  backend: CliBackendConfig;
+  systemPrompt: string;
+}): Promise<{ filePath?: string; cleanup: () => Promise<void> }> {
+  if (
+    !params.backend.systemPromptFileArg?.trim() &&
+    !params.backend.systemPromptFileConfigKey?.trim()
+  ) {
+    return { cleanup: async () => {} };
   }
-  const cleanup = async () => {
-    await fs.rm(tempDir, { recursive: true, force: true });
+  const workspace = await tempWorkspace({
+    rootDir: resolvePreferredOpenClawTmpDir(),
+    prefix: "openclaw-cli-system-prompt-",
+  });
+  const filePath = await workspace.store.write(
+    "system-prompt.md",
+    stripSystemPromptCacheBoundary(params.systemPrompt),
+    { durable: false },
+  );
+  return {
+    filePath,
+    cleanup: () => workspace.cleanup().then(() => undefined),
   };
-  return { paths, cleanup };
+}
+
+type CliPromptImageInput = {
+  prompt: string;
+  imagePrompt?: string;
+  workspaceDir: string;
+  localRoots?: readonly string[];
+  /** Owning run config: its image limits apply to hydrated images. */
+  config?: OpenClawConfig;
+  images?: ImageContent[];
+  imageOrder?: PromptImageOrderEntry[];
+  mediaImageLayout?: MediaImageLayout;
+  media?: MediaFact[];
+  /** Steered input: its recorded media facts own image hydration. */
+  userTurnTranscriptRecorder?: Pick<UserTurnTranscriptRecorder, "resolveMessage">;
+};
+
+export async function loadCliPromptImages(params: CliPromptImageInput): Promise<ImageContent[]> {
+  const imagePrompt = params.imagePrompt ?? params.prompt;
+  const needsHydration =
+    params.imagePrompt !== undefined ||
+    params.userTurnTranscriptRecorder !== undefined ||
+    Boolean(params.media?.length) ||
+    Boolean(params.mediaImageLayout) ||
+    (!params.images?.length && detectImageReferences(imagePrompt).length > 0);
+  const imageResult = needsHydration
+    ? await detectAndLoadPromptImages({
+        prompt: imagePrompt,
+        media: params.media,
+        workspaceDir: params.workspaceDir,
+        model: { input: ["text", "image"] },
+        existingImages: params.images,
+        imageOrder: params.imageOrder,
+        mediaImageLayout: params.mediaImageLayout,
+        userTurnTranscriptRecorder: params.userTurnTranscriptRecorder,
+        maxBytes: MAX_IMAGE_BYTES,
+        maxDimensionPx: resolveImageSanitizationLimits(params.config).maxDimensionPx,
+        localRoots: params.localRoots,
+      })
+    : undefined;
+  if (imageResult?.failedMediaCount) {
+    throw new Error(
+      `failed to hydrate ${imageResult.failedMediaCount} structured image attachment(s) for CLI input`,
+    );
+  }
+  return imageResult?.images ?? params.images ?? [];
+}
+
+export async function prepareCliPromptImagePayload(
+  params: CliPromptImageInput & {
+    backend: CliBackendConfig;
+    imageTurnKey?: string;
+    /** Run-owned snapshot already inspected by the input gate; never reload its source paths. */
+    preparedImages?: ImageContent[];
+  },
+): Promise<{
+  prompt: string;
+  imagePaths?: string[];
+}> {
+  let prompt = params.prompt;
+  const resolvedImages = params.preparedImages ?? (await loadCliPromptImages(params));
+  const inlinePaths =
+    !params.backend.imageArg || params.backend.input === "stdin" || params.backend.imageArg === "@";
+  // Documents expand into model-facing text without an @image path. Correlate
+  // that native prompt with its persisted attachment turn just as for images.
+  if (
+    params.imageTurnKey &&
+    (params.media?.some(isMeaningfulMediaFact) || (resolvedImages.length && inlinePaths))
+  ) {
+    prompt = `${prompt.trimEnd()}\n\n${formatCliImageTurnContext(params.imageTurnKey)}`;
+  }
+  if (resolvedImages.length === 0) {
+    return { prompt };
+  }
+  const imagePaths = await writeCliImages({
+    backend: params.backend,
+    workspaceDir: params.workspaceDir,
+    images: resolvedImages,
+  });
+  if (inlinePaths) {
+    prompt = appendImagePathsToPrompt(
+      prompt,
+      imagePaths,
+      params.backend.imageArg === "@" ? "@" : "",
+    );
+  }
+  return {
+    prompt,
+    imagePaths,
+  };
 }
 
 export function buildCliArgs(params: {
@@ -244,41 +410,78 @@ export function buildCliArgs(params: {
   modelId: string;
   sessionId?: string;
   systemPrompt?: string | null;
+  systemPromptFilePath?: string;
   imagePaths?: string[];
   promptArg?: string;
   useResume: boolean;
+  forkResume?: boolean;
+  resumeAt?: string;
+  sendSystemPromptOnResume?: boolean;
 }): string[] {
   const args: string[] = [...params.baseArgs];
+  const shouldSendSystemPrompt =
+    !params.useResume ||
+    params.backend.systemPromptWhen === "always" ||
+    params.sendSystemPromptOnResume;
   if (params.backend.modelArg && params.modelId) {
     args.push(params.backend.modelArg, params.modelId);
   }
-  if (!params.useResume && params.systemPrompt && params.backend.systemPromptArg) {
-    args.push(params.backend.systemPromptArg, params.systemPrompt);
+  if (shouldSendSystemPrompt && params.systemPrompt) {
+    if (params.systemPromptFilePath && params.backend.systemPromptFileArg) {
+      args.push(params.backend.systemPromptFileArg, params.systemPromptFilePath);
+    } else if (params.systemPromptFilePath && params.backend.systemPromptFileConfigKey) {
+      args.push(
+        params.backend.systemPromptFileConfigArg ?? "-c",
+        formatTomlConfigOverride(
+          params.backend.systemPromptFileConfigKey,
+          params.systemPromptFilePath,
+        ),
+      );
+    } else if (params.backend.systemPromptArg) {
+      args.push(
+        params.backend.systemPromptArg,
+        stripSystemPromptCacheBoundary(params.systemPrompt),
+      );
+    }
   }
   if (!params.useResume && params.sessionId) {
-    if (params.backend.sessionArgs && params.backend.sessionArgs.length > 0) {
-      for (const entry of params.backend.sessionArgs) {
-        args.push(entry.replaceAll("{sessionId}", params.sessionId));
-      }
-    } else if (params.backend.sessionArg) {
-      args.push(params.backend.sessionArg, params.sessionId);
+    for (const entry of params.backend.sessionArgs ?? []) {
+      args.push(entry.replaceAll("{sessionId}", params.sessionId));
     }
   }
-  if (params.imagePaths && params.imagePaths.length > 0) {
-    const mode = params.backend.imageMode ?? "repeat";
-    const imageArg = params.backend.imageArg;
-    if (imageArg) {
-      if (mode === "list") {
-        args.push(imageArg, params.imagePaths.join(","));
-      } else {
-        for (const imagePath of params.imagePaths) {
-          args.push(imageArg, imagePath);
-        }
-      }
+  if (params.useResume && params.forkResume) {
+    if (!params.backend.forkArg) {
+      throw new Error("CLI backend does not support forked session resume");
     }
+    args.push(params.backend.forkArg);
+  }
+  if (params.resumeAt) {
+    if (!params.useResume || !params.backend.resumeAtArg) {
+      throw new Error("CLI backend does not support checkpointed session resume");
+    }
+    args.push(params.backend.resumeAtArg, params.resumeAt);
   }
   if (params.promptArg !== undefined) {
-    args.push(params.promptArg);
+    let replacedPromptPlaceholder = false;
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === "{prompt}") {
+        args[i] = params.promptArg;
+        replacedPromptPlaceholder = true;
+      }
+    }
+    if (!replacedPromptPlaceholder) {
+      args.push(params.promptArg);
+    }
+  }
+  const imageArg = params.backend.imageArg;
+  if (params.imagePaths?.length && imageArg && imageArg !== "@") {
+    if (params.backend.imageMode === "list") {
+      args.push(imageArg, params.imagePaths.join(","));
+    } else {
+      for (const imagePath of params.imagePaths) {
+        args.push(imageArg, imagePath);
+      }
+    }
   }
   return args;
 }

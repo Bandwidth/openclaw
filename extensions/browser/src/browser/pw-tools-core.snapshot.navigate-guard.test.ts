@@ -1,16 +1,68 @@
-import { describe, expect, it, vi } from "vitest";
-import { SsrFBlockedError } from "../infra/net/ssrf.js";
+import { SsrFBlockedError } from "openclaw/plugin-sdk/security-runtime";
+// Browser tests cover pw tools core.snapshot.navigate guard plugin behavior.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../test-support/browser-security.mock.js";
+import { BrowserTabNotFoundError } from "./errors.js";
 import { InvalidBrowserNavigationUrlError } from "./navigation-guard.js";
+import * as pwSessionConnection from "./pw-session-connection.js";
 import {
+  getPwToolsCoreNavigationGuardMocks,
   getPwToolsCoreSessionMocks,
   installPwToolsCoreTestHooks,
   setPwToolsCoreCurrentPage,
+  setPwToolsCoreDownloadCapture,
 } from "./pw-tools-core.test-harness.js";
 
 installPwToolsCoreTestHooks();
 const mod = await import("./pw-tools-core.snapshot.js");
 
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
+
+const target = { cdpUrl: "http://127.0.0.1:18792", targetId: "tab-1" };
+
+function prepareReconnect() {
+  const owner: { targetId?: string } = { targetId: "original-target" };
+  const originalPage = {
+    goto: vi.fn(async () => {
+      owner.targetId = undefined;
+      throw new Error("page.goto: Frame has been detached");
+    }),
+    url: vi.fn(() => "https://example.com/original"),
+    on: vi.fn(),
+    off: vi.fn(),
+  };
+  const replacementPage = {
+    goto: vi.fn(async () => {}),
+    url: vi.fn(() => "https://example.com/recovered"),
+    on: vi.fn(),
+    off: vi.fn(),
+  };
+  setPwToolsCoreCurrentPage(originalPage);
+  const reconnect = vi.spyOn(pwSessionConnection, "connectBrowser").mockImplementation(async () => {
+    owner.targetId = "replacement-target";
+    return {} as Awaited<ReturnType<typeof pwSessionConnection.connectBrowser>>;
+  });
+  return { owner, originalPage, replacementPage, reconnect };
+}
+
 describe("pw-tools-core.snapshot navigate guard", () => {
+  beforeEach(() => {
+    for (const key of PROXY_ENV_KEYS) {
+      vi.stubEnv(key, "");
+    }
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("blocks unsupported non-network URLs before page lookup", async () => {
     const goto = vi.fn(async () => {});
     setPwToolsCoreCurrentPage({
@@ -29,22 +81,120 @@ describe("pw-tools-core.snapshot navigate guard", () => {
     expect(goto).not.toHaveBeenCalled();
   });
 
-  it("navigates valid network URLs with clamped timeout", async () => {
-    const goto = vi.fn(async () => {});
+  it("cancels the navigation policy preflight before acquiring a page", async () => {
+    const controller = new AbortController();
+    const reason = new Error("navigation caller cancelled");
+    controller.abort(reason);
+
+    await expect(
+      mod.navigateViaPlaywright({
+        ...target,
+        url: "https://example.com",
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(getPwToolsCoreSessionMocks().getPageForTargetId).not.toHaveBeenCalled();
+  });
+
+  it("returns managed download metadata when navigation starts an attachment download", async () => {
+    const download = {
+      url: "https://example.com/export.csv",
+      suggestedFilename: "export.csv",
+      path: "/tmp/openclaw/downloads/export.csv",
+    };
+    const downloadCapture = {
+      armed: true,
+      promise: Promise.resolve(download),
+      cancel: vi.fn(),
+    };
+    setPwToolsCoreDownloadCapture(downloadCapture);
+    const page = {
+      goto: vi.fn(async () => {
+        throw new Error("page.goto: Download is starting");
+      }),
+      url: vi.fn(() => "https://example.com/start"),
+    };
+    setPwToolsCoreCurrentPage(page);
+
+    const result = await mod.navigateViaPlaywright({
+      ...target,
+      url: "https://example.com/export.csv",
+      ssrfPolicy: { allowPrivateNetwork: true },
+    });
+
+    expect(result).toEqual({ url: download.url, download });
+    expect(downloadCapture.cancel).not.toHaveBeenCalled();
+    expect(getPwToolsCoreSessionMocks().assertPageNavigationCompletedSafely).not.toHaveBeenCalled();
+    expect(
+      getPwToolsCoreNavigationGuardMocks().assertBrowserNavigationResultAllowed,
+    ).toHaveBeenCalledWith({
+      url: download.url,
+      ssrfPolicy: { allowPrivateNetwork: true },
+    });
+  });
+
+  it("handles capture timeouts that win before ordinary navigation settles", async () => {
+    const { promise: capture, reject: rejectCapture } = Promise.withResolvers<never>();
+    const downloadCapture = {
+      armed: true,
+      promise: capture,
+      cancel: vi.fn(),
+    };
+    setPwToolsCoreDownloadCapture(downloadCapture);
     setPwToolsCoreCurrentPage({
-      goto,
-      url: vi.fn(() => "https://example.com"),
+      goto: vi.fn(async () => {
+        rejectCapture(new Error("Timeout waiting for navigation download"));
+        await Promise.resolve();
+      }),
+      url: vi.fn(() => "https://example.com/final"),
     });
 
     const result = await mod.navigateViaPlaywright({
       cdpUrl: "http://127.0.0.1:18792",
-      url: "https://example.com",
-      timeoutMs: 10,
+      url: "https://example.com/final",
       ssrfPolicy: { allowPrivateNetwork: true },
     });
 
-    expect(goto).toHaveBeenCalledWith("https://example.com", { timeout: 1000 });
-    expect(result.url).toBe("https://example.com");
+    expect(result).toEqual({ url: "https://example.com/final" });
+    expect(downloadCapture.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the tab when captured navigation download resolves to a blocked URL", async () => {
+    const download = {
+      url: "http://127.0.0.1:18080/export.csv",
+      suggestedFilename: "export.csv",
+      path: "/tmp/openclaw/downloads/export.csv",
+    };
+    const downloadCapture = {
+      armed: true,
+      promise: Promise.resolve(download),
+      cancel: vi.fn(),
+    };
+    setPwToolsCoreDownloadCapture(downloadCapture);
+    const page = {
+      goto: vi.fn(async () => {
+        throw new Error("page.goto: Download is starting");
+      }),
+      url: vi.fn(() => "https://93.184.216.34/start"),
+    };
+    setPwToolsCoreCurrentPage(page);
+    getPwToolsCoreNavigationGuardMocks().assertBrowserNavigationResultAllowed.mockRejectedValueOnce(
+      new SsrFBlockedError("Blocked hostname or private/internal/special-use IP address"),
+    );
+
+    await expect(
+      mod.navigateViaPlaywright({
+        ...target,
+        url: "https://93.184.216.34/export.csv",
+        ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
+      }),
+    ).rejects.toBeInstanceOf(SsrFBlockedError);
+
+    expect(getPwToolsCoreSessionMocks().closeBlockedNavigationTarget).toHaveBeenCalledWith({
+      cdpUrl: "http://127.0.0.1:18792",
+      page,
+      targetId: "tab-1",
+    });
   });
 
   it("reconnects and retries once when navigation detaches frame", async () => {
@@ -58,8 +208,7 @@ describe("pw-tools-core.snapshot navigate guard", () => {
     });
 
     const result = await mod.navigateViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
+      ...target,
       url: "https://example.com/recovered",
       ssrfPolicy: { allowPrivateNetwork: true },
     });
@@ -69,39 +218,142 @@ describe("pw-tools-core.snapshot navigate guard", () => {
       1,
     );
     expect(getPwToolsCoreSessionMocks().forceDisconnectPlaywrightForTarget).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      reason: "retry navigate after detached frame",
+      ...target,
+      ssrfPolicy: { allowPrivateNetwork: true },
+      page: expect.objectContaining({ goto }),
     });
-    expect(goto).toHaveBeenCalledTimes(2);
+    expect(getPwToolsCoreSessionMocks().gotoPageWithNavigationGuard).toHaveBeenCalledTimes(2);
     expect(result.url).toBe("https://example.com/recovered");
   });
 
-  it("blocks private intermediate redirect hops during navigation", async () => {
-    const goto = vi.fn(async () => ({
-      request: () => ({
-        url: () => "https://93.184.216.34/final",
-        redirectedFrom: () => ({
-          url: () => "http://127.0.0.1:18080/internal-hop",
-          redirectedFrom: () => ({
-            url: () => "https://93.184.216.34/start",
-            redirectedFrom: () => null,
-          }),
+  it("rebinds a detached navigation to the same relay-owned tab after reconnect", async () => {
+    const { owner, originalPage, replacementPage, reconnect } = prepareReconnect();
+    const session = getPwToolsCoreSessionMocks();
+    session.getPageForTargetId
+      .mockResolvedValueOnce(originalPage)
+      .mockImplementationOnce(async () => {
+        const selected = (
+          session.getPageForTargetId.mock.calls.at(-1) as unknown[] | undefined
+        )?.[0] as { targetId?: string } | undefined;
+        if (selected?.targetId !== "replacement-target") {
+          throw new BrowserTabNotFoundError({ input: selected?.targetId });
+        }
+        return replacementPage;
+      });
+
+    try {
+      const navigation = {
+        cdpUrl: "http://127.0.0.1:18792",
+        targetId: "original-target",
+        url: "https://example.com/recovered",
+        resolveOperationTarget: () => owner.targetId,
+      };
+      const result = await mod.navigateViaPlaywright(navigation);
+
+      expect(reconnect).toHaveBeenCalledWith("http://127.0.0.1:18792", undefined, undefined);
+      expect(session.getPageForTargetId).toHaveBeenLastCalledWith(
+        expect.objectContaining({ targetId: "replacement-target" }),
+      );
+      expect(replacementPage.goto).toHaveBeenCalledTimes(1);
+      expect(session.gotoPageWithNavigationGuard).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          targetId: "replacement-target",
+          assertPageCurrent: expect.any(Function),
         }),
-      }),
-    }));
+      );
+      expect(session.assertPageNavigationCompletedSafely).toHaveBeenCalledWith(
+        expect.objectContaining({ targetId: "replacement-target" }),
+      );
+      expect(result.url).toBe("https://example.com/recovered");
+    } finally {
+      reconnect.mockRestore();
+    }
+  });
+
+  it.each([
+    { reason: "owner is revoked before selection", revokeDuringLookup: false },
+    { reason: "owner changes during the exact page lookup", revokeDuringLookup: true },
+  ])("rejects detached navigation when its $reason", async ({ revokeDuringLookup }) => {
+    const { owner, originalPage, replacementPage, reconnect } = prepareReconnect();
+    reconnect.mockImplementation(async () => {
+      owner.targetId = revokeDuringLookup ? "replacement-target" : undefined;
+      return {} as Awaited<ReturnType<typeof pwSessionConnection.connectBrowser>>;
+    });
+    const session = getPwToolsCoreSessionMocks();
+    session.getPageForTargetId.mockResolvedValueOnce(originalPage);
+    if (revokeDuringLookup) {
+      session.getPageForTargetId.mockImplementationOnce(async () => {
+        owner.targetId = "unrelated-target";
+        return replacementPage;
+      });
+    }
+
+    try {
+      await expect(
+        mod.navigateViaPlaywright({
+          cdpUrl: "http://127.0.0.1:18792",
+          targetId: "original-target",
+          url: "https://example.com/recovered",
+          resolveOperationTarget: () => owner.targetId,
+        }),
+      ).rejects.toBeInstanceOf(BrowserTabNotFoundError);
+
+      expect(replacementPage.goto).not.toHaveBeenCalled();
+      expect(session.getPageForTargetId).toHaveBeenCalledTimes(revokeDuringLookup ? 2 : 1);
+    } finally {
+      reconnect.mockRestore();
+    }
+  });
+
+  it("closes the replacement relay target when its retried navigation violates policy", async () => {
+    const { owner, originalPage, replacementPage, reconnect } = prepareReconnect();
+    const session = getPwToolsCoreSessionMocks();
+    session.getPageForTargetId
+      .mockResolvedValueOnce(originalPage)
+      .mockResolvedValueOnce(replacementPage);
+    session.assertPageNavigationCompletedSafely.mockRejectedValueOnce(
+      new SsrFBlockedError("blocked replacement navigation"),
+    );
+
+    try {
+      await expect(
+        mod.navigateViaPlaywright({
+          cdpUrl: "http://127.0.0.1:18792",
+          targetId: "original-target",
+          url: "https://example.com/recovered",
+          resolveOperationTarget: () => owner.targetId,
+        }),
+      ).rejects.toBeInstanceOf(SsrFBlockedError);
+
+      expect(session.closeBlockedNavigationTarget).toHaveBeenCalledWith({
+        cdpUrl: "http://127.0.0.1:18792",
+        page: replacementPage,
+        targetId: "replacement-target",
+      });
+    } finally {
+      reconnect.mockRestore();
+    }
+  });
+
+  it("does not close the tab when post-navigation rejection is not a policy deny", async () => {
+    // Non-policy errors (e.g. transient playwright failures) must not be
+    // treated as "we navigated to a blocked URL" — the tab stays open.
+    const goto = vi.fn(async () => ({ request: () => undefined }));
     setPwToolsCoreCurrentPage({
       goto,
-      url: vi.fn(() => "https://93.184.216.34/final"),
+      url: vi.fn(() => "https://example.com/final"),
     });
+    getPwToolsCoreSessionMocks().assertPageNavigationCompletedSafely.mockRejectedValueOnce(
+      new Error("transient playwright error"),
+    );
 
     await expect(
       mod.navigateViaPlaywright({
         cdpUrl: "http://127.0.0.1:18792",
-        url: "https://93.184.216.34/start",
+        url: "https://example.com/final",
       }),
-    ).rejects.toBeInstanceOf(SsrFBlockedError);
+    ).rejects.toThrow("transient playwright error");
 
-    expect(goto).toHaveBeenCalledTimes(1);
+    expect(getPwToolsCoreSessionMocks().closeBlockedNavigationTarget).not.toHaveBeenCalled();
   });
 });

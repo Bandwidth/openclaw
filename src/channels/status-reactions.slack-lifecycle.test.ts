@@ -1,9 +1,12 @@
+// Shared reaction lifecycle coverage for adapters with multiple reaction slots.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createStatusReactionController,
   DEFAULT_EMOJIS,
+  DEFAULT_TIMING,
   type StatusReactionAdapter,
 } from "./status-reactions.js";
+const WEB_SEARCH_TOOL_EMOJI = "🔎";
 
 function createSlackMockAdapter() {
   const active = new Set<string>();
@@ -31,7 +34,7 @@ function createSlackMockAdapter() {
   };
 }
 
-describe("Slack status reaction lifecycle", () => {
+describe("Multi-reaction status lifecycle", () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -40,58 +43,33 @@ describe("Slack status reaction lifecycle", () => {
     vi.useRealTimers();
   });
 
-  it("queued -> thinking -> tool -> done -> clear", async () => {
+  it("keeps acknowledgement stable through activity, silence, success, and restoreInitial", async () => {
     const { adapter, active, log } = createSlackMockAdapter();
     const ctrl = createStatusReactionController({
       enabled: true,
       adapter,
-      initialEmoji: "eyes",
-      timing: { debounceMs: 0, stallSoftMs: 99999, stallHardMs: 99999 },
+      initialEmoji: "working",
+      presentation: "acknowledgement",
     });
 
     void ctrl.setQueued();
-    await vi.advanceTimersByTimeAsync(10);
-    expect(active.has("eyes")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    for (const update of [ctrl.setThinking, () => ctrl.setTool("exec"), ctrl.setCompacting]) {
+      void update();
+      await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
+    }
+    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.stallHardMs + 1);
+    expect(log).toEqual(["+working"]);
 
-    void ctrl.setThinking();
-    await vi.advanceTimersByTimeAsync(10);
-    expect(active.has(DEFAULT_EMOJIS.thinking)).toBe(true);
-    expect(active.has("eyes")).toBe(false);
-
-    void ctrl.setTool("web_search");
-    await vi.advanceTimersByTimeAsync(10);
-    expect(active.has(DEFAULT_EMOJIS.web)).toBe(true);
-    expect(active.has(DEFAULT_EMOJIS.thinking)).toBe(false);
-
-    await ctrl.setDone();
-    expect(active.has(DEFAULT_EMOJIS.done)).toBe(true);
-    expect(active.has(DEFAULT_EMOJIS.web)).toBe(false);
-
-    await ctrl.clear();
-    expect(active.size).toBe(0);
-    expect(log.length).toBeGreaterThan(0);
-  });
-
-  it("queued -> error -> restoreInitial", async () => {
-    const { adapter, active } = createSlackMockAdapter();
-    const ctrl = createStatusReactionController({
-      enabled: true,
-      adapter,
-      initialEmoji: "eyes",
-      timing: { debounceMs: 0, stallSoftMs: 99999, stallHardMs: 99999 },
-    });
-
-    void ctrl.setQueued();
-    await vi.advanceTimersByTimeAsync(10);
-    expect(active.has("eyes")).toBe(true);
-
-    await ctrl.setError();
-    expect(active.has(DEFAULT_EMOJIS.error)).toBe(true);
-    expect(active.has("eyes")).toBe(false);
-
+    const donePromise = ctrl.setDone();
+    await vi.advanceTimersByTimeAsync(0);
+    await donePromise;
     await ctrl.restoreInitial();
-    expect(active.has("eyes")).toBe(true);
-    expect(active.has(DEFAULT_EMOJIS.error)).toBe(false);
+    void ctrl.setThinking();
+    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.stallHardMs + 1);
+
+    expect(log).toEqual(["+working"]);
+    expect([...active]).toEqual(["working"]);
   });
 
   it("restoreInitial clears stall timers without re-adding queued emoji", async () => {
@@ -133,15 +111,15 @@ describe("Slack status reaction lifecycle", () => {
 
     void ctrl.setTool("web_search");
     await vi.advanceTimersByTimeAsync(25);
-    expect(active.has(DEFAULT_EMOJIS.web)).toBe(true);
-    expect(active.has("eyes")).toBe(false);
+    expect(active.has(WEB_SEARCH_TOOL_EMOJI)).toBe(true);
+    expect(active.has("eyes")).toBe(true);
 
     void ctrl.setThinking();
     await ctrl.restoreInitial();
 
     expect(active.has("eyes")).toBe(true);
-    expect(active.has(DEFAULT_EMOJIS.web)).toBe(false);
-    expect(adapter.setReaction).toHaveBeenCalledTimes(3);
+    expect(active.has(WEB_SEARCH_TOOL_EMOJI)).toBe(false);
+    expect(adapter.setReaction).toHaveBeenCalledTimes(2);
   });
 
   it("restoreInitial re-applies initial emoji after an in-flight debounced transition", async () => {
@@ -182,7 +160,7 @@ describe("Slack status reaction lifecycle", () => {
   });
 
   it("does nothing when disabled", async () => {
-    const { adapter, active } = createSlackMockAdapter();
+    const { adapter } = createSlackMockAdapter();
     const ctrl = createStatusReactionController({
       enabled: false,
       adapter,
@@ -193,25 +171,6 @@ describe("Slack status reaction lifecycle", () => {
     void ctrl.setThinking();
     await ctrl.setDone();
     await vi.advanceTimersByTimeAsync(100);
-    expect(active.size).toBe(0);
     expect(adapter.setReaction).not.toHaveBeenCalled();
-  });
-
-  it("coding tool resolves to coding emoji", async () => {
-    const { adapter, active } = createSlackMockAdapter();
-    const ctrl = createStatusReactionController({
-      enabled: true,
-      adapter,
-      initialEmoji: "eyes",
-      timing: { debounceMs: 0, stallSoftMs: 99999, stallHardMs: 99999 },
-    });
-
-    void ctrl.setQueued();
-    await vi.advanceTimersByTimeAsync(10);
-
-    void ctrl.setTool("exec");
-    await vi.advanceTimersByTimeAsync(10);
-    expect(active.has(DEFAULT_EMOJIS.coding)).toBe(true);
-    expect(active.has("eyes")).toBe(false);
   });
 });

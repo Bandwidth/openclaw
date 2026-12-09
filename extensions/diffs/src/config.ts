@@ -1,6 +1,11 @@
-import { buildPluginConfigSchema } from "openclaw/plugin-sdk/core";
-import { z } from "openclaw/plugin-sdk/zod";
-import type { OpenClawPluginConfigSchema } from "../api.js";
+import { mapPluginConfigIssues } from "openclaw/plugin-sdk/extension-shared";
+import {
+  buildPluginConfigSchema,
+  type OpenClawPluginConfigSchema,
+} from "openclaw/plugin-sdk/plugin-entry";
+import { asFiniteNumber, asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { clampInt, clampNumber } from "openclaw/plugin-sdk/text-utility-runtime";
+import { z } from "zod";
 import {
   DIFF_IMAGE_QUALITY_PRESETS,
   DIFF_INDICATORS,
@@ -10,42 +15,12 @@ import {
   DIFF_THEMES,
   type DiffFileDefaults,
   type DiffImageQualityPreset,
-  type DiffIndicators,
-  type DiffLayout,
-  type DiffMode,
   type DiffOutputFormat,
-  type DiffPresentationDefaults,
-  type DiffTheme,
   type DiffToolDefaults,
 } from "./types.js";
+import { normalizeViewerBaseUrl } from "./url.js";
 
-type DiffsPluginConfig = {
-  defaults?: {
-    fontFamily?: string;
-    fontSize?: number;
-    lineSpacing?: number;
-    layout?: DiffLayout;
-    showLineNumbers?: boolean;
-    diffIndicators?: DiffIndicators;
-    wordWrap?: boolean;
-    background?: boolean;
-    theme?: DiffTheme;
-    fileFormat?: DiffOutputFormat;
-    fileQuality?: DiffImageQualityPreset;
-    fileScale?: number;
-    fileMaxWidth?: number;
-    format?: DiffOutputFormat;
-    // Backward-compatible aliases retained for existing configs.
-    imageFormat?: DiffOutputFormat;
-    imageQuality?: DiffImageQualityPreset;
-    imageScale?: number;
-    imageMaxWidth?: number;
-    mode?: DiffMode;
-  };
-  security?: {
-    allowRemoteViewer?: boolean;
-  };
-};
+type DiffsPluginConfig = z.input<typeof DiffsPluginJsonSchemaSource>;
 
 const DEFAULT_IMAGE_QUALITY_PROFILES = {
   standard: {
@@ -68,7 +43,7 @@ const DEFAULT_IMAGE_QUALITY_PROFILES = {
   { scale: number; maxWidth: number; maxPixels: number }
 >;
 
-export const DEFAULT_DIFFS_TOOL_DEFAULTS: DiffToolDefaults = {
+const DEFAULT_DIFFS_TOOL_DEFAULTS: DiffToolDefaults = {
   fontFamily: "Fira Code",
   fontSize: 15,
   lineSpacing: 1.6,
@@ -83,17 +58,36 @@ export const DEFAULT_DIFFS_TOOL_DEFAULTS: DiffToolDefaults = {
   fileScale: DEFAULT_IMAGE_QUALITY_PROFILES.standard.scale,
   fileMaxWidth: DEFAULT_IMAGE_QUALITY_PROFILES.standard.maxWidth,
   mode: "both",
+  ttlSeconds: 1800,
 };
 
-export type DiffsPluginSecurityConfig = {
-  allowRemoteViewer: boolean;
-};
-
-export const DEFAULT_DIFFS_PLUGIN_SECURITY: DiffsPluginSecurityConfig = {
+const DEFAULT_DIFFS_PLUGIN_SECURITY = {
   allowRemoteViewer: false,
 };
 
+const VIEWER_BASE_URL_JSON_SCHEMA = {
+  type: "string",
+  format: "uri",
+  pattern: "^[Hh][Tt][Tt][Pp][Ss]?://",
+  not: {
+    pattern: "[?#]",
+  },
+} as const satisfies Record<string, unknown>;
+
 const DiffsPluginJsonSchemaSource = z.strictObject({
+  viewerBaseUrl: z
+    .string()
+    .superRefine((value, ctx) => {
+      try {
+        normalizeViewerBaseUrl(value, "viewerBaseUrl");
+      } catch (error) {
+        ctx.addIssue({
+          code: "custom",
+          message: error instanceof Error ? error.message : "Invalid viewerBaseUrl",
+        });
+      }
+    })
+    .optional(),
   defaults: z
     .strictObject({
       fontFamily: z.string().default(DEFAULT_DIFFS_TOOL_DEFAULTS.fontFamily).optional(),
@@ -113,27 +107,33 @@ const DiffsPluginJsonSchemaSource = z.strictObject({
       wordWrap: z.boolean().default(DEFAULT_DIFFS_TOOL_DEFAULTS.wordWrap).optional(),
       background: z.boolean().default(DEFAULT_DIFFS_TOOL_DEFAULTS.background).optional(),
       theme: z.enum(DIFF_THEMES).default(DEFAULT_DIFFS_TOOL_DEFAULTS.theme).optional(),
-      fileFormat: z
+      fileFormat: z.enum(DIFF_OUTPUT_FORMATS).optional(),
+      format: z.enum(DIFF_OUTPUT_FORMATS).optional().describe("Deprecated alias for fileFormat."),
+      fileQuality: z.enum(DIFF_IMAGE_QUALITY_PRESETS).optional(),
+      fileScale: z.number().min(1).max(4).optional(),
+      fileMaxWidth: z.number().min(640).max(2400).optional(),
+      imageFormat: z
         .enum(DIFF_OUTPUT_FORMATS)
-        .default(DEFAULT_DIFFS_TOOL_DEFAULTS.fileFormat)
-        .optional(),
-      format: z.enum(DIFF_OUTPUT_FORMATS).optional(),
-      fileQuality: z
+        .optional()
+        .describe("Deprecated alias for fileFormat."),
+      imageQuality: z
         .enum(DIFF_IMAGE_QUALITY_PRESETS)
-        .default(DEFAULT_DIFFS_TOOL_DEFAULTS.fileQuality)
-        .optional(),
-      fileScale: z.number().min(1).max(4).default(DEFAULT_DIFFS_TOOL_DEFAULTS.fileScale).optional(),
-      fileMaxWidth: z
+        .optional()
+        .describe("Deprecated alias for fileQuality."),
+      imageScale: z.number().min(1).max(4).optional().describe("Deprecated alias for fileScale."),
+      imageMaxWidth: z
         .number()
         .min(640)
         .max(2400)
-        .default(DEFAULT_DIFFS_TOOL_DEFAULTS.fileMaxWidth)
-        .optional(),
-      imageFormat: z.enum(DIFF_OUTPUT_FORMATS).optional(),
-      imageQuality: z.enum(DIFF_IMAGE_QUALITY_PRESETS).optional(),
-      imageScale: z.number().min(1).max(4).optional(),
-      imageMaxWidth: z.number().min(640).max(2400).optional(),
+        .optional()
+        .describe("Deprecated alias for fileMaxWidth."),
       mode: z.enum(DIFF_MODES).default(DEFAULT_DIFFS_TOOL_DEFAULTS.mode).optional(),
+      ttlSeconds: z
+        .number()
+        .min(1)
+        .max(21_600)
+        .default(DEFAULT_DIFFS_TOOL_DEFAULTS.ttlSeconds)
+        .optional(),
     })
     .optional(),
   security: z
@@ -146,26 +146,47 @@ const DiffsPluginJsonSchemaSource = z.strictObject({
     .optional(),
 });
 
-export const diffsPluginConfigSchema: OpenClawPluginConfigSchema = buildPluginConfigSchema(
-  DiffsPluginJsonSchemaSource,
-  {
-    safeParse(value: unknown) {
-      if (value === undefined) {
-        return { success: true, data: undefined };
-      }
-      try {
-        return { success: true, data: resolveDiffsPluginDefaults(value) };
-      } catch (error) {
-        return {
-          success: false,
-          error: {
-            issues: [{ path: [], message: error instanceof Error ? error.message : String(error) }],
-          },
-        };
-      }
+const diffsPluginConfigSchemaBase = buildPluginConfigSchema(DiffsPluginJsonSchemaSource, {
+  safeParse(value: unknown) {
+    if (value === undefined) {
+      return { success: true, data: undefined };
+    }
+    const result = DiffsPluginJsonSchemaSource.safeParse(value);
+    if (result.success) {
+      return {
+        success: true,
+        data: buildDiffsPluginConfigShape(result.data),
+      };
+    }
+    return {
+      success: false,
+      error: {
+        issues: mapPluginConfigIssues(result.error.issues),
+      },
+    };
+  },
+});
+
+export const diffsPluginConfigSchema: OpenClawPluginConfigSchema = {
+  ...diffsPluginConfigSchemaBase,
+  jsonSchema: {
+    ...diffsPluginConfigSchemaBase.jsonSchema,
+    properties: {
+      ...(diffsPluginConfigSchemaBase.jsonSchema as { properties?: Record<string, unknown> })
+        .properties,
+      viewerBaseUrl: VIEWER_BASE_URL_JSON_SCHEMA,
     },
   },
-);
+};
+
+function buildDiffsPluginConfigShape(config: DiffsPluginConfig): DiffsPluginConfig {
+  const viewerBaseUrl = resolveDiffsPluginViewerBaseUrl(config);
+  return {
+    ...(viewerBaseUrl !== undefined ? { viewerBaseUrl } : {}),
+    ...(config.defaults !== undefined ? { defaults: resolveDiffsPluginDefaults(config) } : {}),
+    ...(config.security !== undefined ? { security: resolveDiffsPluginSecurity(config) } : {}),
+  };
+}
 
 export function resolveDiffsPluginDefaults(config: unknown): DiffToolDefaults {
   if (!config || typeof config !== "object" || Array.isArray(config)) {
@@ -179,66 +200,51 @@ export function resolveDiffsPluginDefaults(config: unknown): DiffToolDefaults {
 
   const fileQuality = normalizeFileQuality(defaults.fileQuality ?? defaults.imageQuality);
   const profile = DEFAULT_IMAGE_QUALITY_PROFILES[fileQuality];
+  const fileFormat =
+    defaults.fileFormat ??
+    (defaults.imageFormat !== undefined ? defaults.imageFormat : defaults.format);
 
   return {
     fontFamily: normalizeFontFamily(defaults.fontFamily),
-    fontSize: normalizeFontSize(defaults.fontSize),
-    lineSpacing: normalizeLineSpacing(defaults.lineSpacing),
-    layout: normalizeLayout(defaults.layout),
+    fontSize: normalizeDiffFontSize(defaults.fontSize),
+    lineSpacing: normalizeDiffLineSpacing(defaults.lineSpacing),
+    layout:
+      DIFF_LAYOUTS.find((value) => value === defaults.layout) ?? DEFAULT_DIFFS_TOOL_DEFAULTS.layout,
     showLineNumbers: defaults.showLineNumbers !== false,
-    diffIndicators: normalizeDiffIndicators(defaults.diffIndicators),
+    diffIndicators:
+      DIFF_INDICATORS.find((value) => value === defaults.diffIndicators) ??
+      DEFAULT_DIFFS_TOOL_DEFAULTS.diffIndicators,
     wordWrap: defaults.wordWrap !== false,
     background: defaults.background !== false,
-    theme: normalizeTheme(defaults.theme),
-    fileFormat: normalizeFileFormat(defaults.fileFormat ?? defaults.imageFormat ?? defaults.format),
+    theme:
+      DIFF_THEMES.find((value) => value === defaults.theme) ?? DEFAULT_DIFFS_TOOL_DEFAULTS.theme,
+    fileFormat: normalizeFileFormat(fileFormat),
     fileQuality,
     fileScale: normalizeFileScale(defaults.fileScale ?? defaults.imageScale, profile.scale),
     fileMaxWidth: normalizeFileMaxWidth(
       defaults.fileMaxWidth ?? defaults.imageMaxWidth,
       profile.maxWidth,
     ),
-    mode: normalizeMode(defaults.mode),
+    mode: DIFF_MODES.find((value) => value === defaults.mode) ?? DEFAULT_DIFFS_TOOL_DEFAULTS.mode,
+    ttlSeconds: normalizeTtlSeconds(defaults.ttlSeconds),
   };
 }
 
-export function resolveDiffsPluginSecurity(config: unknown): DiffsPluginSecurityConfig {
-  if (!config || typeof config !== "object" || Array.isArray(config)) {
-    return { ...DEFAULT_DIFFS_PLUGIN_SECURITY };
-  }
-
-  const security = (config as DiffsPluginConfig).security;
-  if (!security || typeof security !== "object" || Array.isArray(security)) {
-    return { ...DEFAULT_DIFFS_PLUGIN_SECURITY };
-  }
-
+export function resolveDiffsPluginSecurity(config: unknown) {
   return {
-    allowRemoteViewer: security.allowRemoteViewer === true,
+    allowRemoteViewer:
+      asOptionalRecord(asOptionalRecord(config)?.security)?.allowRemoteViewer === true,
   };
 }
 
-export function toPresentationDefaults(defaults: DiffToolDefaults): DiffPresentationDefaults {
-  const {
-    fontFamily,
-    fontSize,
-    lineSpacing,
-    layout,
-    showLineNumbers,
-    diffIndicators,
-    wordWrap,
-    background,
-    theme,
-  } = defaults;
-  return {
-    fontFamily,
-    fontSize,
-    lineSpacing,
-    layout,
-    showLineNumbers,
-    diffIndicators,
-    wordWrap,
-    background,
-    theme,
-  };
+export function resolveDiffsPluginViewerBaseUrl(config: unknown): string | undefined {
+  const viewerBaseUrl = asOptionalRecord(config)?.viewerBaseUrl;
+  if (typeof viewerBaseUrl !== "string") {
+    return undefined;
+  }
+
+  const normalized = viewerBaseUrl.trim();
+  return normalized ? normalizeViewerBaseUrl(normalized) : undefined;
 }
 
 function normalizeFontFamily(fontFamily?: string): string {
@@ -246,33 +252,12 @@ function normalizeFontFamily(fontFamily?: string): string {
   return normalized || DEFAULT_DIFFS_TOOL_DEFAULTS.fontFamily;
 }
 
-function normalizeFontSize(fontSize?: number): number {
-  if (fontSize === undefined || !Number.isFinite(fontSize)) {
-    return DEFAULT_DIFFS_TOOL_DEFAULTS.fontSize;
-  }
-  const rounded = Math.floor(fontSize);
-  return Math.min(Math.max(rounded, 10), 24);
+function normalizeDiffFontSize(fontSize?: number): number {
+  return clampInt(asFiniteNumber(fontSize) ?? DEFAULT_DIFFS_TOOL_DEFAULTS.fontSize, 10, 24);
 }
 
-function normalizeLineSpacing(lineSpacing?: number): number {
-  if (lineSpacing === undefined || !Number.isFinite(lineSpacing)) {
-    return DEFAULT_DIFFS_TOOL_DEFAULTS.lineSpacing;
-  }
-  return Math.min(Math.max(lineSpacing, 1), 3);
-}
-
-function normalizeLayout(layout?: DiffLayout): DiffLayout {
-  return layout && DIFF_LAYOUTS.includes(layout) ? layout : DEFAULT_DIFFS_TOOL_DEFAULTS.layout;
-}
-
-function normalizeDiffIndicators(diffIndicators?: DiffIndicators): DiffIndicators {
-  return diffIndicators && DIFF_INDICATORS.includes(diffIndicators)
-    ? diffIndicators
-    : DEFAULT_DIFFS_TOOL_DEFAULTS.diffIndicators;
-}
-
-function normalizeTheme(theme?: DiffTheme): DiffTheme {
-  return theme && DIFF_THEMES.includes(theme) ? theme : DEFAULT_DIFFS_TOOL_DEFAULTS.theme;
+function normalizeDiffLineSpacing(lineSpacing?: number): number {
+  return clampNumber(asFiniteNumber(lineSpacing) ?? DEFAULT_DIFFS_TOOL_DEFAULTS.lineSpacing, 1, 3);
 }
 
 function normalizeFileFormat(fileFormat?: DiffOutputFormat): DiffOutputFormat {
@@ -288,59 +273,33 @@ function normalizeFileQuality(fileQuality?: DiffImageQualityPreset): DiffImageQu
 }
 
 function normalizeFileScale(fileScale: number | undefined, fallback: number): number {
-  if (fileScale === undefined || !Number.isFinite(fileScale)) {
-    return fallback;
-  }
-  const rounded = Math.round(fileScale * 100) / 100;
-  return Math.min(Math.max(rounded, 1), 4);
+  const value = asFiniteNumber(fileScale);
+  return value === undefined ? fallback : clampNumber(Math.round(value * 100) / 100, 1, 4);
 }
 
 function normalizeFileMaxWidth(fileMaxWidth: number | undefined, fallback: number): number {
-  if (fileMaxWidth === undefined || !Number.isFinite(fileMaxWidth)) {
-    return fallback;
-  }
-  const rounded = Math.round(fileMaxWidth);
-  return Math.min(Math.max(rounded, 640), 2400);
+  const value = asFiniteNumber(fileMaxWidth);
+  return value === undefined ? fallback : clampNumber(Math.round(value), 640, 2400);
 }
 
-function normalizeMode(mode?: DiffMode): DiffMode {
-  return mode && DIFF_MODES.includes(mode) ? mode : DEFAULT_DIFFS_TOOL_DEFAULTS.mode;
+function normalizeTtlSeconds(ttlSeconds?: number): number {
+  return clampInt(asFiniteNumber(ttlSeconds) ?? DEFAULT_DIFFS_TOOL_DEFAULTS.ttlSeconds, 1, 21_600);
 }
 
-export function resolveDiffImageRenderOptions(params: {
-  defaults: DiffFileDefaults;
-  fileFormat?: DiffOutputFormat;
-  format?: DiffOutputFormat;
-  fileQuality?: DiffImageQualityPreset;
-  fileScale?: number;
-  fileMaxWidth?: number;
-  imageFormat?: DiffOutputFormat;
-  imageQuality?: DiffImageQualityPreset;
-  imageScale?: number;
-  imageMaxWidth?: number;
-}): {
-  format: DiffOutputFormat;
-  qualityPreset: DiffImageQualityPreset;
-  scale: number;
-  maxWidth: number;
-  maxPixels: number;
-} {
-  const format = normalizeFileFormat(
-    params.fileFormat ?? params.imageFormat ?? params.format ?? params.defaults.fileFormat,
-  );
-  const qualityOverrideProvided =
-    params.fileQuality !== undefined || params.imageQuality !== undefined;
-  const qualityPreset = normalizeFileQuality(
-    params.fileQuality ?? params.imageQuality ?? params.defaults.fileQuality,
-  );
+export function resolveDiffImageRenderOptions(
+  params: Partial<DiffFileDefaults> & { defaults: DiffFileDefaults },
+) {
+  const format = normalizeFileFormat(params.fileFormat ?? params.defaults.fileFormat);
+  const qualityOverrideProvided = params.fileQuality !== undefined;
+  const qualityPreset = normalizeFileQuality(params.fileQuality ?? params.defaults.fileQuality);
   const profile = DEFAULT_IMAGE_QUALITY_PROFILES[qualityPreset];
 
   const scale = normalizeFileScale(
-    params.fileScale ?? params.imageScale,
+    params.fileScale,
     qualityOverrideProvided ? profile.scale : params.defaults.fileScale,
   );
   const maxWidth = normalizeFileMaxWidth(
-    params.fileMaxWidth ?? params.imageMaxWidth,
+    params.fileMaxWidth,
     qualityOverrideProvided ? profile.maxWidth : params.defaults.fileMaxWidth,
   );
 

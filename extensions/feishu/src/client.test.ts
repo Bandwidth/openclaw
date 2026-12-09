@@ -1,107 +1,64 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTestPluginApi } from "../../../test/helpers/plugins/plugin-api.js";
-import { createPluginRuntimeMock } from "../../../test/helpers/plugins/plugin-runtime-mock.js";
-import type { OpenClawPluginApi } from "../runtime-api.js";
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { FEISHU_HTTP_TIMEOUT_MS } from "./client-timeout.js";
 import { FeishuConfigSchema } from "./config-schema.js";
-import type { FeishuConfig, ResolvedFeishuAccount } from "./types.js";
+import type { ResolvedFeishuAccount } from "./types.js";
 
-type CreateFeishuClient = typeof import("./client.js").createFeishuClient;
-type CreateFeishuWSClient = typeof import("./client.js").createFeishuWSClient;
-type ClearClientCache = typeof import("./client.js").clearClientCache;
-type SetFeishuClientRuntimeForTest = typeof import("./client.js").setFeishuClientRuntimeForTest;
+const effectGate = vi.hoisted(() => ({ prepare: undefined as (() => Promise<void>) | undefined }));
+vi.mock("openclaw/plugin-sdk/fetch-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/fetch-runtime")>();
+  return {
+    ...actual,
+    captureEffectAuthority: () => {
+      const authority = actual.captureEffectAuthority();
+      const prepare = effectGate.prepare;
+      if (!prepare) {
+        return authority;
+      }
+      return {
+        ...authority,
+        initiate: async <T>(effect: () => T | Promise<T>) => {
+          await prepare();
+          return authority.initiate(effect);
+        },
+      };
+    },
+  };
+});
 
-const clientCtorMock = vi.hoisted(() =>
-  vi.fn(function clientCtor() {
-    return { connected: true };
-  }),
-);
-const wsClientCtorMock = vi.hoisted(() =>
-  vi.fn(function wsClientCtor() {
-    return { connected: true };
-  }),
-);
-const httpsProxyAgentCtorMock = vi.hoisted(() =>
-  vi.fn(function httpsProxyAgentCtor(proxyUrl: string) {
-    return { proxyUrl };
-  }),
+const FEISHU_HTTP_TIMEOUT_ENV_VAR = "OPENCLAW_FEISHU_HTTP_TIMEOUT_MS";
+const sdkOrigin = "https://open.feishu.cn";
+
+type ClientModule = typeof import("./client.js");
+
+type HttpInstanceLike = {
+  request: (options?: Record<string, unknown>) => Promise<unknown>;
+  get: (url: string, options?: Record<string, unknown>) => Promise<unknown>;
+};
+type ClientOptions = { httpInstance: HttpInstanceLike; domain: number; agent?: unknown };
+const { clientCtorMock, wsClientCtorMock } = vi.hoisted(() => {
+  const makeConstructor = () =>
+    vi.fn(function (_options: ClientOptions) {
+      return { connected: true };
+    });
+  return { clientCtorMock: makeConstructor(), wsClientCtorMock: makeConstructor() };
+});
+const proxyAgentInstance = vi.hoisted(() => ({ proxied: true, destroy: vi.fn() }));
+const resolveProxyAgent = vi.hoisted(() =>
+  vi.fn<() => Promise<typeof proxyAgentInstance | undefined>>(),
 );
 const mockBaseHttpInstance = vi.hoisted(() => ({
-  request: vi.fn().mockResolvedValue({}),
+  defaults: {},
+  request: vi.fn(async (_options: Record<string, unknown>) => ({})),
   get: vi.fn().mockResolvedValue({}),
-  post: vi.fn().mockResolvedValue({}),
-  put: vi.fn().mockResolvedValue({}),
-  patch: vi.fn().mockResolvedValue({}),
-  delete: vi.fn().mockResolvedValue({}),
-  head: vi.fn().mockResolvedValue({}),
-  options: vi.fn().mockResolvedValue({}),
+  interceptors: { request: { use: vi.fn() } },
 }));
-const proxyEnvKeys = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"] as const;
-type ProxyEnvKey = (typeof proxyEnvKeys)[number];
-const registerFeishuDocToolsMock = vi.hoisted(() => vi.fn());
-const registerFeishuChatToolsMock = vi.hoisted(() => vi.fn());
-const registerFeishuWikiToolsMock = vi.hoisted(() => vi.fn());
-const registerFeishuDriveToolsMock = vi.hoisted(() => vi.fn());
-const registerFeishuPermToolsMock = vi.hoisted(() => vi.fn());
-const registerFeishuBitableToolsMock = vi.hoisted(() => vi.fn());
-const feishuPluginMock = vi.hoisted(() => ({ id: "feishu-test-plugin" }));
-const setFeishuRuntimeMock = vi.hoisted(() => vi.fn());
-const registerFeishuSubagentHooksMock = vi.hoisted(() => vi.fn());
-
-let createFeishuClient: CreateFeishuClient;
-let createFeishuWSClient: CreateFeishuWSClient;
-let clearClientCache: ClearClientCache;
-let setFeishuClientRuntimeForTest: SetFeishuClientRuntimeForTest;
-let FEISHU_HTTP_TIMEOUT_MS: number;
-let FEISHU_HTTP_TIMEOUT_MAX_MS: number;
-let FEISHU_HTTP_TIMEOUT_ENV_VAR: string;
-
-let priorProxyEnv: Partial<Record<ProxyEnvKey, string | undefined>> = {};
-let priorFeishuTimeoutEnv: string | undefined;
-
-vi.mock("./channel.js", () => ({
-  feishuPlugin: feishuPluginMock,
-}));
-
-vi.mock("./docx.js", () => ({
-  registerFeishuDocTools: registerFeishuDocToolsMock,
-}));
-
-vi.mock("./chat.js", () => ({
-  registerFeishuChatTools: registerFeishuChatToolsMock,
-}));
-
-vi.mock("./wiki.js", () => ({
-  registerFeishuWikiTools: registerFeishuWikiToolsMock,
-}));
-
-vi.mock("./drive.js", () => ({
-  registerFeishuDriveTools: registerFeishuDriveToolsMock,
-}));
-
-vi.mock("./perm.js", () => ({
-  registerFeishuPermTools: registerFeishuPermToolsMock,
-}));
-
-vi.mock("./bitable.js", () => ({
-  registerFeishuBitableTools: registerFeishuBitableToolsMock,
-}));
-
-vi.mock("./runtime.js", () => ({
-  setFeishuRuntime: setFeishuRuntimeMock,
-}));
-
-vi.mock("./subagent-hooks.js", () => ({
-  registerFeishuSubagentHooks: registerFeishuSubagentHooksMock,
-}));
-
-vi.mock("../../../src/channels/plugins/bundled.js", () => ({
-  bundledChannelPlugins: [],
-  bundledChannelSetupPlugins: [],
-}));
+let createFeishuClient: ClientModule["createFeishuClient"];
+let createFeishuWSClient: ClientModule["createFeishuWSClient"];
+let withFeishuRequestContext: (typeof import("./send-context.js"))["withFeishuRequestContext"];
 
 const baseAccount: ResolvedFeishuAccount = {
   accountId: "main",
-  selectionSource: "explicit",
   enabled: true,
   configured: true,
   appId: "app_123",
@@ -110,342 +67,248 @@ const baseAccount: ResolvedFeishuAccount = {
   config: FeishuConfigSchema.parse({}),
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+function createHttpInstance(
+  accountId: string,
+  domain?: Parameters<ClientModule["createFeishuClient"]>[0]["domain"],
+): HttpInstanceLike {
+  createFeishuClient({ appId: accountId, appSecret: "fixture-secret", accountId, domain });
+  return clientCtorMock.mock.lastCall![0].httpInstance;
 }
 
-type HttpInstanceLike = {
-  get: (url: string, options?: Record<string, unknown>) => Promise<unknown>;
-  post: (url: string, body?: unknown, options?: Record<string, unknown>) => Promise<unknown>;
-};
-
-function readCallOptions(
-  mock: { mock: { calls: unknown[][] } },
-  index = -1,
-): Record<string, unknown> {
-  const call = index < 0 ? mock.mock.calls.at(index)?.[0] : mock.mock.calls[index]?.[0];
-  return isRecord(call) ? call : {};
+function expectProxyRequest(url: string) {
+  expect(resolveProxyAgent).toHaveBeenCalledTimes(1);
+  expect(mockBaseHttpInstance.request).toHaveBeenCalledWith({
+    url,
+    timeout: FEISHU_HTTP_TIMEOUT_MS,
+    httpAgent: proxyAgentInstance,
+    httpsAgent: proxyAgentInstance,
+    proxy: false,
+  });
 }
 
-function firstWsClientOptions(): { agent?: unknown } {
-  const options = readCallOptions(wsClientCtorMock, 0);
-  return { agent: options.agent };
-}
-
-beforeAll(async () => {
-  vi.resetModules();
+beforeAll(() => {
   vi.doMock("@larksuiteoapi/node-sdk", () => ({
     AppType: { SelfBuild: "self" },
-    Domain: { Feishu: "https://open.feishu.cn", Lark: "https://open.larksuite.com" },
+    Domain: { Feishu: 0, Lark: 1 },
     LoggerLevel: { info: "info" },
     Client: clientCtorMock,
     WSClient: wsClientCtorMock,
     EventDispatcher: vi.fn(),
     defaultHttpInstance: mockBaseHttpInstance,
   }));
-  vi.doMock("https-proxy-agent", () => ({
-    HttpsProxyAgent: httpsProxyAgentCtorMock,
+  vi.doMock("openclaw/plugin-sdk/extension-shared", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("openclaw/plugin-sdk/extension-shared")>()),
+    resolveAmbientNodeProxyAgent: resolveProxyAgent,
   }));
-
-  ({
-    createFeishuClient,
-    createFeishuWSClient,
-    clearClientCache,
-    setFeishuClientRuntimeForTest,
-    FEISHU_HTTP_TIMEOUT_MS,
-    FEISHU_HTTP_TIMEOUT_MAX_MS,
-    FEISHU_HTTP_TIMEOUT_ENV_VAR,
-  } = await import("./client.js"));
 });
 
-beforeEach(() => {
-  priorProxyEnv = {};
-  priorFeishuTimeoutEnv = process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR];
-  delete process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR];
-  for (const key of proxyEnvKeys) {
-    priorProxyEnv[key] = process.env[key];
-    delete process.env[key];
-  }
+beforeEach(async () => {
+  resolveProxyAgent.mockReset().mockResolvedValue(undefined);
+  vi.stubEnv(FEISHU_HTTP_TIMEOUT_ENV_VAR, undefined);
+  vi.stubEnv("OPENCLAW_PROXY_ACTIVE", undefined);
   vi.clearAllMocks();
-  clearClientCache();
-  setFeishuClientRuntimeForTest({
-    sdk: {
-      AppType: { SelfBuild: "self" } as never,
-      Domain: {
-        Feishu: "https://open.feishu.cn",
-        Lark: "https://open.larksuite.com",
-      } as never,
-      LoggerLevel: { info: "info" } as never,
-      Client: clientCtorMock as never,
-      WSClient: wsClientCtorMock as never,
-      EventDispatcher: vi.fn() as never,
-      defaultHttpInstance: mockBaseHttpInstance as never,
-    },
-    HttpsProxyAgent: httpsProxyAgentCtorMock as never,
-  });
+  vi.resetModules();
+  ({ createFeishuClient, createFeishuWSClient } = await import("./client.js"));
+  ({ withFeishuRequestContext } = await import("./send-context.js"));
 });
 
-afterEach(() => {
-  for (const key of proxyEnvKeys) {
-    const value = priorProxyEnv[key];
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
+afterEach(() => vi.unstubAllEnvs());
+
+afterAll(() => {
+  vi.doUnmock("@larksuiteoapi/node-sdk");
+  vi.doUnmock("openclaw/plugin-sdk/extension-shared");
+  vi.resetModules();
+});
+
+describe("Feishu custom HTTPS API domains", () => {
+  const customDomain = "https://private.feishu.test:8443/reverse-proxy/";
+
+  function createCustomDomainHttpInstance(accountId: string): HttpInstanceLike {
+    const http = createHttpInstance(accountId, customDomain);
+    expect(clientCtorMock.mock.lastCall![0].domain).toBe(0);
+    return http;
   }
-  if (priorFeishuTimeoutEnv === undefined) {
-    delete process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR];
-  } else {
-    process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR] = priorFeishuTimeoutEnv;
-  }
-  setFeishuClientRuntimeForTest();
+
+  it.each(["file", "image"] as const)("normalizes %s uploads before routing", async (field) => {
+    const file = field === "file";
+    const httpInstance = createHttpInstance(`upload-${field}`, file ? customDomain : undefined);
+    const bytes = Buffer.from("pixels");
+    const path = `/open-apis/im/v1/${field}s${file ? "?folder=root" : ""}`;
+    const headers = { "Content-Type": "multipart/form-data", Authorization: "Bearer test-token" };
+    await httpInstance.request({
+      url: `${sdkOrigin}${path}`,
+      method: "POST",
+      headers,
+      data: file
+        ? { file_type: "stream", file_name: "proof.txt", file: bytes }
+        : { image_type: "message", image: bytes },
+    });
+    const delegated = mockBaseHttpInstance.request.mock.lastCall![0];
+    expect(delegated).toMatchObject({
+      url: `${file ? customDomain.slice(0, -1) : sdkOrigin}${path}`,
+      timeout: FEISHU_HTTP_TIMEOUT_MS,
+    });
+    expect(delegated.headers).toEqual(headers);
+    const form = delegated.data as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.get(`${field}_type`)).toBe(file ? "stream" : "message");
+    const media = form.get(field) as File;
+    expect(media).toBeInstanceOf(Blob);
+    expect(media.name).toBe(file ? "proof.txt" : "image.bin");
+    expect(Buffer.from(await media.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("does not rewrite an unrelated request origin", async () => {
+    const url = "https://open.feishu.cn.evil.test/open-apis/im/v1/messages";
+    await createCustomDomainHttpInstance("custom-domain-external").get(url);
+    expect(mockBaseHttpInstance.get).toHaveBeenCalledWith(url, { timeout: FEISHU_HTTP_TIMEOUT_MS });
+  });
+
+  it("keeps independent account transport origins isolated", async () => {
+    const first = createCustomDomainHttpInstance("custom-domain-first-account");
+    const second = createHttpInstance(
+      "custom-domain-second-account",
+      "https://another.feishu.test:9443/tenant",
+    );
+
+    await first.get(`${sdkOrigin}/open-apis/im/v1/chats/oc_first`);
+    await second.get(`${sdkOrigin}/open-apis/im/v1/chats/oc_second`);
+
+    expect(mockBaseHttpInstance.get.mock.calls.map((call) => call[0])).toEqual([
+      "https://private.feishu.test:8443/reverse-proxy/open-apis/im/v1/chats/oc_first",
+      "https://another.feishu.test:9443/tenant/open-apis/im/v1/chats/oc_second",
+    ]);
+  });
+
+  it("routes WebSocket discovery through its configured origin and proxy", async () => {
+    resolveProxyAgent.mockResolvedValueOnce(proxyAgentInstance);
+    await createFeishuWSClient({
+      ...baseAccount,
+      accountId: "custom-domain-websocket",
+      domain: customDomain,
+    });
+
+    const options = wsClientCtorMock.mock.lastCall![0];
+    expect(options.domain).toBe(0);
+    expect(options.agent).toBe(proxyAgentInstance);
+    const httpInstance = options.httpInstance;
+    await httpInstance.request({ url: `${sdkOrigin}/callback/ws/endpoint`, method: "post" });
+
+    expect(mockBaseHttpInstance.request).toHaveBeenCalledWith({
+      url: "https://private.feishu.test:8443/reverse-proxy/callback/ws/endpoint",
+      method: "post",
+      timeout: FEISHU_HTTP_TIMEOUT_MS,
+      httpAgent: proxyAgentInstance,
+      httpsAgent: proxyAgentInstance,
+      proxy: false,
+    });
+  });
+
+  it("preserves the existing Lark SDK domain and direct requests", async () => {
+    const http = createHttpInstance("official-domain-lark", "lark");
+    const url = "https://open.larksuite.com/open-apis/im/v1/messages";
+    expect(clientCtorMock.mock.lastCall![0].domain).toBe(1);
+    await http.get(url);
+    expect(mockBaseHttpInstance.get).toHaveBeenCalledWith(url, { timeout: FEISHU_HTTP_TIMEOUT_MS });
+  });
 });
 
 describe("createFeishuClient HTTP timeout", () => {
-  const getLastClientHttpInstance = (): HttpInstanceLike | undefined => {
-    const httpInstance = readCallOptions(clientCtorMock).httpInstance;
-    if (
-      isRecord(httpInstance) &&
-      typeof httpInstance.get === "function" &&
-      typeof httpInstance.post === "function"
-    ) {
-      return {
-        get: httpInstance.get as HttpInstanceLike["get"],
-        post: httpInstance.post as HttpInstanceLike["post"],
+  it.each([false, true])(
+    "rechecks the caller at the SDK handoff after effect preparation (retired=%s)",
+    async (retired) => {
+      const preparing = createDeferred();
+      const prepared = createDeferred();
+      const dispatched = createDeferred();
+      const response = createDeferred<{ code: number }>();
+      const caller = new AbortController();
+      const failure = new Error("Feishu caller retired");
+      effectGate.prepare = async () => {
+        preparing.resolve();
+        await prepared.promise;
       };
-    }
-    return undefined;
-  };
+      mockBaseHttpInstance.request.mockImplementationOnce(() => {
+        dispatched.resolve();
+        return response.promise;
+      });
+      const httpInstance = createHttpInstance(`effect-handoff-${retired}`);
+      const sending = withFeishuRequestContext(
+        () => caller.signal.throwIfAborted(),
+        () =>
+          httpInstance.request({
+            url: `${sdkOrigin}/open-apis/im/v1/messages`,
+            method: "POST",
+            data: { content: "hello" },
+          }),
+      ).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      );
+      try {
+        await Promise.race([
+          preparing.promise,
+          dispatched.promise.then(() => {
+            throw new Error("dispatched before preparation");
+          }),
+          sending.then(() => {
+            throw new Error("settled before preparation");
+          }),
+        ]);
+        expect(mockBaseHttpInstance.request).not.toHaveBeenCalled();
+        if (retired) {
+          caller.abort(failure);
+        }
+        prepared.resolve();
+        if (!retired) {
+          await dispatched.promise;
+          caller.abort(failure);
+        }
+        response.resolve({ code: 0 });
+        expect(await sending).toEqual(retired ? { error: failure } : { value: { code: 0 } });
+        expect(mockBaseHttpInstance.request).toHaveBeenCalledTimes(retired ? 0 : 1);
+      } finally {
+        prepared.resolve();
+        response.resolve({ code: 0 });
+        await sending;
+        mockBaseHttpInstance.request.mockReset().mockResolvedValue({});
+        effectGate.prepare = undefined;
+      }
+    },
+  );
 
-  const expectGetCallTimeout = async (timeout: number) => {
-    const httpInstance = getLastClientHttpInstance();
-    expect(httpInstance).toBeDefined();
-    await httpInstance?.get("https://example.com/api");
-    expect(mockBaseHttpInstance.get).toHaveBeenCalledWith(
-      "https://example.com/api",
-      expect.objectContaining({ timeout }),
+  it("leaves non-POST requests on the SDK multipart serialization path", async () => {
+    const httpInstance = createHttpInstance("multipart-upload-other-GET");
+    const data = { file_name: "drive.txt", file: Buffer.from("drive") };
+
+    await httpInstance.request({
+      url: `${sdkOrigin}/open-apis/im/v1/files`,
+      method: "GET",
+      headers: { "Content-Type": "multipart/form-data" },
+      data,
+    });
+
+    expect(mockBaseHttpInstance.request.mock.lastCall![0].data).toBe(data);
+  });
+
+  it("overrides request-level agents while managed proxy mode is active", async () => {
+    resolveProxyAgent.mockResolvedValueOnce(proxyAgentInstance);
+    process.env.OPENCLAW_PROXY_ACTIVE = "1";
+    const httpInstance = createHttpInstance("http-proxy-managed-agent");
+    await httpInstance.request({
+      url: "https://example.com/api",
+      httpAgent: { caller: "http" },
+      httpsAgent: { caller: "https" },
+    });
+    expectProxyRequest("https://example.com/api");
+  });
+
+  it("fails closed when the managed proxy resolver returns no agent", async () => {
+    process.env.OPENCLAW_PROXY_ACTIVE = "1";
+
+    const httpInstance = createHttpInstance("http-proxy-managed-failure");
+    await expect(httpInstance.request({ url: "https://example.com/api" })).rejects.toThrow(
+      "Feishu managed proxy is active but no proxy agent could be created",
     );
-  };
-
-  it("passes a custom httpInstance with default timeout to Lark.Client", () => {
-    createFeishuClient({ appId: "app_1", appSecret: "secret_1", accountId: "timeout-test" }); // pragma: allowlist secret
-
-    expect(readCallOptions(clientCtorMock).httpInstance).toBeDefined();
-  });
-
-  it("injects default timeout into HTTP request options", async () => {
-    createFeishuClient({ appId: "app_2", appSecret: "secret_2", accountId: "timeout-inject" }); // pragma: allowlist secret
-
-    const httpInstance = getLastClientHttpInstance();
-
-    expect(httpInstance).toBeDefined();
-    await httpInstance?.post(
-      "https://example.com/api",
-      { data: 1 },
-      { headers: { "X-Custom": "yes" } },
-    );
-
-    expect(mockBaseHttpInstance.post).toHaveBeenCalledWith(
-      "https://example.com/api",
-      { data: 1 },
-      expect.objectContaining({ timeout: FEISHU_HTTP_TIMEOUT_MS, headers: { "X-Custom": "yes" } }),
-    );
-  });
-
-  it("allows explicit timeout override per-request", async () => {
-    createFeishuClient({ appId: "app_3", appSecret: "secret_3", accountId: "timeout-override" }); // pragma: allowlist secret
-
-    const httpInstance = getLastClientHttpInstance();
-
-    expect(httpInstance).toBeDefined();
-    await httpInstance?.get("https://example.com/api", { timeout: 5_000 });
-
-    expect(mockBaseHttpInstance.get).toHaveBeenCalledWith(
-      "https://example.com/api",
-      expect.objectContaining({ timeout: 5_000 }),
-    );
-  });
-
-  it("uses config-configured default timeout when provided", async () => {
-    createFeishuClient({
-      appId: "app_4",
-      appSecret: "secret_4", // pragma: allowlist secret
-      accountId: "timeout-config",
-      config: { httpTimeoutMs: 45_000 },
-    });
-
-    await expectGetCallTimeout(45_000);
-  });
-
-  it("falls back to default timeout when configured timeout is invalid", async () => {
-    createFeishuClient({
-      appId: "app_5",
-      appSecret: "secret_5", // pragma: allowlist secret
-      accountId: "timeout-config-invalid",
-      config: { httpTimeoutMs: -1 },
-    });
-
-    await expectGetCallTimeout(FEISHU_HTTP_TIMEOUT_MS);
-  });
-
-  it("uses env timeout override when provided and no direct timeout is set", async () => {
-    process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR] = "60000";
-
-    createFeishuClient({
-      appId: "app_8",
-      appSecret: "secret_8", // pragma: allowlist secret
-      accountId: "timeout-env-override",
-      config: { httpTimeoutMs: 45_000 },
-    });
-
-    await expectGetCallTimeout(60_000);
-  });
-
-  it("prefers direct timeout over env override", async () => {
-    process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR] = "60000";
-
-    createFeishuClient({
-      appId: "app_10",
-      appSecret: "secret_10", // pragma: allowlist secret
-      accountId: "timeout-direct-override",
-      httpTimeoutMs: 120_000,
-      config: { httpTimeoutMs: 45_000 },
-    });
-
-    await expectGetCallTimeout(120_000);
-  });
-
-  it("clamps env timeout override to max bound", async () => {
-    process.env[FEISHU_HTTP_TIMEOUT_ENV_VAR] = String(FEISHU_HTTP_TIMEOUT_MAX_MS + 123_456);
-
-    createFeishuClient({
-      appId: "app_9",
-      appSecret: "secret_9", // pragma: allowlist secret
-      accountId: "timeout-env-clamp",
-    });
-
-    await expectGetCallTimeout(FEISHU_HTTP_TIMEOUT_MAX_MS);
-  });
-
-  it("recreates cached client when configured timeout changes", async () => {
-    createFeishuClient({
-      appId: "app_6",
-      appSecret: "secret_6", // pragma: allowlist secret
-      accountId: "timeout-cache-change",
-      config: { httpTimeoutMs: 30_000 },
-    });
-    createFeishuClient({
-      appId: "app_6",
-      appSecret: "secret_6", // pragma: allowlist secret
-      accountId: "timeout-cache-change",
-      config: { httpTimeoutMs: 45_000 },
-    });
-
-    expect(clientCtorMock.mock.calls.length).toBe(2);
-    const httpInstance = getLastClientHttpInstance();
-    expect(httpInstance).toBeDefined();
-    await httpInstance?.get("https://example.com/api");
-
-    expect(mockBaseHttpInstance.get).toHaveBeenCalledWith(
-      "https://example.com/api",
-      expect.objectContaining({ timeout: 45_000 }),
-    );
-  });
-});
-
-describe("feishu plugin register", () => {
-  it("registers the Feishu channel, tools, and subagent hooks", async () => {
-    const { default: plugin } = await import("../index.js");
-    const registerChannel = vi.fn();
-    const api = createTestPluginApi({
-      id: "feishu-test",
-      name: "Feishu Test",
-      source: "local",
-      runtime: createPluginRuntimeMock(),
-      on: vi.fn(),
-      config: {},
-      registerChannel,
-    });
-
-    plugin.register(api);
-
-    expect(setFeishuRuntimeMock).toHaveBeenCalledWith(api.runtime);
-    expect(registerChannel).toHaveBeenCalledTimes(1);
-    expect(registerChannel).toHaveBeenCalledWith({ plugin: feishuPluginMock });
-    expect(registerFeishuSubagentHooksMock).toHaveBeenCalledWith(api);
-    expect(registerFeishuDocToolsMock).toHaveBeenCalledWith(api);
-    expect(registerFeishuChatToolsMock).toHaveBeenCalledWith(api);
-    expect(registerFeishuWikiToolsMock).toHaveBeenCalledWith(api);
-    expect(registerFeishuDriveToolsMock).toHaveBeenCalledWith(api);
-    expect(registerFeishuPermToolsMock).toHaveBeenCalledWith(api);
-    expect(registerFeishuBitableToolsMock).toHaveBeenCalledWith(api);
-  });
-});
-
-describe("createFeishuWSClient proxy handling", () => {
-  it("does not set a ws proxy agent when proxy env is absent", () => {
-    createFeishuWSClient(baseAccount);
-
-    expect(httpsProxyAgentCtorMock).not.toHaveBeenCalled();
-    const options = firstWsClientOptions();
-    expect(options.agent).toBeUndefined();
-  });
-
-  it("uses proxy env precedence: https_proxy first, then HTTPS_PROXY, then http_proxy/HTTP_PROXY", () => {
-    // NOTE: On Windows, environment variables are case-insensitive, so it's not
-    // possible to set both https_proxy and HTTPS_PROXY to different values.
-    // Keep this test cross-platform by asserting precedence via mutually-exclusive
-    // setups.
-    process.env.https_proxy = "http://lower-https:8001";
-    process.env.http_proxy = "http://lower-http:8003";
-    process.env.HTTP_PROXY = "http://upper-http:8004";
-
-    createFeishuWSClient(baseAccount);
-
-    // On Windows env keys are case-insensitive, so setting HTTPS_PROXY may
-    // overwrite https_proxy. We assert https proxies still win over http.
-    const expectedProxy = process.env.https_proxy || process.env.HTTPS_PROXY;
-    expect(expectedProxy).toBeTruthy();
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledTimes(1);
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledWith(expectedProxy);
-    const options = firstWsClientOptions();
-    expect(options.agent).toEqual({ proxyUrl: expectedProxy });
-  });
-
-  it("accepts lowercase https_proxy when it is the configured HTTPS proxy var", () => {
-    process.env.https_proxy = "http://lower-https:8001";
-
-    createFeishuWSClient(baseAccount);
-
-    const expectedHttpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY;
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledTimes(1);
-    expect(expectedHttpsProxy).toBeTruthy();
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledWith(expectedHttpsProxy);
-    const options = firstWsClientOptions();
-    expect(options.agent).toEqual({ proxyUrl: expectedHttpsProxy });
-  });
-
-  it("uses HTTPS_PROXY when https_proxy is unset", () => {
-    process.env.HTTPS_PROXY = "http://upper-https:8002";
-    process.env.http_proxy = "http://lower-http:8003";
-
-    createFeishuWSClient(baseAccount);
-
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledTimes(1);
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledWith("http://upper-https:8002");
-    const options = firstWsClientOptions();
-    expect(options.agent).toEqual({ proxyUrl: "http://upper-https:8002" });
-  });
-
-  it("passes HTTP_PROXY to ws client when https vars are unset", () => {
-    process.env.HTTP_PROXY = "http://upper-http:8999";
-
-    createFeishuWSClient(baseAccount);
-
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledTimes(1);
-    expect(httpsProxyAgentCtorMock).toHaveBeenCalledWith("http://upper-http:8999");
-    const options = firstWsClientOptions();
-    expect(options.agent).toEqual({ proxyUrl: "http://upper-http:8999" });
+    expect(mockBaseHttpInstance.request).not.toHaveBeenCalled();
   });
 });

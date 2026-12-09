@@ -1,224 +1,280 @@
-import { describe, expect, it, vi } from "vitest";
+import { installChannelDmPolicyContractSuite } from "openclaw/plugin-sdk/channel-test-helpers";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
   createPluginSetupWizardConfigure,
   createTestWizardPrompter,
   runSetupWizardConfigure,
-} from "../../../test/helpers/plugins/setup-wizard.js";
-import type { OpenClawConfig } from "../runtime-api.js";
-import "./zalo-js.test-mocks.js";
-import { zalouserPlugin } from "./channel.js";
+} from "openclaw/plugin-sdk/plugin-test-runtime";
+import { expect, it, vi } from "vitest";
+// Preserve module setup before modules that consume it.
+// oxfmt-ignore
+import {
+  checkZaloAuthenticatedMock,
+  logoutZaloProfileMock,
+  resolveZaloAllowFromEntriesMock,
+  resolveZaloGroupsByEntriesMock,
+  startZaloQrLoginMock,
+} from "./zalo-js.test-mocks.js";
+import { zalouserSetupPlugin } from "../setup-plugin-api.js";
+import { zalouserSetupWizard } from "./setup-surface.js";
 
-const zalouserConfigure = createPluginSetupWizardConfigure(zalouserPlugin);
+type Prompter = ReturnType<typeof createTestWizardPrompter>;
+const zalouserConfigure = createPluginSetupWizardConfigure(zalouserSetupPlugin);
 
-async function runSetup(params: {
+function runSetup({
+  prompts,
+  ...params
+}: {
   cfg?: OpenClawConfig;
-  prompter: ReturnType<typeof createTestWizardPrompter>;
+  prompts?: Parameters<typeof createPrompter>[0];
+  accountOverrides?: Record<string, string>;
   options?: Record<string, unknown>;
   forceAllowFrom?: boolean;
-}) {
-  return await runSetupWizardConfigure({
+} = {}) {
+  return runSetupWizardConfigure({
     configure: zalouserConfigure,
-    cfg: params.cfg as OpenClawConfig | undefined,
-    prompter: params.prompter,
-    options: params.options,
-    forceAllowFrom: params.forceAllowFrom,
+    prompter: createPrompter(prompts),
+    ...params,
   });
 }
 
-describe("zalouser setup wizard", () => {
-  function createQuickstartPrompter(params?: {
-    note?: ReturnType<typeof createTestWizardPrompter>["note"];
-    seen?: string[];
-    dmPolicy?: "pairing" | "allowlist";
-    groupAccess?: boolean;
-    groupPolicy?: "allowlist";
-    textByMessage?: Record<string, string>;
-  }) {
-    const select = vi.fn(
-      async ({ message, options }: { message: string; options: Array<{ value: string }> }) => {
-        const first = options[0];
-        if (!first) {
-          throw new Error("no options");
-        }
-        params?.seen?.push(message);
-        if (message === "Zalo Personal DM policy" && params?.dmPolicy) {
-          return params.dmPolicy;
-        }
-        if (message === "Zalo groups access" && params?.groupPolicy) {
-          return params.groupPolicy;
-        }
-        return first.value;
-      },
-    ) as ReturnType<typeof createTestWizardPrompter>["select"];
-    const text = vi.fn(
-      async ({ message }: { message: string }) => params?.textByMessage?.[message] ?? "",
-    ) as ReturnType<typeof createTestWizardPrompter>["text"];
-    return createTestWizardPrompter({
-      ...(params?.note ? { note: params.note } : {}),
-      confirm: vi.fn(async ({ message }: { message: string }) => {
-        params?.seen?.push(message);
-        if (message === "Login via QR code now?") {
-          return false;
-        }
-        if (message === "Configure Zalo groups access?") {
-          return params?.groupAccess ?? false;
-        }
-        return false;
-      }),
-      select,
-      text,
+function createPrompter(params?: {
+  login?: boolean;
+  note?: Prompter["note"];
+  seen?: string[];
+  dmPolicy?: "pairing" | "allowlist" | "open";
+  groupAccess?: boolean;
+  groupPolicy?: "allowlist";
+  textByMessage?: Record<string, string>;
+}) {
+  const fallback = createTestWizardPrompter();
+  const choices: Record<string, string | undefined> = {
+    "Zalo Personal DM policy": params?.dmPolicy,
+    "Zalo groups access": params?.groupPolicy,
+  };
+  const select = vi.fn(async (input: Parameters<Prompter["select"]>[0]) => {
+    params?.seen?.push(input.message);
+    return choices[input.message] ?? fallback.select(input);
+  }) as Prompter["select"];
+  const text = vi.fn(
+    async ({ message }: { message: string }) => params?.textByMessage?.[message] ?? "",
+  ) as Prompter["text"];
+  return createTestWizardPrompter({
+    ...(params?.note ? { note: params.note } : {}),
+    confirm: vi.fn(async ({ message }: { message: string }) => {
+      params?.seen?.push(message);
+      return (
+        (message === "Configure Zalo groups access?" && (params?.groupAccess ?? false)) ||
+        (message === "Login via QR code now?" && (params?.login ?? false))
+      );
+    }),
+    select,
+    text,
+  });
+}
+
+function expectEnabledDefaultSetup(
+  result: Awaited<ReturnType<typeof runSetup>>,
+  dmPolicy?: "pairing" | "allowlist",
+) {
+  expect(result).toMatchObject({
+    accountId: "default",
+    cfg: {
+      channels: { zalouser: { enabled: true, ...(dmPolicy ? { dmPolicy } : {}) } },
+      plugins: { entries: { zalouser: { enabled: true } } },
+    },
+  });
+}
+
+function runQuickstart(prompts: Parameters<typeof createPrompter>[0]) {
+  return runSetup({ prompts, options: { quickstartDefaults: true } });
+}
+
+it.each(["configure", "status"] as const)(
+  "checks %s without persisting refreshed session credentials",
+  async (route) => {
+    checkZaloAuthenticatedMock.mockClear();
+    if (route === "configure") {
+      expectEnabledDefaultSetup(await runSetup());
+    } else {
+      checkZaloAuthenticatedMock.mockResolvedValueOnce(true);
+      await expect(zalouserSetupWizard.status.resolveConfigured({ cfg: {} })).resolves.toBe(true);
+    }
+    expect(checkZaloAuthenticatedMock).toHaveBeenCalledWith("default", {
+      credentialPersistence: "read-only",
     });
+  },
+);
+
+it.each([false, true])("guards first-time QR persistence (allowed=%s)", async (allowed) => {
+  checkZaloAuthenticatedMock.mockResolvedValueOnce(false);
+  startZaloQrLoginMock.mockClear();
+  const guardError = new Error("verified inference changed");
+  const beforePersistentEffect = vi.fn(async () => {
+    if (!allowed) {
+      throw guardError;
+    }
+  });
+  const setup = runSetup({ prompts: { login: true }, options: { beforePersistentEffect } });
+  if (allowed) {
+    await setup;
+    expect(startZaloQrLoginMock).toHaveBeenCalledWith({
+      profile: "default",
+      timeoutMs: 35_000,
+      beforeCredentialPersistence: beforePersistentEffect,
+    });
+  } else {
+    await expect(setup).rejects.toBe(guardError);
+    expect(startZaloQrLoginMock).not.toHaveBeenCalled();
   }
+  expect(beforePersistentEffect).toHaveBeenCalledTimes(1);
+});
 
-  it("enables the account without forcing QR login", async () => {
-    const prompter = createTestWizardPrompter({
-      confirm: vi.fn(async ({ message }: { message: string }) => {
-        if (message === "Login via QR code now?") {
-          return false;
-        }
-        if (message === "Configure Zalo groups access?") {
-          return false;
-        }
-        return false;
-      }),
-    });
+it("revalidates between logging out and starting replacement QR login", async () => {
+  checkZaloAuthenticatedMock.mockResolvedValueOnce(true);
+  logoutZaloProfileMock.mockClear();
+  startZaloQrLoginMock.mockClear();
+  const guardError = new Error("verified inference changed");
+  const beforePersistentEffect = vi
+    .fn()
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(guardError);
+  await expect(runSetup({ options: { beforePersistentEffect } })).rejects.toBe(guardError);
 
-    const result = await runSetup({ prompter });
+  expect(beforePersistentEffect).toHaveBeenCalledTimes(2);
+  expect(logoutZaloProfileMock).toHaveBeenCalledWith("default", { assertCurrent: undefined });
+  expect(startZaloQrLoginMock).not.toHaveBeenCalled();
+  expect(beforePersistentEffect.mock.invocationCallOrder[0]).toBeLessThan(
+    logoutZaloProfileMock.mock.invocationCallOrder[0]!,
+  );
+  expect(logoutZaloProfileMock.mock.invocationCallOrder[0]).toBeLessThan(
+    beforePersistentEffect.mock.invocationCallOrder[1]!,
+  );
+});
 
-    expect(result.accountId).toBe("default");
-    expect(result.cfg.channels?.zalouser?.enabled).toBe(true);
-    expect(result.cfg.plugins?.entries?.zalouser?.enabled).toBe(true);
-  });
+it("prompts DM policy before group access in quickstart", async () => {
+  const seen: string[] = [];
+  const result = await runQuickstart({ seen, dmPolicy: "pairing" });
 
-  it("prompts DM policy before group access in quickstart", async () => {
-    const seen: string[] = [];
-    const prompter = createQuickstartPrompter({ seen, dmPolicy: "pairing" });
+  expectEnabledDefaultSetup(result, "pairing");
+  expect(seen.indexOf("Zalo Personal DM policy")).toBeGreaterThanOrEqual(0);
+  expect(seen.indexOf("Configure Zalo groups access?")).toBeGreaterThanOrEqual(0);
+  expect(seen.indexOf("Zalo Personal DM policy")).toBeLessThan(
+    seen.indexOf("Configure Zalo groups access?"),
+  );
+});
 
-    const result = await runSetup({
-      prompter,
-      options: { quickstartDefaults: true },
-    });
+it.each(["DM", "group"] as const)("warns for an empty %s allowlist", async (scope) => {
+  const note = vi.fn(async (_message: string, _title?: string) => {});
+  const result =
+    scope === "DM"
+      ? await runQuickstart({ note, dmPolicy: "allowlist" })
+      : await runSetup({ prompts: { note, groupAccess: true, groupPolicy: "allowlist" } });
+  if (scope === "DM") {
+    expectEnabledDefaultSetup(result, "allowlist");
+    expect(result.cfg.channels?.zalouser?.allowFrom).toStrictEqual([]);
+  } else {
+    expect(result.cfg.channels?.zalouser).toMatchObject({ groupPolicy: "allowlist" });
+    expect(result.cfg.channels?.zalouser?.groups).toStrictEqual({});
+  }
+  expect(
+    note.mock.calls.some(([message]) =>
+      message.includes(`No ${scope} allowlist entries added yet.`),
+    ),
+  ).toBe(true);
+});
 
-    expect(result.accountId).toBe("default");
-    expect(result.cfg.channels?.zalouser?.enabled).toBe(true);
-    expect(result.cfg.plugins?.entries?.zalouser?.enabled).toBe(true);
-    expect(result.cfg.channels?.zalouser?.dmPolicy).toBe("pairing");
-    expect(seen.indexOf("Zalo Personal DM policy")).toBeGreaterThanOrEqual(0);
-    expect(seen.indexOf("Configure Zalo groups access?")).toBeGreaterThanOrEqual(0);
-    expect(seen.indexOf("Zalo Personal DM policy")).toBeLessThan(
-      seen.indexOf("Configure Zalo groups access?"),
-    );
-  });
-
-  it("allows an empty quickstart DM allowlist with a warning", async () => {
-    const note = vi.fn(async (_message: string, _title?: string) => {});
-    const prompter = createQuickstartPrompter({
-      note,
-      dmPolicy: "allowlist",
-      textByMessage: {
-        "Zalouser allowFrom (name or user id)": "",
-      },
-    });
-
-    const result = await runSetup({
-      prompter,
-      options: { quickstartDefaults: true },
-    });
-
-    expect(result.accountId).toBe("default");
-    expect(result.cfg.channels?.zalouser?.enabled).toBe(true);
-    expect(result.cfg.plugins?.entries?.zalouser?.enabled).toBe(true);
-    expect(result.cfg.channels?.zalouser?.dmPolicy).toBe("allowlist");
-    expect(result.cfg.channels?.zalouser?.allowFrom).toEqual([]);
-    expect(
-      note.mock.calls.some(([message]) =>
-        String(message).includes("No DM allowlist entries added yet."),
-      ),
-    ).toBe(true);
-  });
-
-  it("allows an empty group allowlist with a warning", async () => {
-    const note = vi.fn(async (_message: string, _title?: string) => {});
-    const prompter = createQuickstartPrompter({
-      note,
+it("writes canonical enabled entries for configured groups", async () => {
+  resolveZaloGroupsByEntriesMock.mockClear();
+  const result = await runSetup({
+    prompts: {
       groupAccess: true,
       groupPolicy: "allowlist",
-      textByMessage: {
-        "Zalo groups allowlist (comma-separated)": "",
-      },
-    });
-
-    const result = await runSetup({ prompter });
-
-    expect(result.cfg.channels?.zalouser?.groupPolicy).toBe("allowlist");
-    expect(result.cfg.channels?.zalouser?.groups).toEqual({});
-    expect(
-      note.mock.calls.some(([message]) =>
-        String(message).includes("No group allowlist entries added yet."),
-      ),
-    ).toBe(true);
+      textByMessage: { "Zalo groups allowlist (comma-separated)": "Family, Work" },
+    },
   });
 
-  it("preserves non-quickstart forceAllowFrom behavior", async () => {
+  expect(result.cfg.channels?.zalouser?.groups).toEqual({
+    Family: { enabled: true, requireMention: true },
+    Work: { enabled: true, requireMention: true },
+  });
+  expect(resolveZaloGroupsByEntriesMock).toHaveBeenCalledWith({
+    profile: "default",
+    entries: ["Family", "Work"],
+  });
+});
+
+it("resolves setup DM allowlists without persisting refreshed credentials", async () => {
+  resolveZaloAllowFromEntriesMock.mockClear();
+  await runSetup({
+    prompts: { textByMessage: { "Zalouser allowFrom (name or user id)": "Alice" } },
+    forceAllowFrom: true,
+  });
+
+  expect(resolveZaloAllowFromEntriesMock).toHaveBeenCalledWith({
+    profile: "default",
+    entries: ["Alice"],
+  });
+});
+
+it("allowlists the plugin when a plugin allowlist already exists", async () => {
+  const result = await runSetup({
+    cfg: { plugins: { allow: ["telegram"] } },
+  });
+
+  expect(result.cfg.plugins?.entries?.zalouser?.enabled).toBe(true);
+  expect(result.cfg.plugins?.allow).toEqual(["telegram", "zalouser"]);
+});
+
+installChannelDmPolicyContractSuite({
+  dmPolicy: zalouserSetupWizard.dmPolicy!,
+  cases: [
+    {
+      name: "Zalo Personal named accounts",
+      channel: "zalouser",
+      accountId: "work",
+      accountConfig: { profile: "work" },
+      inheritedAllowFrom: ["123456789"],
+      defaultAccount: { rootAllowFrom: ["123456789"] },
+    },
+  ],
+});
+
+it.each(["pairing", "open"] as const)(
+  "sets %s policy on the quickstart account",
+  async (policy) => {
     const note = vi.fn(async (_message: string, _title?: string) => {});
-    const seen: string[] = [];
-    const prompter = createTestWizardPrompter({
-      note,
-      confirm: vi.fn(async ({ message }: { message: string }) => {
-        seen.push(message);
-        if (message === "Login via QR code now?") {
-          return false;
-        }
-        if (message === "Configure Zalo groups access?") {
-          return false;
-        }
-        return false;
-      }),
-      text: vi.fn(async ({ message }: { message: string }) => {
-        seen.push(message);
-        if (message === "Zalouser allowFrom (name or user id)") {
-          return "";
-        }
-        return "";
-      }) as ReturnType<typeof createTestWizardPrompter>["text"],
-    });
-
-    const result = await runSetup({ prompter, forceAllowFrom: true });
-
-    expect(result.cfg.channels?.zalouser?.dmPolicy).toBe("allowlist");
-    expect(result.cfg.channels?.zalouser?.allowFrom).toEqual([]);
-    expect(seen).not.toContain("Zalo Personal DM policy");
-    expect(seen).toContain("Zalouser allowFrom (name or user id)");
-    expect(
-      note.mock.calls.some(([message]) =>
-        String(message).includes("No DM allowlist entries added yet."),
-      ),
-    ).toBe(true);
-  });
-
-  it("allowlists the plugin when a plugin allowlist already exists", async () => {
-    const prompter = createTestWizardPrompter({
-      confirm: vi.fn(async ({ message }: { message: string }) => {
-        if (message === "Login via QR code now?") {
-          return false;
-        }
-        if (message === "Configure Zalo groups access?") {
-          return false;
-        }
-        return false;
-      }),
-    });
 
     const result = await runSetup({
       cfg: {
-        plugins: {
-          allow: ["telegram"],
+        channels: {
+          zalouser: {
+            dmPolicy: "disabled",
+            accounts: {
+              default: { profile: "default", dmPolicy: "disabled" },
+              work: {
+                profile: "work",
+                dmPolicy: "allowlist",
+                allowFrom: ["123456789"],
+              },
+            },
+          },
         },
       } as OpenClawConfig,
-      prompter,
+      prompts: { note, dmPolicy: policy },
+      options: { quickstartDefaults: true },
+      accountOverrides: { zalouser: "work" },
     });
 
-    expect(result.cfg.plugins?.entries?.zalouser?.enabled).toBe(true);
-    expect(result.cfg.plugins?.allow).toEqual(["telegram", "zalouser"]);
-  });
-});
+    expect(
+      note.mock.calls.some(([message]) =>
+        message.includes("Current: dmPolicy=allowlist, allowFrom=123456789"),
+      ),
+    ).toBe(true);
+    expect(result.cfg.channels?.zalouser?.accounts?.default?.dmPolicy).toBe("disabled");
+    expect(result.cfg.channels?.zalouser?.accounts?.work).toMatchObject({
+      dmPolicy: policy,
+      allowFrom: policy === "open" ? ["123456789", "*"] : ["123456789"],
+    });
+  },
+);

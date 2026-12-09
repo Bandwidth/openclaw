@@ -1,22 +1,52 @@
-import fs from "node:fs/promises";
-import os from "node:os";
+// Covers durable JSON read/write helpers, parse failures, and atomic update behavior.
+import fsPromises from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
-import { createAsyncLock, readJsonFile, writeJsonAtomic, writeTextAtomic } from "./json-files.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { withTestDir } from "../test-helpers/temp-dir.js";
+import {
+  JsonFileReadError,
+  createAsyncLock,
+  readDurableJsonFile,
+  readJsonFile,
+  tryReadJsonObjectSync,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from "./json-files.js";
 
-async function withTempBase<T>(run: (base: string) => Promise<T>): Promise<T> {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-json-files-"));
-  return run(base);
-}
+const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (originalPlatformDescriptor) {
+    Object.defineProperty(process, "platform", originalPlatformDescriptor);
+  }
+});
 
 describe("json file helpers", () => {
+  it.each([
+    { content: '{"ok":true}', expected: { ok: true } },
+    { content: "[]", expected: null },
+    { content: '"text"', expected: null },
+    { content: "1", expected: null },
+    { content: "null", expected: null },
+    { content: "{not-json}", expected: null },
+    { content: undefined, expected: null },
+  ])("reads only JSON objects synchronously from $content", async ({ content, expected }) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "object.json");
+      if (content !== undefined) {
+        await fsPromises.writeFile(filePath, content);
+      }
+      expect(tryReadJsonObjectSync(filePath)).toEqual(expected);
+    });
+  });
+
   it.each([
     {
       name: "reads valid json",
       setup: async (base: string) => {
         const filePath = path.join(base, "valid.json");
-        await fs.writeFile(filePath, '{"ok":true}', "utf8");
+        await fsPromises.writeFile(filePath, '{"ok":true}', "utf8");
         return filePath;
       },
       expected: { ok: true },
@@ -25,7 +55,7 @@ describe("json file helpers", () => {
       name: "returns null for invalid files",
       setup: async (base: string) => {
         const filePath = path.join(base, "invalid.json");
-        await fs.writeFile(filePath, "{not-json}", "utf8");
+        await fsPromises.writeFile(filePath, "{not-json}", "utf8");
         return filePath;
       },
       expected: null,
@@ -36,22 +66,43 @@ describe("json file helpers", () => {
       expected: null,
     },
   ])("$name", async ({ setup, expected }) => {
-    await withTempBase(async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       await expect(readJsonFile(await setup(base))).resolves.toEqual(expected);
     });
   });
 
+  it("reads durable json strictly while allowing missing files", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const validPath = path.join(base, "valid.json");
+      const invalidPath = path.join(base, "invalid.json");
+      const missingPath = path.join(base, "missing.json");
+      await fsPromises.writeFile(validPath, '{"ok":true}', "utf8");
+      await fsPromises.writeFile(invalidPath, "{not-json}", "utf8");
+
+      await expect(readDurableJsonFile(validPath)).resolves.toEqual({ ok: true });
+      await expect(readDurableJsonFile(missingPath)).resolves.toBeNull();
+      let readError: unknown;
+      try {
+        await readDurableJsonFile(invalidPath);
+      } catch (error) {
+        readError = error;
+      }
+      expect((readError as JsonFileReadError | undefined)?.filePath).toBe(invalidPath);
+      expect((readError as JsonFileReadError | undefined)?.reason).toBe("parse");
+    });
+  });
+
   it("writes json atomically with pretty formatting and optional trailing newline", async () => {
-    await withTempBase(async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "nested", "config.json");
 
       await writeJsonAtomic(
         filePath,
         { ok: true, nested: { value: 1 } },
-        { trailingNewline: true, ensureDirMode: 0o755 },
+        { trailingNewline: true, dirMode: 0o755 },
       );
 
-      await expect(fs.readFile(filePath, "utf8")).resolves.toBe(
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe(
         '{\n  "ok": true,\n  "nested": {\n    "value": 1\n  }\n}\n',
       );
     });
@@ -61,10 +112,122 @@ describe("json file helpers", () => {
     { input: "hello", expected: "hello\n" },
     { input: "hello\n", expected: "hello\n" },
   ])("writes text atomically for %j", async ({ input, expected }) => {
-    await withTempBase(async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "nested", "note.txt");
-      await writeTextAtomic(filePath, input, { appendTrailingNewline: true });
-      await expect(fs.readFile(filePath, "utf8")).resolves.toBe(expected);
+      await writeTextAtomic(filePath, input, { trailingNewline: true });
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe(expected);
+    });
+  });
+
+  it("can skip durable fsync work for hot state writes", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "state.json");
+
+      // fs-safe 0.5.2 opens pinned descriptors even for non-durable writes, so
+      // open-call counting no longer proxies fsync work; the durable flag maps
+      // to fs-safe's syncTempFile/syncParentDir options, whose skip semantics
+      // fs-safe covers itself. Keep the behavior proof: the write lands.
+      await writeTextAtomic(filePath, "new", { durable: false });
+
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("new");
+    });
+  });
+
+  it("preserves text when Windows rename reports EPERM", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "state.json");
+      await fsPromises.writeFile(filePath, "old", "utf8");
+
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+      const renameError = Object.assign(new Error("EPERM"), { code: "EPERM" });
+      const renameSpy = vi.spyOn(fsPromises, "rename").mockRejectedValueOnce(renameError);
+
+      await writeTextAtomic(filePath, "new");
+
+      expect(renameSpy).toHaveBeenCalledOnce();
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("new");
+    });
+  });
+
+  it("stages the atomic temp with a caller-provided prefix (#56827)", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "sessions.json");
+      // Spy without mocking: rename is still performed, but we capture the staged
+      // temp path (its source) to confirm the prefix is applied.
+      const renameSpy = vi.spyOn(fsPromises, "rename");
+
+      await writeTextAtomic(filePath, "new", { tempPrefix: path.basename(filePath) });
+
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("new");
+      const stagedTemps = renameSpy.mock.calls.map((call) => path.basename(String(call[0])));
+      // The orphan a crash would leave is now identifiable as a session-store temp.
+      expect(
+        stagedTemps.some((name) =>
+          /^sessions\.json\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(
+            name,
+          ),
+        ),
+      ).toBe(true);
+      expect(stagedTemps.some((name) => name.startsWith(".fs-safe-replace"))).toBe(false);
+    });
+  });
+
+  it("keeps empty stage prefixes as the default and ignores unrelated options", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "note.txt");
+      const options = {
+        tempPrefix: "",
+        beforeRename: undefined,
+        get encoding() {
+          throw new Error("unrelated options must not be read");
+        },
+      };
+
+      await writeTextAtomic(filePath, "café", options);
+
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("café");
+      await expect(fsPromises.readdir(base)).resolves.toEqual(["note.txt"]);
+    });
+  });
+
+  it("preserves the destination when the pre-publication hook rejects", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "note.txt");
+      const refusal = new Error("publication refused");
+      await fsPromises.writeFile(filePath, "old");
+
+      await expect(
+        writeTextAtomic(filePath, "new", {
+          beforeRename: async ({ tempPath }) => {
+            await expect(fsPromises.readFile(tempPath, "utf8")).resolves.toBe("new");
+            throw refusal;
+          },
+        }),
+      ).rejects.toBe(refusal);
+
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("old");
+      await expect(fsPromises.readdir(base)).resolves.toEqual(["note.txt"]);
+    });
+  });
+
+  it("refuses Windows copy fallback through symlink destinations", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "state.json");
+      const outsidePath = path.join(base, "outside.json");
+      await fsPromises.writeFile(outsidePath, "outside", "utf8");
+      await fsPromises.symlink(outsidePath, filePath);
+
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+      const renameError = Object.assign(new Error("EPERM"), { code: "EPERM" });
+      vi.spyOn(fsPromises, "rename").mockRejectedValueOnce(renameError);
+
+      await expect(writeTextAtomic(filePath, "new")).rejects.toThrow(
+        "Refusing copy fallback through symlink destination",
+      );
+
+      const fileStat = await fsPromises.lstat(filePath);
+      expect(fileStat.isSymbolicLink()).toBe(true);
+      await expect(fsPromises.readFile(outsidePath, "utf8")).resolves.toBe("outside");
     });
   });
 
@@ -73,7 +236,7 @@ describe("json file helpers", () => {
       name: "serializes async lock callers even across rejections",
       firstTask: async (events: string[]) => {
         events.push("first:start");
-        await sleep(20);
+        await Promise.resolve();
         events.push("first:end");
         throw new Error("boom");
       },

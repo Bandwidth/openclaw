@@ -1,2630 +1,416 @@
+/** Tests runtime SecretRef resolution across core config and auth-profile surfaces. */
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AuthProfileStore } from "../agents/auth-profiles.js";
-import type { OpenClawConfig } from "../config/config.js";
-import type { PluginWebSearchProviderEntry } from "../plugins/types.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.ts";
+import { setConfigResolutionFacts } from "../config/resolution-facts.js";
+import { getRuntimeConfigSnapshotRefreshHandler } from "../config/runtime-snapshot.js";
+import { redactSensitiveText } from "../logging/redact.js";
+import { resetSecretRedactionRegistryForTest } from "../logging/secret-redaction-registry.test-support.js";
+import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
+import { assertSecretOwnerAvailable } from "./runtime-degraded-state.js";
+import { activateSecretsRuntimeSnapshotState } from "./runtime-state.js";
+import { activateSecretsRuntimeSnapshot } from "./runtime.js";
+import { asConfig, setupSecretsRuntimeSnapshotTestHooks } from "./runtime.test-support.ts";
 
-type WebProviderUnderTest = "brave" | "gemini" | "grok" | "kimi" | "perplexity" | "firecrawl";
+const EMPTY_LOADABLE_PLUGIN_ORIGINS = new Map();
+const BUNDLED_CODEX_PLUGIN_ORIGINS = new Map([["codex", "bundled" as const]]);
+const { prepareSecretsRuntimeSnapshot: prepareSnapshot } = setupSecretsRuntimeSnapshotTestHooks();
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+type SnapshotParams = Parameters<typeof prepareSnapshot>[0];
+type Snapshot = Awaited<ReturnType<typeof prepareSnapshot>>;
 
-const { resolveBundledPluginWebSearchProvidersMock, resolvePluginWebSearchProvidersMock } =
-  vi.hoisted(() => ({
-    resolveBundledPluginWebSearchProvidersMock: vi.fn(() => buildTestWebSearchProviders()),
-    resolvePluginWebSearchProvidersMock: vi.fn(() => buildTestWebSearchProviders()),
-  }));
-
-const mockedModuleIds = [
-  "../plugins/web-search-providers.js",
-  "../plugins/web-search-providers.runtime.js",
-] as const;
-
-vi.mock("../plugins/web-search-providers.js", () => ({
-  resolveBundledPluginWebSearchProviders: resolveBundledPluginWebSearchProvidersMock,
-}));
-
-vi.mock("../plugins/web-search-providers.runtime.js", () => ({
-  resolvePluginWebSearchProviders: resolvePluginWebSearchProvidersMock,
-}));
-
-function asConfig(value: unknown): OpenClawConfig {
-  return value as OpenClawConfig;
+function prepare(
+  config: SnapshotParams["config"],
+  env: SnapshotParams["env"] = {},
+  options: Partial<SnapshotParams> = {},
+) {
+  return prepareSnapshot({
+    config,
+    env,
+    includeAuthStoreRefs: false,
+    loadablePluginOrigins: EMPTY_LOADABLE_PLUGIN_ORIGINS,
+    ...options,
+  });
 }
 
-function createTestProvider(params: {
-  id: WebProviderUnderTest;
-  pluginId: string;
-  order: number;
-}): PluginWebSearchProviderEntry {
-  const credentialPath = `plugins.entries.${params.pluginId}.config.webSearch.apiKey`;
-  const readSearchConfigKey = (searchConfig?: Record<string, unknown>): unknown => {
-    const providerConfig =
-      searchConfig?.[params.id] && typeof searchConfig[params.id] === "object"
-        ? (searchConfig[params.id] as { apiKey?: unknown })
-        : undefined;
-    return providerConfig?.apiKey ?? searchConfig?.apiKey;
-  };
-  return {
-    pluginId: params.pluginId,
-    id: params.id,
-    label: params.id,
-    hint: `${params.id} test provider`,
-    envVars: [`${params.id.toUpperCase()}_API_KEY`],
-    placeholder: `${params.id}-...`,
-    signupUrl: `https://example.com/${params.id}`,
-    autoDetectOrder: params.order,
-    credentialPath,
-    inactiveSecretPaths: [credentialPath],
-    getCredentialValue: readSearchConfigKey,
-    setCredentialValue: (searchConfigTarget, value) => {
-      const providerConfig =
-        params.id === "brave" || params.id === "firecrawl"
-          ? searchConfigTarget
-          : ((searchConfigTarget[params.id] ??= {}) as { apiKey?: unknown });
-      providerConfig.apiKey = value;
-    },
-    getConfiguredCredentialValue: (config) =>
-      (config?.plugins?.entries?.[params.pluginId]?.config as { webSearch?: { apiKey?: unknown } })
-        ?.webSearch?.apiKey,
-    setConfiguredCredentialValue: (configTarget, value) => {
-      const plugins = (configTarget.plugins ??= {}) as { entries?: Record<string, unknown> };
-      const entries = (plugins.entries ??= {});
-      const entry = (entries[params.pluginId] ??= {}) as { config?: Record<string, unknown> };
-      const config = (entry.config ??= {});
-      const webSearch = (config.webSearch ??= {}) as { apiKey?: unknown };
-      webSearch.apiKey = value;
-    },
-    resolveRuntimeMetadata:
-      params.id === "perplexity"
-        ? () => ({
-            perplexityTransport: "search_api" as const,
-          })
-        : undefined,
-    createTool: () => null,
-  };
+function ttsConfig(apiKey: unknown, config: Record<string, unknown> = {}) {
+  return coreConfig({ ...config, tts: { providers: { elevenlabs: { apiKey } } } });
 }
 
-function buildTestWebSearchProviders(): PluginWebSearchProviderEntry[] {
-  return [
-    createTestProvider({ id: "brave", pluginId: "brave", order: 10 }),
-    createTestProvider({ id: "gemini", pluginId: "google", order: 20 }),
-    createTestProvider({ id: "grok", pluginId: "xai", order: 30 }),
-    createTestProvider({ id: "kimi", pluginId: "moonshot", order: 40 }),
-    createTestProvider({ id: "perplexity", pluginId: "perplexity", order: 50 }),
-    createTestProvider({ id: "firecrawl", pluginId: "firecrawl", order: 60 }),
-  ];
-}
-
-const OPENAI_ENV_KEY_REF = { source: "env", provider: "default", id: "OPENAI_API_KEY" } as const;
-
-let clearConfigCache: typeof import("../config/config.js").clearConfigCache;
-let clearRuntimeConfigSnapshot: typeof import("../config/config.js").clearRuntimeConfigSnapshot;
-let activateSecretsRuntimeSnapshot: typeof import("./runtime.js").activateSecretsRuntimeSnapshot;
-let clearSecretsRuntimeSnapshot: typeof import("./runtime.js").clearSecretsRuntimeSnapshot;
-let getActiveRuntimeWebToolsMetadata: typeof import("./runtime.js").getActiveRuntimeWebToolsMetadata;
-let prepareSecretsRuntimeSnapshot: typeof import("./runtime.js").prepareSecretsRuntimeSnapshot;
-
-function createOpenAiFileModelsConfig(): NonNullable<OpenClawConfig["models"]> {
-  return {
-    providers: {
-      openai: {
-        baseUrl: "https://api.openai.com/v1",
-        apiKey: { source: "file", provider: "default", id: "/providers/openai/apiKey" },
-        models: [],
+const envRef = (id: string) => ({ source: "env" as const, provider: "default", id });
+const provider = (apiKey: unknown, baseUrl = "https://first.example.invalid/v1") => ({
+  apiKey,
+  baseUrl,
+  models: [],
+});
+function siblingConfig(firstId: string) {
+  return coreConfig({
+    models: {
+      providers: {
+        first: provider(envRef(firstId)),
+        second: provider(envRef("SECOND_KEY"), "https://second.example.invalid/v1"),
       },
     },
-  };
+  });
+}
+function activate(snapshot: Snapshot) {
+  activateSecretsRuntimeSnapshotState({ snapshot, refreshContext: null, refreshHandler: null });
+}
+function pluginConfig(id: string, config: Record<string, unknown>) {
+  return coreConfig({ plugins: { entries: { [id]: { enabled: true, config } } } });
+}
+function codexConfig(literalAuthorization = false) {
+  return pluginConfig("codex", {
+    appServer: {
+      transport: "websocket",
+      url: "wss://codex-app-server.example.internal/ws",
+      authToken: envRef("CODEX_APP_SERVER_TOKEN"),
+      headers: {
+        ...(literalAuthorization ? { Authorization: "Bearer literal-token" } : {}),
+        "x-codex-client-session-token": "${CODEX_CLIENT_SESSION_TOKEN}",
+      },
+    },
+  });
 }
 
-function loadAuthStoreWithProfiles(profiles: AuthProfileStore["profiles"]): AuthProfileStore {
-  return {
-    version: 1,
-    profiles,
-  };
+function coreConfig(config: Record<string, unknown>) {
+  return asConfig({ agents: { entries: { main: {} } }, ...config });
+}
+
+function sandboxConfig(
+  identityData: ReturnType<typeof envRef>,
+  entries: Record<string, unknown>,
+  { target, ...options }: { mode: string; backend: string; target?: string } = {
+    mode: "all",
+    backend: "ssh",
+    target: "sandbox@example.com:22",
+  },
+) {
+  return asConfig({
+    agents: {
+      defaults: { sandbox: { ...options, ssh: { ...(target ? { target } : {}), identityData } } },
+      entries,
+    },
+  });
+}
+
+afterEach(resetSecretRedactionRegistryForTest);
+
+const TTS_REF = envRef("ELEVENLABS_API_KEY");
+
+function expectSandboxWarning(snapshot: Snapshot, code: string): void {
+  expect(snapshot.warnings).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ code, path: "agents.defaults.sandbox.ssh.identityData" }),
+    ]),
+  );
 }
 
 describe("secrets runtime snapshot", () => {
-  beforeAll(async () => {
-    vi.resetModules();
-    ({ clearConfigCache, clearRuntimeConfigSnapshot } = await import("../config/config.js"));
-    ({
-      activateSecretsRuntimeSnapshot,
-      clearSecretsRuntimeSnapshot,
-      getActiveRuntimeWebToolsMetadata,
-      prepareSecretsRuntimeSnapshot,
-    } = await import("./runtime.js"));
-  });
-
-  beforeEach(() => {
-    resolveBundledPluginWebSearchProvidersMock.mockReset();
-    resolveBundledPluginWebSearchProvidersMock.mockReturnValue(buildTestWebSearchProviders());
-    resolvePluginWebSearchProvidersMock.mockReset();
-    resolvePluginWebSearchProvidersMock.mockReturnValue(buildTestWebSearchProviders());
-  });
-
-  afterEach(() => {
-    clearSecretsRuntimeSnapshot();
-    clearRuntimeConfigSnapshot();
-    clearConfigCache();
-    resolveBundledPluginWebSearchProvidersMock.mockReset();
-    resolvePluginWebSearchProvidersMock.mockReset();
-  });
-
-  afterAll(() => {
-    for (const id of mockedModuleIds) {
-      vi.doUnmock(id);
-    }
-    vi.resetModules();
-  });
-
-  it("resolves env refs for config and auth profiles", async () => {
-    const config = asConfig({
-      agents: {
-        defaults: {
-          memorySearch: {
-            remote: {
-              apiKey: { source: "env", provider: "default", id: "MEMORY_REMOTE_API_KEY" },
-            },
-          },
-        },
-      },
+  it("retains resolved credentials for UI edits but re-resolves explicit and changed-input refreshes", async () => {
+    const secretFile = path.join(tempDirs.make("openclaw-ui-secret-"), "secrets.json");
+    await fs.writeFile(secretFile, JSON.stringify({ apiKey: "prepared-value" }), { mode: 0o600 });
+    const config = coreConfig({
+      ui: { prefs: { chatShowToolCalls: false } },
+      secrets: { providers: { fixture: { source: "file", path: secretFile, mode: "json" } } },
       models: {
         providers: {
-          openai: {
-            baseUrl: "https://api.openai.com/v1",
-            apiKey: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
-            headers: {
-              Authorization: {
-                source: "env",
-                provider: "default",
-                id: "OPENAI_PROVIDER_AUTH_HEADER",
-              },
-            },
-            models: [],
-          },
-        },
-      },
-      skills: {
-        entries: {
-          "review-pr": {
-            enabled: true,
-            apiKey: { source: "env", provider: "default", id: "REVIEW_SKILL_API_KEY" },
-          },
-        },
-      },
-      talk: {
-        apiKey: { source: "env", provider: "default", id: "TALK_API_KEY" },
-        providers: {
-          elevenlabs: {
-            apiKey: { source: "env", provider: "default", id: "TALK_PROVIDER_API_KEY" },
-          },
-        },
-      },
-      gateway: {
-        mode: "remote",
-        remote: {
-          url: "wss://gateway.example",
-          token: { source: "env", provider: "default", id: "REMOTE_GATEWAY_TOKEN" },
-          password: { source: "env", provider: "default", id: "REMOTE_GATEWAY_PASSWORD" },
-        },
-      },
-      channels: {
-        telegram: {
-          botToken: { source: "env", provider: "default", id: "TELEGRAM_BOT_TOKEN_REF" },
-          webhookUrl: "https://example.test/telegram-webhook",
-          webhookSecret: { source: "env", provider: "default", id: "TELEGRAM_WEBHOOK_SECRET_REF" },
-          accounts: {
-            work: {
-              botToken: {
-                source: "env",
-                provider: "default",
-                id: "TELEGRAM_WORK_BOT_TOKEN_REF",
-              },
-            },
-          },
-        },
-        slack: {
-          mode: "http",
-          signingSecret: { source: "env", provider: "default", id: "SLACK_SIGNING_SECRET_REF" },
-          accounts: {
-            work: {
-              botToken: { source: "env", provider: "default", id: "SLACK_WORK_BOT_TOKEN_REF" },
-              appToken: { source: "env", provider: "default", id: "SLACK_WORK_APP_TOKEN_REF" },
-            },
-          },
-        },
-      },
-      tools: {
-        web: {
-          search: {
-            apiKey: { source: "env", provider: "default", id: "WEB_SEARCH_API_KEY" },
-          },
+          example: provider(
+            { source: "file", provider: "fixture", id: "/apiKey" },
+            "https://example.invalid/v1",
+          ),
         },
       },
     });
+    const env = {};
+    const initial = await prepare(config, env);
+    activateSecretsRuntimeSnapshot(initial);
+    await fs.writeFile(secretFile, JSON.stringify({ apiKey: "refreshed-value" }));
+    const displayConfig = {
+      ...config,
+      meta: { lastTouchedVersion: "2026.10.11" },
+      ui: { prefs: { chatShowToolCalls: true } },
+    };
+    const displayed = await prepare(displayConfig, env, { loadablePluginOrigins: undefined });
+    expect(displayed.config.models?.providers?.example?.apiKey).toBe("prepared-value");
+    expect(displayed.config.ui?.prefs?.chatShowToolCalls).toBe(true);
+    expect(displayed.sourceConfig).toEqual(displayConfig);
+    expect(displayed.secretOwners).toEqual(initial.secretOwners);
+    const refresh = getRuntimeConfigSnapshotRefreshHandler();
+    await expect(refresh?.refresh({ sourceConfig: displayConfig })).resolves.toBe(true);
 
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: {
-        OPENAI_API_KEY: "sk-env-openai", // pragma: allowlist secret
-        OPENAI_PROVIDER_AUTH_HEADER: "Bearer sk-env-header", // pragma: allowlist secret
-        GITHUB_TOKEN: "ghp-env-token", // pragma: allowlist secret
-        REVIEW_SKILL_API_KEY: "sk-skill-ref", // pragma: allowlist secret
-        MEMORY_REMOTE_API_KEY: "mem-ref-key", // pragma: allowlist secret
-        TALK_API_KEY: "talk-ref-key", // pragma: allowlist secret
-        TALK_PROVIDER_API_KEY: "talk-provider-ref-key", // pragma: allowlist secret
-        REMOTE_GATEWAY_TOKEN: "remote-token-ref",
-        REMOTE_GATEWAY_PASSWORD: "remote-password-ref", // pragma: allowlist secret
-        TELEGRAM_BOT_TOKEN_REF: "telegram-bot-ref",
-        TELEGRAM_WEBHOOK_SECRET_REF: "telegram-webhook-ref", // pragma: allowlist secret
-        TELEGRAM_WORK_BOT_TOKEN_REF: "telegram-work-ref",
-        SLACK_SIGNING_SECRET_REF: "slack-signing-ref", // pragma: allowlist secret
-        SLACK_WORK_BOT_TOKEN_REF: "slack-work-bot-ref",
-        SLACK_WORK_APP_TOKEN_REF: "slack-work-app-ref",
-        WEB_SEARCH_API_KEY: "web-search-ref", // pragma: allowlist secret
+    const changedFacts = structuredClone(displayConfig);
+    changedFacts.ui.prefs.chatShowToolCalls = false;
+    setConfigResolutionFacts(changedFacts, new Set());
+    for (const params of [
+      { config: displayConfig, env },
+      { config: { ...displayConfig, ui: config.ui }, env: { DISPLAY_REFRESH: "changed" } },
+      { config: changedFacts, env },
+      {
+        config: { ...displayConfig, ui: config.ui },
+        env,
+        forceColdRefKeys: new Set(["file:fixture:/apiKey"]),
       },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () =>
-        loadAuthStoreWithProfiles({
-          "openai:default": {
-            type: "api_key",
-            provider: "openai",
-            key: "old-openai",
-            keyRef: OPENAI_ENV_KEY_REF,
-          },
-          "github-copilot:default": {
-            type: "token",
-            provider: "github-copilot",
-            token: "old-gh",
-            tokenRef: { source: "env", provider: "default", id: "GITHUB_TOKEN" },
-          },
-          "openai:inline": {
-            type: "api_key",
-            provider: "openai",
-            key: "${OPENAI_API_KEY}",
-          },
+    ]) {
+      const { config: refreshConfig, env: refreshEnv, ...options } = params;
+      const refreshed = await prepare(refreshConfig, refreshEnv, {
+        loadablePluginOrigins: undefined,
+        ...options,
+      });
+      expect(refreshed.config.models?.providers?.example?.apiKey).toBe("refreshed-value");
+    }
+  });
+
+  it.each([
+    ["FIRST_KEY", "stale", "first-old"],
+    ["FIRST_KEY_CHANGED", "cold", envRef("FIRST_KEY_CHANGED")],
+  ] as const)("refreshes healthy siblings while %s becomes %s", async (id, state, apiKey) => {
+    activate(
+      await prepare(siblingConfig("FIRST_KEY"), {
+        FIRST_KEY: "first-old",
+        SECOND_KEY: "second-old",
+      }),
+    );
+    const candidate = await prepare(
+      siblingConfig(id),
+      { SECOND_KEY: "second-new" },
+      { allowUnavailableSecretOwners: true },
+    );
+    expect(candidate.config.models?.providers?.first?.apiKey).toEqual(apiKey);
+    expect(candidate.config.models?.providers?.second?.apiKey).toBe("second-new");
+    expect(candidate.degradedOwners).toMatchObject([
+      { ownerKind: "provider", ownerId: "first", degradationState: state },
+    ]);
+    activate(candidate);
+    const available = () => assertSecretOwnerAvailable("provider", "first");
+    if (state === "cold") {
+      expect(available).toThrow("configured but unavailable");
+    } else {
+      expect(available).not.toThrow();
+    }
+  });
+
+  it("does not send a stale provider credential to a changed endpoint", async () => {
+    const apiKeyRef = envRef("PROVIDER_KEY");
+    const config = (baseUrl: string) =>
+      coreConfig({ models: { providers: { first: provider(apiKeyRef, baseUrl) } } });
+    const active = await prepare(config("https://old.example.invalid/v1"), {
+      PROVIDER_KEY: "last-known-good",
+    });
+    activate(active);
+
+    const candidate = await prepare(
+      config("https://new.example.invalid/v1"),
+      {},
+      { allowUnavailableSecretOwners: true },
+    );
+
+    expect(candidate.config.models?.providers?.first).toMatchObject({
+      apiKey: apiKeyRef,
+      baseUrl: "https://new.example.invalid/v1",
+    });
+    expect(candidate.degradedOwners).toMatchObject([
+      { ownerKind: "provider", ownerId: "first", degradationState: "cold" },
+    ]);
+  });
+
+  it("isolates one plugin route while resolving its sibling snapshot", async () => {
+    const missingRef = envRef("MISSING_WEBHOOK_SECRET");
+    const makeRoute = (secret: unknown) => ({ sessionKey: "agent:main:main", secret });
+    const snapshot = await prepare(
+      pluginConfig("route-fixture", {
+        routes: {
+          healthy: makeRoute(envRef("HEALTHY_WEBHOOK_SECRET")),
+          cold: makeRoute(missingRef),
+          inlineCold: makeRoute("${MISSING_INLINE_WEBHOOK_SECRET}"),
+        },
+      }),
+      { HEALTHY_WEBHOOK_SECRET: "healthy-secret" },
+      {
+        allowUnavailableSecretOwners: true,
+        loadablePluginOrigins: new Map([["route-fixture", "bundled"]]),
+        pluginMetadataSnapshot: createPluginMetadataSnapshotFixture({
+          plugins: [
+            {
+              id: "route-fixture",
+              configContracts: {
+                secretInputs: {
+                  paths: [{ path: "routes.*.secret", expected: "string", ownerKind: "route" }],
+                },
+              },
+            },
+          ],
         }),
-    });
-
-    expect(snapshot.config.models?.providers?.openai?.apiKey).toBe("sk-env-openai");
-    expect(snapshot.config.models?.providers?.openai?.headers?.Authorization).toBe(
-      "Bearer sk-env-header",
-    );
-    expect(snapshot.config.skills?.entries?.["review-pr"]?.apiKey).toBe("sk-skill-ref");
-    expect(snapshot.config.agents?.defaults?.memorySearch?.remote?.apiKey).toBe("mem-ref-key");
-    expect(snapshot.config.talk?.apiKey).toBe("talk-ref-key");
-    expect(snapshot.config.talk?.providers?.elevenlabs?.apiKey).toBe("talk-provider-ref-key");
-    expect(snapshot.config.gateway?.remote?.token).toBe("remote-token-ref");
-    expect(snapshot.config.gateway?.remote?.password).toBe("remote-password-ref");
-    expect(snapshot.config.channels?.telegram?.botToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "TELEGRAM_BOT_TOKEN_REF",
-    });
-    expect(snapshot.config.channels?.telegram?.webhookSecret).toBe("telegram-webhook-ref");
-    expect(snapshot.config.channels?.telegram?.accounts?.work?.botToken).toBe("telegram-work-ref");
-    expect(snapshot.config.channels?.slack?.signingSecret).toBe("slack-signing-ref");
-    expect(snapshot.config.channels?.slack?.accounts?.work?.botToken).toBe("slack-work-bot-ref");
-    expect(snapshot.config.channels?.slack?.accounts?.work?.appToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "SLACK_WORK_APP_TOKEN_REF",
-    });
-    expect(snapshot.config.tools?.web?.search?.apiKey).toBe("web-search-ref");
-    expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-      expect.arrayContaining(["channels.slack.accounts.work.appToken"]),
-    );
-    expect(snapshot.authStores[0]?.store.profiles["openai:default"]).toMatchObject({
-      type: "api_key",
-      key: "sk-env-openai",
-    });
-    expect(snapshot.authStores[0]?.store.profiles["github-copilot:default"]).toMatchObject({
-      type: "token",
-      token: "ghp-env-token",
-    });
-    expect(snapshot.authStores[0]?.store.profiles["openai:inline"]).toMatchObject({
-      type: "api_key",
-      key: "sk-env-openai",
-    });
-    // After normalization, inline SecretRef string should be promoted to keyRef
-    expect(
-      (snapshot.authStores[0].store.profiles["openai:inline"] as Record<string, unknown>).keyRef,
-    ).toEqual({ source: "env", provider: "default", id: "OPENAI_API_KEY" });
-  });
-
-  it("resolves top-level Matrix accessToken refs even when named accounts exist", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          matrix: {
-            accessToken: {
-              source: "env",
-              provider: "default",
-              id: "MATRIX_ACCESS_TOKEN",
-            },
-            accounts: {
-              ops: {
-                homeserver: "https://matrix.example.org",
-                accessToken: "ops-token",
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        MATRIX_ACCESS_TOKEN: "default-matrix-token",
       },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
+    );
 
-    expect(snapshot.config.channels?.matrix?.accessToken).toBe("default-matrix-token");
-  });
-
-  it("ignores Matrix password refs that are shadowed by scoped env access tokens", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          matrix: {
-            accounts: {
-              ops: {
-                password: {
-                  source: "env",
-                  provider: "default",
-                  id: "MATRIX_OPS_PASSWORD",
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        MATRIX_OPS_ACCESS_TOKEN: "ops-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.matrix?.accounts?.ops?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MATRIX_OPS_PASSWORD",
-    });
-    expect(snapshot.warnings).toContainEqual(
-      expect.objectContaining({
-        code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-        path: "channels.matrix.accounts.ops.password",
+    const routes = snapshot.config.plugins?.entries?.["route-fixture"]?.config?.routes as Record<
+      string,
+      { secret?: unknown }
+    >;
+    expect(routes.healthy?.secret).toBe("healthy-secret");
+    expect(routes.cold?.secret).toEqual(missingRef);
+    expect(routes.inlineCold?.secret).toEqual(envRef("MISSING_INLINE_WEBHOOK_SECRET"));
+    expect(snapshot.degradedOwners).toMatchObject(
+      ["cold", "inlineCold"].map((route) => {
+        const ownerId = `plugins.entries.route-fixture.config.routes.${route}.secret`;
+        return {
+          ownerKind: "route",
+          ownerId,
+          state: "unavailable",
+          paths: [ownerId],
+          reason: "secret reference was not found",
+        };
       }),
     );
   });
 
-  it.each([
-    {
-      name: "channels.matrix.accounts.default.accessToken config",
-      config: {
-        channels: {
-          matrix: {
-            password: {
-              source: "env",
-              provider: "default",
-              id: "MATRIX_PASSWORD",
-            },
-            accounts: {
-              default: {
-                accessToken: "default-token",
-              },
-            },
-          },
-        },
-      },
-      env: {},
-    },
-    {
-      name: "channels.matrix.accounts.default.accessToken SecretRef config",
-      config: {
-        channels: {
-          matrix: {
-            password: {
-              source: "env",
-              provider: "default",
-              id: "MATRIX_PASSWORD",
-            },
-            accounts: {
-              default: {
-                accessToken: {
-                  source: "env",
-                  provider: "default",
-                  id: "MATRIX_DEFAULT_ACCESS_TOKEN_REF",
-                },
-              },
-            },
-          },
-        },
-      },
-      env: {
-        MATRIX_DEFAULT_ACCESS_TOKEN_REF: "default-token",
-      },
-    },
-    {
-      name: "MATRIX_DEFAULT_ACCESS_TOKEN env auth",
-      config: {
-        channels: {
-          matrix: {
-            password: {
-              source: "env",
-              provider: "default",
-              id: "MATRIX_PASSWORD",
-            },
-          },
-        },
-      },
-      env: {
-        MATRIX_DEFAULT_ACCESS_TOKEN: "default-token",
-      },
-    },
-  ])("ignores top-level Matrix password refs shadowed by $name", async ({ config, env }) => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig(config),
-      env,
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
+  it("registers resolved TTS values for exact redaction", async () => {
+    const secret = "test-secret";
+    await prepare(ttsConfig(TTS_REF), { ELEVENLABS_API_KEY: secret });
 
-    expect(snapshot.config.channels?.matrix?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MATRIX_PASSWORD",
-    });
-    expect(snapshot.warnings).toContainEqual(
-      expect.objectContaining({
-        code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-        path: "channels.matrix.password",
-      }),
+    expect(redactSensitiveText(`resolved ${secret}`, { mode: "off" })).toBe("resolved ***");
+  });
+
+  it("keeps default SSH lifecycle secrets materialized when every listed agent overrides them", async () => {
+    const snapshot = await prepare(
+      sandboxConfig(
+        envRef("DEFAULT_SSH_IDENTITY"),
+        {
+          worker: {
+            enabled: false,
+            sandbox: { ssh: { identityData: envRef("WORKER_SSH_IDENTITY") } },
+          },
+        },
+        { mode: "off", backend: "ssh", target: "peter@example.com:22" },
+      ),
+      {
+        DEFAULT_SSH_IDENTITY: "DEFAULT PRIVATE KEY",
+        WORKER_SSH_IDENTITY: "WORKER PRIVATE KEY",
+      },
+    );
+
+    expect(snapshot.config.agents?.defaults?.sandbox?.ssh?.identityData).toBe(
+      "DEFAULT PRIVATE KEY",
+    );
+    expect(snapshot.config.agents?.entries?.worker?.sandbox?.ssh?.identityData).toBe(
+      "WORKER PRIVATE KEY",
     );
   });
 
-  it.each([
-    {
-      name: "top-level Matrix accessToken config",
-      config: {
-        channels: {
-          matrix: {
-            accessToken: "default-token",
-            accounts: {
-              default: {
-                password: {
-                  source: "env",
-                  provider: "default",
-                  id: "MATRIX_DEFAULT_PASSWORD",
-                },
-              },
-            },
-          },
+  it("isolates only the agent whose inherited sandbox SSH SecretRef is unavailable", async () => {
+    const missingRef = envRef("MISSING_COLD_SSH_IDENTITY");
+    const snapshot = await prepare(
+      sandboxConfig(missingRef, {
+        cold: {},
+        healthy: {
+          sandbox: { ssh: { identityData: envRef("HEALTHY_SSH_IDENTITY") } },
         },
-      },
-      env: {},
-    },
-    {
-      name: "top-level Matrix accessToken SecretRef config",
-      config: {
-        channels: {
-          matrix: {
-            accessToken: {
-              source: "env",
-              provider: "default",
-              id: "MATRIX_ACCESS_TOKEN_REF",
-            },
-            accounts: {
-              default: {
-                password: {
-                  source: "env",
-                  provider: "default",
-                  id: "MATRIX_DEFAULT_PASSWORD",
-                },
-              },
-            },
-          },
-        },
-      },
-      env: {
-        MATRIX_ACCESS_TOKEN_REF: "default-token",
-      },
-    },
-    {
-      name: "MATRIX_ACCESS_TOKEN env auth",
-      config: {
-        channels: {
-          matrix: {
-            accounts: {
-              default: {
-                password: {
-                  source: "env",
-                  provider: "default",
-                  id: "MATRIX_DEFAULT_PASSWORD",
-                },
-              },
-            },
-          },
-        },
-      },
-      env: {
-        MATRIX_ACCESS_TOKEN: "default-token",
-      },
-    },
-  ])("ignores default-account Matrix password refs shadowed by $name", async ({ config, env }) => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig(config),
-      env,
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.matrix?.accounts?.default?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MATRIX_DEFAULT_PASSWORD",
-    });
-    expect(snapshot.warnings).toContainEqual(
-      expect.objectContaining({
-        code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-        path: "channels.matrix.accounts.default.password",
       }),
+      { HEALTHY_SSH_IDENTITY: "HEALTHY PRIVATE KEY" },
+      { allowUnavailableSecretOwners: true },
     );
-  });
 
-  it("resolves sandbox ssh secret refs for active ssh backends", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        agents: {
-          defaults: {
-            sandbox: {
-              mode: "all",
-              backend: "ssh",
-              ssh: {
-                target: "peter@example.com:22",
-                identityData: { source: "env", provider: "default", id: "SSH_IDENTITY_DATA" },
-                certificateData: {
-                  source: "env",
-                  provider: "default",
-                  id: "SSH_CERTIFICATE_DATA",
-                },
-                knownHostsData: {
-                  source: "env",
-                  provider: "default",
-                  id: "SSH_KNOWN_HOSTS_DATA",
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        SSH_IDENTITY_DATA: "PRIVATE KEY",
-        SSH_CERTIFICATE_DATA: "SSH CERT",
-        SSH_KNOWN_HOSTS_DATA: "example.com ssh-ed25519 AAAATEST",
+    expect(snapshot.config.agents?.defaults?.sandbox?.ssh?.identityData).toEqual(missingRef);
+    expect(snapshot.config.agents?.entries?.healthy?.sandbox?.ssh?.identityData).toBe(
+      "HEALTHY PRIVATE KEY",
+    );
+    expect(snapshot.degradedOwners).toMatchObject([
+      {
+        ownerKind: "capability",
+        ownerId: "agent-sandbox:cold",
+        state: "unavailable",
+        paths: ["agents.defaults.sandbox.ssh.identityData"],
       },
-    });
-
-    expect(snapshot.config.agents?.defaults?.sandbox?.ssh).toMatchObject({
-      identityData: "PRIVATE KEY",
-      certificateData: "SSH CERT",
-      knownHostsData: "example.com ssh-ed25519 AAAATEST",
-    });
+    ]);
+    expectSandboxWarning(snapshot, "SECRETS_OWNER_UNAVAILABLE");
   });
 
   it("treats sandbox ssh secret refs as inactive when ssh backend is not selected", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        agents: {
-          defaults: {
-            sandbox: {
-              mode: "all",
-              backend: "docker",
-              ssh: {
-                identityData: { source: "env", provider: "default", id: "SSH_IDENTITY_DATA" },
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-    });
-
-    expect(snapshot.config.agents?.defaults?.sandbox?.ssh?.identityData).toEqual({
-      source: "env",
-      provider: "default",
-      id: "SSH_IDENTITY_DATA",
-    });
-    expect(snapshot.warnings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-          path: "agents.defaults.sandbox.ssh.identityData",
-        }),
-      ]),
+    const snapshot = await prepare(
+      sandboxConfig(envRef("SSH_IDENTITY_DATA"), { main: {} }, { mode: "all", backend: "docker" }),
+      {},
+      { allowUnavailableSecretOwners: true },
     );
-  });
 
-  it("normalizes inline SecretRef object on token to tokenRef", async () => {
-    const config: OpenClawConfig = { models: {}, secrets: {} };
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: { MY_TOKEN: "resolved-token-value" },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () =>
-        loadAuthStoreWithProfiles({
-          "custom:inline-token": {
-            type: "token",
-            provider: "custom",
-            token: { source: "env", provider: "default", id: "MY_TOKEN" } as unknown as string,
-          },
-        }),
-    });
-
-    const profile = snapshot.authStores[0]?.store.profiles["custom:inline-token"] as Record<
-      string,
-      unknown
-    >;
-    // tokenRef should be set from the inline SecretRef
-    expect(profile.tokenRef).toEqual({ source: "env", provider: "default", id: "MY_TOKEN" });
-    // token should be resolved to the actual value after activation
-    activateSecretsRuntimeSnapshot(snapshot);
-    expect(profile.token).toBe("resolved-token-value");
-  });
-
-  it("normalizes inline SecretRef object on key to keyRef", async () => {
-    const config: OpenClawConfig = { models: {}, secrets: {} };
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: { MY_KEY: "resolved-key-value" },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () =>
-        loadAuthStoreWithProfiles({
-          "custom:inline-key": {
-            type: "api_key",
-            provider: "custom",
-            key: { source: "env", provider: "default", id: "MY_KEY" } as unknown as string,
-          },
-        }),
-    });
-
-    const profile = snapshot.authStores[0]?.store.profiles["custom:inline-key"] as Record<
-      string,
-      unknown
-    >;
-    // keyRef should be set from the inline SecretRef
-    expect(profile.keyRef).toEqual({ source: "env", provider: "default", id: "MY_KEY" });
-    // key should be resolved to the actual value after activation
-    activateSecretsRuntimeSnapshot(snapshot);
-    expect(profile.key).toBe("resolved-key-value");
-  });
-
-  it("keeps explicit keyRef when inline key SecretRef is also present", async () => {
-    const config: OpenClawConfig = { models: {}, secrets: {} };
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: {
-        PRIMARY_KEY: "primary-key-value",
-        SHADOW_KEY: "shadow-key-value",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () =>
-        loadAuthStoreWithProfiles({
-          "custom:explicit-keyref": {
-            type: "api_key",
-            provider: "custom",
-            keyRef: { source: "env", provider: "default", id: "PRIMARY_KEY" },
-            key: { source: "env", provider: "default", id: "SHADOW_KEY" } as unknown as string,
-          },
-        }),
-    });
-
-    const profile = snapshot.authStores[0]?.store.profiles["custom:explicit-keyref"] as Record<
-      string,
-      unknown
-    >;
-    expect(profile.keyRef).toEqual({ source: "env", provider: "default", id: "PRIMARY_KEY" });
-    activateSecretsRuntimeSnapshot(snapshot);
-    expect(profile.key).toBe("primary-key-value");
-  });
-
-  it("treats non-selected web search provider refs as inactive", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        tools: {
-          web: {
-            search: {
-              enabled: true,
-              provider: "brave",
-              apiKey: { source: "env", provider: "default", id: "WEB_SEARCH_API_KEY" },
-              grok: {
-                apiKey: { source: "env", provider: "default", id: "MISSING_GROK_API_KEY" },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        WEB_SEARCH_API_KEY: "web-search-ref", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.tools?.web?.search?.apiKey).toBe("web-search-ref");
-    expect(snapshot.config.tools?.web?.search?.grok?.apiKey).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_GROK_API_KEY",
-    });
-    expect(snapshot.warnings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-          path: "plugins.entries.xai.config.webSearch.apiKey",
-        }),
-      ]),
+    expect(snapshot.config.agents?.defaults?.sandbox?.ssh?.identityData).toEqual(
+      envRef("SSH_IDENTITY_DATA"),
     );
+    expectSandboxWarning(snapshot, "SECRETS_REF_IGNORED_INACTIVE_SURFACE");
   });
 
-  it("keeps non-selected provider refs inactive in web search auto mode", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        tools: {
-          web: {
-            search: {
-              enabled: true,
-              apiKey: { source: "env", provider: "default", id: "WEB_SEARCH_API_KEY" },
-              gemini: {
-                apiKey: { source: "env", provider: "default", id: "WEB_SEARCH_GEMINI_API_KEY" },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        WEB_SEARCH_API_KEY: "web-search-ref", // pragma: allowlist secret
-        WEB_SEARCH_GEMINI_API_KEY: "web-search-gemini-ref", // pragma: allowlist secret
+  it("resolves active bundled Codex app-server plugin SecretRefs", async () => {
+    const snapshot = await prepare(
+      codexConfig(true),
+      {
+        CODEX_APP_SERVER_TOKEN: "resolved-app-server-token",
+        CODEX_CLIENT_SESSION_TOKEN: "resolved-session-token",
       },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.tools?.web?.search?.apiKey).toBe("web-search-ref");
-    expect(snapshot.config.tools?.web?.search?.gemini?.apiKey).toEqual({
-      source: "env",
-      provider: "default",
-      id: "WEB_SEARCH_GEMINI_API_KEY",
-    });
-    expect(snapshot.webTools.search.selectedProvider).toBe("brave");
-    expect(snapshot.warnings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-          path: "plugins.entries.google.config.webSearch.apiKey",
-        }),
-      ]),
+      { loadablePluginOrigins: BUNDLED_CODEX_PLUGIN_ORIGINS },
     );
-  });
 
-  it("resolves selected web search provider ref even when provider config is disabled", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        tools: {
-          web: {
-            search: {
-              enabled: true,
-              provider: "gemini",
-              gemini: {
-                enabled: false,
-                apiKey: { source: "env", provider: "default", id: "WEB_SEARCH_GEMINI_API_KEY" },
-              },
-            },
-          },
+    expect(snapshot.config.plugins?.entries?.codex?.config).toMatchObject({
+      appServer: {
+        authToken: "resolved-app-server-token",
+        headers: {
+          Authorization: "Bearer literal-token",
+          "x-codex-client-session-token": "resolved-session-token",
         },
-      }),
-      env: {
-        WEB_SEARCH_GEMINI_API_KEY: "web-search-gemini-ref", // pragma: allowlist secret
       },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
     });
-
-    expect(snapshot.config.tools?.web?.search?.gemini?.apiKey).toBe("web-search-gemini-ref");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "plugins.entries.google.config.webSearch.apiKey",
-    );
   });
 
-  it("fails fast at startup when selected web search provider ref is unresolved", async () => {
+  it("fails active bundled Codex app-server plugin SecretRefs when env is missing", async () => {
     await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          tools: {
-            web: {
-              search: {
-                enabled: true,
-                provider: "gemini",
-                gemini: {
-                  apiKey: {
-                    source: "env",
-                    provider: "default",
-                    id: "MISSING_WEB_SEARCH_GEMINI_API_KEY",
-                  },
-                },
-              },
-            },
-          },
-        }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow("[WEB_SEARCH_KEY_UNRESOLVED_NO_FALLBACK]");
-  });
-
-  it("exposes active runtime web tool metadata as a defensive clone", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        tools: {
-          web: {
-            search: {
-              provider: "gemini",
-              gemini: {
-                apiKey: { source: "env", provider: "default", id: "WEB_SEARCH_GEMINI_API_KEY" },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        WEB_SEARCH_GEMINI_API_KEY: "web-search-gemini-ref", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    activateSecretsRuntimeSnapshot(snapshot);
-
-    const first = getActiveRuntimeWebToolsMetadata();
-    expect(first?.search.providerConfigured).toBe("gemini");
-    expect(first?.search.selectedProvider).toBe("gemini");
-    expect(first?.search.selectedProviderKeySource).toBe("secretRef");
-    if (!first) {
-      throw new Error("missing runtime web tools metadata");
-    }
-    first.search.providerConfigured = "brave";
-    first.search.selectedProvider = "brave";
-
-    const second = getActiveRuntimeWebToolsMetadata();
-    expect(second?.search.providerConfigured).toBe("gemini");
-    expect(second?.search.selectedProvider).toBe("gemini");
-  });
-
-  it("resolves file refs via configured file provider", async () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-secrets-file-provider-"));
-    const secretsPath = path.join(root, "secrets.json");
-    try {
-      await fs.writeFile(
-        secretsPath,
-        JSON.stringify(
-          {
-            providers: {
-              openai: {
-                apiKey: "sk-from-file-provider", // pragma: allowlist secret
-              },
-            },
-          },
-          null,
-          2,
-        ),
-        "utf8",
-      );
-      await fs.chmod(secretsPath, 0o600);
-
-      const config = asConfig({
-        secrets: {
-          providers: {
-            default: {
-              source: "file",
-              path: secretsPath,
-              mode: "json",
-            },
-          },
-          defaults: {
-            file: "default",
-          },
-        },
-        models: {
-          providers: {
-            openai: {
-              baseUrl: "https://api.openai.com/v1",
-              apiKey: { source: "file", provider: "default", id: "/providers/openai/apiKey" },
-              models: [],
-            },
-          },
-        },
-      });
-
-      const snapshot = await prepareSecretsRuntimeSnapshot({
-        config,
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      });
-
-      expect(snapshot.config.models?.providers?.openai?.apiKey).toBe("sk-from-file-provider");
-    } finally {
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it("fails when file provider payload is not a JSON object", async () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-secrets-file-provider-bad-"));
-    const secretsPath = path.join(root, "secrets.json");
-    try {
-      await fs.writeFile(secretsPath, JSON.stringify(["not-an-object"]), "utf8");
-      await fs.chmod(secretsPath, 0o600);
-
-      await expect(
-        prepareSecretsRuntimeSnapshot({
-          config: asConfig({
-            secrets: {
-              providers: {
-                default: {
-                  source: "file",
-                  path: secretsPath,
-                  mode: "json",
-                },
-              },
-            },
-            models: {
-              ...createOpenAiFileModelsConfig(),
-            },
-          }),
-          agentDirs: ["/tmp/openclaw-agent-main"],
-          loadAuthStore: () => ({ version: 1, profiles: {} }),
-        }),
-      ).rejects.toThrow("payload is not a JSON object");
-    } finally {
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it("skips inactive-surface refs and emits diagnostics", async () => {
-    const config = asConfig({
-      agents: {
-        defaults: {
-          memorySearch: {
-            enabled: false,
-            remote: {
-              apiKey: { source: "env", provider: "default", id: "DISABLED_MEMORY_API_KEY" },
-            },
-          },
-        },
-      },
-      gateway: {
-        auth: {
-          mode: "token",
-          password: { source: "env", provider: "default", id: "DISABLED_GATEWAY_PASSWORD" },
-        },
-      },
-      channels: {
-        telegram: {
-          botToken: { source: "env", provider: "default", id: "DISABLED_TELEGRAM_BASE_TOKEN" },
-          accounts: {
-            disabled: {
-              enabled: false,
-              botToken: {
-                source: "env",
-                provider: "default",
-                id: "DISABLED_TELEGRAM_ACCOUNT_TOKEN",
-              },
-            },
-          },
-        },
-      },
-      tools: {
-        web: {
-          search: {
-            enabled: false,
-            apiKey: { source: "env", provider: "default", id: "DISABLED_WEB_SEARCH_API_KEY" },
-            gemini: {
-              apiKey: {
-                source: "env",
-                provider: "default",
-                id: "DISABLED_WEB_SEARCH_GEMINI_API_KEY",
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.telegram?.botToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "DISABLED_TELEGRAM_BASE_TOKEN",
-    });
-    expect(
-      snapshot.warnings.filter(
-        (warning) => warning.code === "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
+      prepare(
+        codexConfig(),
+        { CODEX_CLIENT_SESSION_TOKEN: "resolved-session-token" },
+        { loadablePluginOrigins: BUNDLED_CODEX_PLUGIN_ORIGINS },
       ),
-    ).toHaveLength(10);
-    expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-      expect.arrayContaining([
-        "agents.defaults.memorySearch.remote.apiKey",
-        "gateway.auth.password",
-        "channels.telegram.botToken",
-        "channels.telegram.accounts.disabled.botToken",
-        "plugins.entries.brave.config.webSearch.apiKey",
-        "plugins.entries.google.config.webSearch.apiKey",
-      ]),
-    );
+    ).rejects.toThrow('Environment variable "CODEX_APP_SERVER_TOKEN" is missing or empty.');
   });
 
-  it("treats gateway.remote refs as inactive when local auth credentials are configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          mode: "local",
-          auth: {
-            mode: "password",
-            token: "local-token",
-            password: "local-password", // pragma: allowlist secret
-          },
-          remote: {
-            enabled: true,
-            token: { source: "env", provider: "default", id: "MISSING_REMOTE_TOKEN" },
-            password: { source: "env", provider: "default", id: "MISSING_REMOTE_PASSWORD" },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.remote?.token).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_REMOTE_TOKEN",
-    });
-    expect(snapshot.config.gateway?.remote?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_REMOTE_PASSWORD",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-      expect.arrayContaining(["gateway.remote.token", "gateway.remote.password"]),
-    );
-  });
-
-  it("treats gateway.auth.password ref as active when mode is unset and no token is configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          auth: {
-            password: { source: "env", provider: "default", id: "GATEWAY_PASSWORD_REF" },
-          },
-        },
-      }),
-      env: {
-        GATEWAY_PASSWORD_REF: "resolved-gateway-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.auth?.password).toBe("resolved-gateway-password");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain("gateway.auth.password");
-  });
-
-  it("treats gateway.auth.token ref as active when token mode is explicit", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          auth: {
-            mode: "token",
-            token: { source: "env", provider: "default", id: "GATEWAY_TOKEN_REF" },
-          },
-        },
-      }),
-      env: {
-        GATEWAY_TOKEN_REF: "resolved-gateway-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.auth?.token).toBe("resolved-gateway-token");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain("gateway.auth.token");
-  });
-
-  it("treats gateway.auth.token ref as inactive when password mode is explicit", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          auth: {
-            mode: "password",
-            token: { source: "env", provider: "default", id: "GATEWAY_TOKEN_REF" },
-            password: "password-123", // pragma: allowlist secret
-          },
-        },
-      }),
-      env: {
-        GATEWAY_TOKEN_REF: "resolved-gateway-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.auth?.token).toEqual({
-      source: "env",
-      provider: "default",
-      id: "GATEWAY_TOKEN_REF",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain("gateway.auth.token");
-  });
-
-  it("fails when gateway.auth.token ref is active and unresolved", async () => {
+  it("rejects owner isolation after provider policy failures", async () => {
     await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          gateway: {
-            auth: {
-              mode: "token",
-              token: { source: "env", provider: "default", id: "MISSING_GATEWAY_TOKEN_REF" },
-            },
-          },
+      prepare(
+        ttsConfig(TTS_REF, {
+          secrets: { providers: { default: { source: "env", allowlist: ["OTHER_API_KEY"] } } },
         }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow(/MISSING_GATEWAY_TOKEN_REF/i);
+        { ELEVENLABS_API_KEY: "test-elevenlabs-api-key" },
+        { allowUnavailableSecretOwners: true },
+      ),
+    ).rejects.toThrow("not allowlisted");
+  });
+
+  it("keeps unconfigured SecretRef provider aliases fail-closed", async () => {
+    await expect(
+      prepare(
+        ttsConfig({ ...TTS_REF, provider: "missing" }),
+        {},
+        { allowUnavailableSecretOwners: true },
+      ),
+    ).rejects.toThrow('Secret provider "missing" is not configured');
   });
 
   it("fails when an active exec ref id contains traversal segments", async () => {
     await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
+      prepare(
+        coreConfig({
           talk: {
-            apiKey: { source: "exec", provider: "vault", id: "a/../b" },
-          },
-          secrets: {
+            provider: "example",
             providers: {
-              vault: {
-                source: "exec",
-                command: process.execPath,
-              },
+              example: { apiKey: { source: "exec", provider: "vault", id: "a/../b" } },
             },
           },
+          secrets: { providers: { vault: { source: "exec", command: process.execPath } } },
         }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow(/must not include "\." or "\.\." path segments/i);
-  });
-
-  it("treats gateway.auth.password ref as inactive when auth mode is trusted-proxy", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          auth: {
-            mode: "trusted-proxy",
-            password: { source: "env", provider: "default", id: "GATEWAY_PASSWORD_REF" },
-          },
+        {},
+        {
+          agentDirs: ["/tmp/openclaw-agent-main"],
+          loadAuthStore: () => ({ version: 1, profiles: {} }),
         },
-      }),
-      env: {
-        GATEWAY_PASSWORD_REF: "resolved-gateway-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.auth?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "GATEWAY_PASSWORD_REF",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain("gateway.auth.password");
-  });
-
-  it("treats gateway.auth.password ref as inactive when remote token is configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          mode: "local",
-          auth: {
-            password: { source: "env", provider: "default", id: "GATEWAY_PASSWORD_REF" },
-          },
-          remote: {
-            token: { source: "env", provider: "default", id: "REMOTE_GATEWAY_TOKEN" },
-          },
-        },
-      }),
-      env: {
-        REMOTE_GATEWAY_TOKEN: "remote-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.auth?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "GATEWAY_PASSWORD_REF",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain("gateway.auth.password");
-  });
-
-  it.each(["none", "trusted-proxy"] as const)(
-    "treats gateway.remote refs as inactive in local mode when auth mode is %s",
-    async (mode) => {
-      const snapshot = await prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          gateway: {
-            mode: "local",
-            auth: {
-              mode,
-            },
-            remote: {
-              token: { source: "env", provider: "default", id: "MISSING_REMOTE_TOKEN" },
-              password: { source: "env", provider: "default", id: "MISSING_REMOTE_PASSWORD" },
-            },
-          },
-        }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      });
-
-      expect(snapshot.config.gateway?.remote?.token).toEqual({
-        source: "env",
-        provider: "default",
-        id: "MISSING_REMOTE_TOKEN",
-      });
-      expect(snapshot.config.gateway?.remote?.password).toEqual({
-        source: "env",
-        provider: "default",
-        id: "MISSING_REMOTE_PASSWORD",
-      });
-      expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-        expect.arrayContaining(["gateway.remote.token", "gateway.remote.password"]),
-      );
-    },
-  );
-
-  it("treats gateway.remote.token ref as active in local mode when no local credentials are configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          mode: "local",
-          auth: {},
-          remote: {
-            enabled: true,
-            token: { source: "env", provider: "default", id: "REMOTE_TOKEN" },
-            password: { source: "env", provider: "default", id: "REMOTE_PASSWORD" },
-          },
-        },
-      }),
-      env: {
-        REMOTE_TOKEN: "resolved-remote-token",
-        REMOTE_PASSWORD: "resolved-remote-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.remote?.token).toBe("resolved-remote-token");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain("gateway.remote.token");
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain("gateway.remote.password");
-  });
-
-  it("treats gateway.remote.password ref as active in local mode when password can win", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          mode: "local",
-          auth: {},
-          remote: {
-            enabled: true,
-            password: { source: "env", provider: "default", id: "REMOTE_PASSWORD" },
-          },
-        },
-      }),
-      env: {
-        REMOTE_PASSWORD: "resolved-remote-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.remote?.password).toBe("resolved-remote-password");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "gateway.remote.password",
-    );
-  });
-
-  it("treats top-level Zalo botToken refs as active even when tokenFile is configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          zalo: {
-            botToken: { source: "env", provider: "default", id: "ZALO_BOT_TOKEN" },
-            tokenFile: "/tmp/missing-zalo-token-file",
-          },
-        },
-      }),
-      env: {
-        ZALO_BOT_TOKEN: "resolved-zalo-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.zalo?.botToken).toBe("resolved-zalo-token");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.zalo.botToken",
-    );
-  });
-
-  it("treats account-level Zalo botToken refs as active even when tokenFile is configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          zalo: {
-            accounts: {
-              work: {
-                botToken: { source: "env", provider: "default", id: "ZALO_WORK_BOT_TOKEN" },
-                tokenFile: "/tmp/missing-zalo-work-token-file",
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        ZALO_WORK_BOT_TOKEN: "resolved-zalo-work-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.zalo?.accounts?.work?.botToken).toBe(
-      "resolved-zalo-work-token",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.zalo.accounts.work.botToken",
-    );
-  });
-
-  it("treats top-level Zalo botToken refs as active for non-default accounts without overrides", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          zalo: {
-            botToken: { source: "env", provider: "default", id: "ZALO_TOP_LEVEL_TOKEN" },
-            accounts: {
-              work: {
-                enabled: true,
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        ZALO_TOP_LEVEL_TOKEN: "resolved-zalo-top-level-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.zalo?.botToken).toBe("resolved-zalo-top-level-token");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.zalo.botToken",
-    );
-  });
-
-  it("treats channels.zalo.accounts.default.botToken refs as active", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          zalo: {
-            accounts: {
-              default: {
-                enabled: true,
-                botToken: { source: "env", provider: "default", id: "ZALO_DEFAULT_TOKEN" },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        ZALO_DEFAULT_TOKEN: "resolved-zalo-default-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.zalo?.accounts?.default?.botToken).toBe(
-      "resolved-zalo-default-token",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.zalo.accounts.default.botToken",
-    );
-  });
-
-  it("treats top-level Nextcloud Talk botSecret and apiPassword refs as active when file paths are configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          "nextcloud-talk": {
-            botSecret: { source: "env", provider: "default", id: "NEXTCLOUD_BOT_SECRET" },
-            botSecretFile: "/tmp/missing-nextcloud-bot-secret-file",
-            apiUser: "bot-user",
-            apiPassword: { source: "env", provider: "default", id: "NEXTCLOUD_API_PASSWORD" },
-            apiPasswordFile: "/tmp/missing-nextcloud-api-password-file",
-          },
-        },
-      }),
-      env: {
-        NEXTCLOUD_BOT_SECRET: "resolved-nextcloud-bot-secret", // pragma: allowlist secret
-        NEXTCLOUD_API_PASSWORD: "resolved-nextcloud-api-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.["nextcloud-talk"]?.botSecret).toBe(
-      "resolved-nextcloud-bot-secret",
-    );
-    expect(snapshot.config.channels?.["nextcloud-talk"]?.apiPassword).toBe(
-      "resolved-nextcloud-api-password",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.nextcloud-talk.botSecret",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.nextcloud-talk.apiPassword",
-    );
-  });
-
-  it("treats account-level Nextcloud Talk botSecret and apiPassword refs as active when file paths are configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          "nextcloud-talk": {
-            accounts: {
-              work: {
-                botSecret: { source: "env", provider: "default", id: "NEXTCLOUD_WORK_BOT_SECRET" },
-                botSecretFile: "/tmp/missing-nextcloud-work-bot-secret-file",
-                apiPassword: {
-                  source: "env",
-                  provider: "default",
-                  id: "NEXTCLOUD_WORK_API_PASSWORD",
-                },
-                apiPasswordFile: "/tmp/missing-nextcloud-work-api-password-file",
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        NEXTCLOUD_WORK_BOT_SECRET: "resolved-nextcloud-work-bot-secret", // pragma: allowlist secret
-        NEXTCLOUD_WORK_API_PASSWORD: "resolved-nextcloud-work-api-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.["nextcloud-talk"]?.accounts?.work?.botSecret).toBe(
-      "resolved-nextcloud-work-bot-secret",
-    );
-    expect(snapshot.config.channels?.["nextcloud-talk"]?.accounts?.work?.apiPassword).toBe(
-      "resolved-nextcloud-work-api-password",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.nextcloud-talk.accounts.work.botSecret",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.nextcloud-talk.accounts.work.apiPassword",
-    );
-  });
-
-  it("treats gateway.remote refs as active when tailscale serve is enabled", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        gateway: {
-          mode: "local",
-          tailscale: { mode: "serve" },
-          remote: {
-            enabled: true,
-            token: { source: "env", provider: "default", id: "REMOTE_GATEWAY_TOKEN" },
-            password: { source: "env", provider: "default", id: "REMOTE_GATEWAY_PASSWORD" },
-          },
-        },
-      }),
-      env: {
-        REMOTE_GATEWAY_TOKEN: "tailscale-remote-token",
-        REMOTE_GATEWAY_PASSWORD: "tailscale-remote-password", // pragma: allowlist secret
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.gateway?.remote?.token).toBe("tailscale-remote-token");
-    expect(snapshot.config.gateway?.remote?.password).toBe("tailscale-remote-password");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain("gateway.remote.token");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "gateway.remote.password",
-    );
-  });
-
-  it("treats defaults memorySearch ref as inactive when all enabled agents disable memorySearch", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        agents: {
-          defaults: {
-            memorySearch: {
-              remote: {
-                apiKey: {
-                  source: "env",
-                  provider: "default",
-                  id: "DEFAULT_MEMORY_REMOTE_API_KEY",
-                },
-              },
-            },
-          },
-          list: [
-            {
-              enabled: true,
-              memorySearch: {
-                enabled: false,
-              },
-            },
-          ],
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.agents?.defaults?.memorySearch?.remote?.apiKey).toEqual({
-      source: "env",
-      provider: "default",
-      id: "DEFAULT_MEMORY_REMOTE_API_KEY",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "agents.defaults.memorySearch.remote.apiKey",
-    );
-  });
-
-  it("fails when enabled channel surfaces contain unresolved refs", async () => {
-    await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          channels: {
-            telegram: {
-              botToken: {
-                source: "env",
-                provider: "default",
-                id: "MISSING_ENABLED_TELEGRAM_TOKEN",
-              },
-              accounts: {
-                work: {
-                  enabled: true,
-                },
-              },
-            },
-          },
-        }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow('Environment variable "MISSING_ENABLED_TELEGRAM_TOKEN" is missing or empty.');
-  });
-
-  it("fails when default Telegram account can inherit an unresolved top-level token ref", async () => {
-    await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          channels: {
-            telegram: {
-              botToken: {
-                source: "env",
-                provider: "default",
-                id: "MISSING_ENABLED_TELEGRAM_TOKEN",
-              },
-              accounts: {
-                default: {
-                  enabled: true,
-                },
-              },
-            },
-          },
-        }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow('Environment variable "MISSING_ENABLED_TELEGRAM_TOKEN" is missing or empty.');
-  });
-
-  it("treats top-level Telegram token as inactive when all enabled accounts override it", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          telegram: {
-            botToken: {
-              source: "env",
-              provider: "default",
-              id: "UNUSED_TELEGRAM_BASE_TOKEN",
-            },
-            accounts: {
-              work: {
-                enabled: true,
-                botToken: {
-                  source: "env",
-                  provider: "default",
-                  id: "TELEGRAM_WORK_TOKEN",
-                },
-              },
-              disabled: {
-                enabled: false,
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        TELEGRAM_WORK_TOKEN: "telegram-work-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.telegram?.accounts?.work?.botToken).toBe(
-      "telegram-work-token",
-    );
-    expect(snapshot.config.channels?.telegram?.botToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "UNUSED_TELEGRAM_BASE_TOKEN",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.telegram.botToken",
-    );
-  });
-
-  it("treats Telegram account overrides as enabled when account.enabled is omitted", async () => {
-    await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          channels: {
-            telegram: {
-              enabled: true,
-              accounts: {
-                inheritedEnabled: {
-                  botToken: {
-                    source: "env",
-                    provider: "default",
-                    id: "MISSING_INHERITED_TELEGRAM_ACCOUNT_TOKEN",
-                  },
-                },
-              },
-            },
-          },
-        }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow(
-      'Environment variable "MISSING_INHERITED_TELEGRAM_ACCOUNT_TOKEN" is missing or empty.',
-    );
-  });
-
-  it("treats Telegram webhookSecret refs as inactive when webhook mode is not configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          telegram: {
-            webhookSecret: {
-              source: "env",
-              provider: "default",
-              id: "MISSING_TELEGRAM_WEBHOOK_SECRET",
-            },
-            accounts: {
-              work: {
-                enabled: true,
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.telegram?.webhookSecret).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_TELEGRAM_WEBHOOK_SECRET",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.telegram.webhookSecret",
-    );
-  });
-
-  it("treats Telegram top-level botToken refs as inactive when tokenFile is configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          telegram: {
-            tokenFile: "/tmp/telegram-bot-token",
-            botToken: {
-              source: "env",
-              provider: "default",
-              id: "MISSING_TELEGRAM_BOT_TOKEN",
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.telegram?.botToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_TELEGRAM_BOT_TOKEN",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.telegram.botToken",
-    );
-  });
-
-  it("treats Telegram account botToken refs as inactive when account tokenFile is configured", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          telegram: {
-            accounts: {
-              work: {
-                enabled: true,
-                tokenFile: "/tmp/telegram-work-bot-token",
-                botToken: {
-                  source: "env",
-                  provider: "default",
-                  id: "MISSING_TELEGRAM_WORK_BOT_TOKEN",
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.telegram?.accounts?.work?.botToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_TELEGRAM_WORK_BOT_TOKEN",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.telegram.accounts.work.botToken",
-    );
-  });
-
-  it("treats top-level Telegram botToken refs as active when account botToken is blank", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          telegram: {
-            botToken: {
-              source: "env",
-              provider: "default",
-              id: "TELEGRAM_BASE_TOKEN",
-            },
-            accounts: {
-              work: {
-                enabled: true,
-                botToken: "",
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        TELEGRAM_BASE_TOKEN: "telegram-base-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.telegram?.botToken).toBe("telegram-base-token");
-    expect(snapshot.config.channels?.telegram?.accounts?.work?.botToken).toBe("");
-    expect(snapshot.warnings.map((warning) => warning.path)).not.toContain(
-      "channels.telegram.botToken",
-    );
-  });
-
-  it("treats IRC account nickserv password refs as inactive when nickserv is disabled", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          irc: {
-            accounts: {
-              work: {
-                enabled: true,
-                nickserv: {
-                  enabled: false,
-                  password: {
-                    source: "env",
-                    provider: "default",
-                    id: "MISSING_IRC_WORK_NICKSERV_PASSWORD",
-                  },
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.irc?.accounts?.work?.nickserv?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_IRC_WORK_NICKSERV_PASSWORD",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.irc.accounts.work.nickserv.password",
-    );
-  });
-
-  it("treats top-level IRC nickserv password refs as inactive when nickserv is disabled", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          irc: {
-            nickserv: {
-              enabled: false,
-              password: {
-                source: "env",
-                provider: "default",
-                id: "MISSING_IRC_TOPLEVEL_NICKSERV_PASSWORD",
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.irc?.nickserv?.password).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_IRC_TOPLEVEL_NICKSERV_PASSWORD",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.irc.nickserv.password",
-    );
-  });
-
-  it("treats Slack signingSecret refs as inactive when mode is socket", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          slack: {
-            mode: "socket",
-            signingSecret: {
-              source: "env",
-              provider: "default",
-              id: "MISSING_SLACK_SIGNING_SECRET",
-            },
-            accounts: {
-              work: {
-                enabled: true,
-                mode: "socket",
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.slack?.signingSecret).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_SLACK_SIGNING_SECRET",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.slack.signingSecret",
-    );
-  });
-
-  it("treats Slack appToken refs as inactive when mode is http", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          slack: {
-            mode: "http",
-            appToken: {
-              source: "env",
-              provider: "default",
-              id: "MISSING_SLACK_APP_TOKEN",
-            },
-            accounts: {
-              work: {
-                enabled: true,
-                mode: "http",
-                appToken: {
-                  source: "env",
-                  provider: "default",
-                  id: "MISSING_SLACK_WORK_APP_TOKEN",
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.slack?.appToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_SLACK_APP_TOKEN",
-    });
-    expect(snapshot.config.channels?.slack?.accounts?.work?.appToken).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_SLACK_WORK_APP_TOKEN",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-      expect.arrayContaining(["channels.slack.appToken", "channels.slack.accounts.work.appToken"]),
-    );
-  });
-
-  it("treats top-level Google Chat serviceAccount as inactive when enabled accounts use serviceAccountRef", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          googlechat: {
-            serviceAccount: {
-              source: "env",
-              provider: "default",
-              id: "MISSING_GOOGLECHAT_BASE_SERVICE_ACCOUNT",
-            },
-            accounts: {
-              work: {
-                enabled: true,
-                serviceAccountRef: {
-                  source: "env",
-                  provider: "default",
-                  id: "GOOGLECHAT_WORK_SERVICE_ACCOUNT",
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        GOOGLECHAT_WORK_SERVICE_ACCOUNT: "work-service-account-json",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.googlechat?.serviceAccount).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_GOOGLECHAT_BASE_SERVICE_ACCOUNT",
-    });
-    expect(snapshot.config.channels?.googlechat?.accounts?.work?.serviceAccount).toBe(
-      "work-service-account-json",
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.googlechat.serviceAccount",
-    );
-  });
-
-  it("fails when non-default Discord account inherits an unresolved top-level token ref", async () => {
-    await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          channels: {
-            discord: {
-              token: {
-                source: "env",
-                provider: "default",
-                id: "MISSING_DISCORD_BASE_TOKEN",
-              },
-              accounts: {
-                work: {
-                  enabled: true,
-                },
-              },
-            },
-          },
-        }),
-        env: {},
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow('Environment variable "MISSING_DISCORD_BASE_TOKEN" is missing or empty.');
-  });
-
-  it("treats top-level Discord token refs as inactive when account token is explicitly blank", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          discord: {
-            token: {
-              source: "env",
-              provider: "default",
-              id: "MISSING_DISCORD_DEFAULT_TOKEN",
-            },
-            accounts: {
-              default: {
-                enabled: true,
-                token: "",
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.discord?.token).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_DISCORD_DEFAULT_TOKEN",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain("channels.discord.token");
-  });
-
-  it("treats Discord PluralKit token refs as inactive when PluralKit is disabled", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          discord: {
-            pluralkit: {
-              enabled: false,
-              token: {
-                source: "env",
-                provider: "default",
-                id: "MISSING_DISCORD_PLURALKIT_TOKEN",
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.discord?.pluralkit?.token).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_DISCORD_PLURALKIT_TOKEN",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.discord.pluralkit.token",
-    );
-  });
-
-  it("treats Discord voice TTS refs as inactive when voice is disabled", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          discord: {
-            voice: {
-              enabled: false,
-              tts: {
-                openai: {
-                  apiKey: {
-                    source: "env",
-                    provider: "default",
-                    id: "MISSING_DISCORD_VOICE_TTS_OPENAI",
-                  },
-                },
-              },
-            },
-            accounts: {
-              work: {
-                enabled: true,
-                voice: {
-                  enabled: false,
-                  tts: {
-                    openai: {
-                      apiKey: {
-                        source: "env",
-                        provider: "default",
-                        id: "MISSING_DISCORD_WORK_VOICE_TTS_OPENAI",
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.discord?.voice?.tts?.providers?.openai?.apiKey).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_DISCORD_VOICE_TTS_OPENAI",
-    });
-    expect(
-      snapshot.config.channels?.discord?.accounts?.work?.voice?.tts?.providers?.openai?.apiKey,
-    ).toEqual({
-      source: "env",
-      provider: "default",
-      id: "MISSING_DISCORD_WORK_VOICE_TTS_OPENAI",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-      expect.arrayContaining([
-        "channels.discord.voice.tts.providers.openai.apiKey",
-        "channels.discord.accounts.work.voice.tts.providers.openai.apiKey",
-      ]),
-    );
-  });
-
-  it("handles Discord nested inheritance for enabled and disabled accounts", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          discord: {
-            voice: {
-              tts: {
-                providers: {
-                  openai: {
-                    apiKey: { source: "env", provider: "default", id: "DISCORD_BASE_TTS_OPENAI" },
-                  },
-                },
-              },
-            },
-            pluralkit: {
-              token: { source: "env", provider: "default", id: "DISCORD_BASE_PK_TOKEN" },
-            },
-            accounts: {
-              enabledInherited: {
-                enabled: true,
-              },
-              enabledOverride: {
-                enabled: true,
-                voice: {
-                  tts: {
-                    providers: {
-                      openai: {
-                        apiKey: {
-                          source: "env",
-                          provider: "default",
-                          id: "DISCORD_ENABLED_OVERRIDE_TTS_OPENAI",
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-              disabledOverride: {
-                enabled: false,
-                voice: {
-                  tts: {
-                    providers: {
-                      openai: {
-                        apiKey: {
-                          source: "env",
-                          provider: "default",
-                          id: "DISCORD_DISABLED_OVERRIDE_TTS_OPENAI",
-                        },
-                      },
-                    },
-                  },
-                },
-                pluralkit: {
-                  token: {
-                    source: "env",
-                    provider: "default",
-                    id: "DISCORD_DISABLED_OVERRIDE_PK_TOKEN",
-                  },
-                },
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        DISCORD_BASE_TTS_OPENAI: "base-tts-openai",
-        DISCORD_BASE_PK_TOKEN: "base-pk-token",
-        DISCORD_ENABLED_OVERRIDE_TTS_OPENAI: "enabled-override-tts-openai",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(snapshot.config.channels?.discord?.voice?.tts?.providers?.openai?.apiKey).toBe(
-      "base-tts-openai",
-    );
-    expect(snapshot.config.channels?.discord?.pluralkit?.token).toBe("base-pk-token");
-    expect(
-      snapshot.config.channels?.discord?.accounts?.enabledOverride?.voice?.tts?.providers?.openai
-        ?.apiKey,
-    ).toBe("enabled-override-tts-openai");
-    expect(
-      snapshot.config.channels?.discord?.accounts?.disabledOverride?.voice?.tts?.providers?.openai
-        ?.apiKey,
-    ).toEqual({
-      source: "env",
-      provider: "default",
-      id: "DISCORD_DISABLED_OVERRIDE_TTS_OPENAI",
-    });
-    expect(snapshot.config.channels?.discord?.accounts?.disabledOverride?.pluralkit?.token).toEqual(
-      {
-        source: "env",
-        provider: "default",
-        id: "DISCORD_DISABLED_OVERRIDE_PK_TOKEN",
-      },
-    );
-    expect(snapshot.warnings.map((warning) => warning.path)).toEqual(
-      expect.arrayContaining([
-        "channels.discord.accounts.disabledOverride.voice.tts.providers.openai.apiKey",
-        "channels.discord.accounts.disabledOverride.pluralkit.token",
-      ]),
-    );
-  });
-
-  it("skips top-level Discord voice refs when all enabled accounts override nested voice config", async () => {
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        channels: {
-          discord: {
-            voice: {
-              tts: {
-                providers: {
-                  openai: {
-                    apiKey: {
-                      source: "env",
-                      provider: "default",
-                      id: "DISCORD_UNUSED_BASE_TTS_OPENAI",
-                    },
-                  },
-                },
-              },
-            },
-            accounts: {
-              enabledOverride: {
-                enabled: true,
-                voice: {
-                  tts: {
-                    providers: {
-                      openai: {
-                        apiKey: {
-                          source: "env",
-                          provider: "default",
-                          id: "DISCORD_ENABLED_ONLY_TTS_OPENAI",
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-              disabledInherited: {
-                enabled: false,
-              },
-            },
-          },
-        },
-      }),
-      env: {
-        DISCORD_ENABLED_ONLY_TTS_OPENAI: "enabled-only-tts-openai",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(
-      snapshot.config.channels?.discord?.accounts?.enabledOverride?.voice?.tts?.providers?.openai
-        ?.apiKey,
-    ).toBe("enabled-only-tts-openai");
-    expect(snapshot.config.channels?.discord?.voice?.tts?.providers?.openai?.apiKey).toEqual({
-      source: "env",
-      provider: "default",
-      id: "DISCORD_UNUSED_BASE_TTS_OPENAI",
-    });
-    expect(snapshot.warnings.map((warning) => warning.path)).toContain(
-      "channels.discord.voice.tts.providers.openai.apiKey",
-    );
-  });
-
-  it("fails when an enabled Discord account override has an unresolved nested ref", async () => {
-    await expect(
-      prepareSecretsRuntimeSnapshot({
-        config: asConfig({
-          channels: {
-            discord: {
-              voice: {
-                tts: {
-                  providers: {
-                    openai: {
-                      apiKey: { source: "env", provider: "default", id: "DISCORD_BASE_TTS_OK" },
-                    },
-                  },
-                },
-              },
-              accounts: {
-                enabledOverride: {
-                  enabled: true,
-                  voice: {
-                    tts: {
-                      providers: {
-                        openai: {
-                          apiKey: {
-                            source: "env",
-                            provider: "default",
-                            id: "DISCORD_ENABLED_OVERRIDE_TTS_MISSING",
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        }),
-        env: {
-          DISCORD_BASE_TTS_OK: "base-tts-openai",
-        },
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      }),
-    ).rejects.toThrow(
-      'Environment variable "DISCORD_ENABLED_OVERRIDE_TTS_MISSING" is missing or empty.',
-    );
-  });
-
-  it("resolves SecretRef objects for active acpx MCP env vars", async () => {
-    const config = asConfig({
-      plugins: {
-        entries: {
-          acpx: {
-            enabled: true,
-            config: {
-              mcpServers: {
-                github: {
-                  command: "npx",
-                  env: {
-                    GITHUB_TOKEN: {
-                      source: "env",
-                      provider: "default",
-                      id: "GH_TOKEN_SECRET",
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: {
-        GH_TOKEN_SECRET: "ghp-object-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    const sourceEntries = snapshot.sourceConfig.plugins?.entries as Record<
-      string,
-      { config?: Record<string, unknown> }
-    >;
-    const sourceMcpServers = sourceEntries?.acpx?.config?.mcpServers as Record<
-      string,
-      { env?: Record<string, unknown> }
-    >;
-    const entries = snapshot.config.plugins?.entries as Record<
-      string,
-      { config?: Record<string, unknown> }
-    >;
-    const mcpServers = entries?.acpx?.config?.mcpServers as Record<
-      string,
-      { env?: Record<string, unknown> }
-    >;
-
-    expect(mcpServers?.github?.env?.GITHUB_TOKEN).toBe("ghp-object-token");
-    expect(sourceMcpServers?.github?.env?.GITHUB_TOKEN).toEqual({
-      source: "env",
-      provider: "default",
-      id: "GH_TOKEN_SECRET",
-    });
-  });
-
-  it("resolves inline env-template refs for active acpx MCP env vars", async () => {
-    const config = asConfig({
-      plugins: {
-        entries: {
-          acpx: {
-            enabled: true,
-            config: {
-              mcpServers: {
-                github: {
-                  command: "npx",
-                  env: {
-                    GITHUB_TOKEN: "${GH_TOKEN_SECRET}",
-                    SECOND_TOKEN: "${SECOND_SECRET}",
-                    LITERAL: "literal-value",
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: {
-        GH_TOKEN_SECRET: "ghp-inline-token",
-        SECOND_SECRET: "ghp-second-token",
-      },
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    const entries = snapshot.config.plugins?.entries as Record<
-      string,
-      { config?: Record<string, unknown> }
-    >;
-    const mcpServers = entries?.acpx?.config?.mcpServers as Record<
-      string,
-      { env?: Record<string, unknown> }
-    >;
-    expect(mcpServers?.github?.env?.GITHUB_TOKEN).toBe("ghp-inline-token");
-    expect(mcpServers?.github?.env?.SECOND_TOKEN).toBe("ghp-second-token");
-    expect(mcpServers?.github?.env?.LITERAL).toBe("literal-value");
-  });
-
-  it("treats bundled acpx MCP env refs as inactive until the plugin is enabled", async () => {
-    const config = asConfig({
-      plugins: {
-        entries: {
-          acpx: {
-            config: {
-              mcpServers: {
-                github: {
-                  command: "npx",
-                  env: {
-                    GITHUB_TOKEN: {
-                      source: "env",
-                      provider: "default",
-                      id: "GH_TOKEN_SECRET",
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const snapshot = await prepareSecretsRuntimeSnapshot({
-      config,
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: () => ({ version: 1, profiles: {} }),
-    });
-
-    expect(
-      snapshot.warnings.some(
-        (warning) =>
-          warning.code === "SECRETS_REF_IGNORED_INACTIVE_SURFACE" &&
-          warning.path === "plugins.entries.acpx.config.mcpServers.github.env.GITHUB_TOKEN",
       ),
-    ).toBe(true);
-
-    const entries = snapshot.config.plugins?.entries as Record<
-      string,
-      { config?: Record<string, unknown> }
-    >;
-    const mcpServers = entries?.acpx?.config?.mcpServers as Record<
-      string,
-      { env?: Record<string, unknown> }
-    >;
-    expect(mcpServers?.github?.env?.GITHUB_TOKEN).toEqual({
-      source: "env",
-      provider: "default",
-      id: "GH_TOKEN_SECRET",
-    });
-  });
-
-  it("does not write inherited auth stores during runtime secret activation", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-secrets-runtime-"));
-    const stateDir = path.join(root, ".openclaw");
-    const mainAgentDir = path.join(stateDir, "agents", "main", "agent");
-    const workerStorePath = path.join(stateDir, "agents", "worker", "agent", "auth-profiles.json");
-    const prevStateDir = process.env.OPENCLAW_STATE_DIR;
-
-    try {
-      await fs.mkdir(mainAgentDir, { recursive: true });
-      await fs.writeFile(
-        path.join(mainAgentDir, "auth-profiles.json"),
-        JSON.stringify({
-          ...loadAuthStoreWithProfiles({
-            "openai:default": {
-              type: "api_key",
-              provider: "openai",
-              keyRef: OPENAI_ENV_KEY_REF,
-            },
-          }),
-        }),
-        "utf8",
-      );
-      process.env.OPENCLAW_STATE_DIR = stateDir;
-
-      await prepareSecretsRuntimeSnapshot({
-        config: {
-          agents: {
-            list: [{ id: "worker" }],
-          },
-        },
-        env: { OPENAI_API_KEY: "sk-runtime-worker" }, // pragma: allowlist secret
-      });
-
-      await expect(fs.access(workerStorePath)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally {
-      if (prevStateDir === undefined) {
-        delete process.env.OPENCLAW_STATE_DIR;
-      } else {
-        process.env.OPENCLAW_STATE_DIR = prevStateDir;
-      }
-      await fs.rm(root, { recursive: true, force: true });
-    }
+    ).rejects.toThrow(/must not include "\." or "\.\." path segments/i);
   });
 });

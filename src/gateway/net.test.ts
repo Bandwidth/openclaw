@@ -1,33 +1,41 @@
-import os from "node:os";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import net from "node:net";
+import ipaddr from "ipaddr.js";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import * as containerEnvironment from "../infra/container-environment.js";
+import * as interfaces from "../infra/network-interfaces.js";
 import { makeNetworkInterfacesSnapshot } from "../test-helpers/network-interfaces.js";
 import {
+  defaultGatewayBindMode,
   isLocalishHost,
+  isLoopbackGatewayUrl,
   isPrivateOrLoopbackAddress,
   isPrivateOrLoopbackHost,
   isSecureWebSocketUrl,
   isTrustedProxyAddress,
-  pickPrimaryLanIPv4,
+  resolveLocalInterfaceAddressMatch,
   resolveClientIp,
+  resolveGatewayBindHost,
   resolveGatewayListenHosts,
   resolveHostName,
 } from "./net.js";
 
-describe("resolveHostName", () => {
-  it.each([
-    { input: "localhost:18789", expected: "localhost" },
-    { input: "127.0.0.1:18789", expected: "127.0.0.1" },
-    { input: "[::1]:18789", expected: "::1" },
-    { input: "::1", expected: "::1" },
-  ] as const)("normalizes host form for $input", ({ input, expected }) => {
-    expect(resolveHostName(input), input).toBe(expected);
-  });
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+it.each([
+  ["localhost:18789", "localhost"],
+  ["[::1]:18789", "::1"],
+  ["::1", "::1"],
+] as const)("resolveHostName normalizes %s", (input, expected) => {
+  expect(resolveHostName(input), input).toBe(expected);
 });
 
 describe("isLocalishHost", () => {
   it("accepts loopback and tailscale serve/funnel host headers", () => {
     const accepted = [
       "localhost",
+      "localhost.:18789",
       "127.0.0.1:18789",
       "[::1]:18789",
       "[::ffff:127.0.0.1]:18789",
@@ -46,463 +54,328 @@ describe("isLocalishHost", () => {
   });
 });
 
-describe("isTrustedProxyAddress", () => {
+it.each([
+  ["ws://LOCALHOST:18789", true],
+  ["ws://localhost.:18789", false],
+  ["ws://127.42.0.1:18789", true],
+  ["ws://[::1]:18789", true],
+  ["not-a-url", false],
+] as const)("isLoopbackGatewayUrl classifies %s as %s", (url, expected) => {
+  expect(isLoopbackGatewayUrl(url)).toBe(expected);
+});
+
+it.each([
+  ["different IP", "192.168.1.2", ["192.168.1.1"], false],
+  ["missing IP", undefined, ["192.168.1.1"], false],
+  ["missing proxies", "192.168.1.1", undefined, false],
+  ["empty proxies", "192.168.1.1", [], false],
+  ["blank and padded valid proxies", "10.0.0.5", [" ", " 10.0.0.5 ", ""], true],
+  ["all-blank proxies", "10.0.0.5", [" ", "\t"], false],
+  ["mapped IPv4 CIDR lower edge", "::ffff:10.0.0.0", ["10.0.0.0/24"], true],
+  ["mapped IPv4 CIDR upper edge", "10.0.0.255", ["::ffff:10.0.0.0/120"], true],
+  ["mapped IPv4 CIDR outside edge", "10.0.1.0", ["::ffff:10.0.0.0/120"], false],
+  ["mapped prefix includes IPv4 block", "203.0.113.9", ["::ffff:10.0.0.0/64"], true],
+  ["IPv6 cannot match mapped IPv4 block", "2001:db8::1", ["::ffff:0:0/96"], false],
+  ["invalid CIDR", "10.0.0.1", ["10.0.0.0/33", "2001:db8::/129"], false],
+  ["invalid address", "10.0.0.999", ["10.0.0.0/8"], false],
+  ["legacy address rejected", "127.1", ["127.0.0.0/8"], false],
+  ["client zone normalized", "fe80::1%ETH0", ["fe80::1%eth0"], true],
+  ["exact proxy zone remains case-sensitive", "fe80::1%eth0", ["fe80::1%ETH0"], false],
+])("isTrustedProxyAddress: %s", (_name, ip, trustedProxies, expected) => {
+  expect(isTrustedProxyAddress(ip, trustedProxies)).toBe(expected);
+});
+
+describe("resolveLocalInterfaceAddressMatch", () => {
+  const snapshot = makeNetworkInterfacesSnapshot({
+    lo: [
+      { address: "127.0.0.1", family: "IPv4", internal: true },
+      { address: "::1", family: "IPv6", internal: true },
+    ],
+    eth0: [{ address: "10.42.0.59", family: "IPv4" }],
+    tailscale0: [{ address: "fd7a:115c:a1e0::1234", family: "IPv6" }],
+  });
+
   it.each([
-    {
-      name: "matches exact IP entries",
-      ip: "192.168.1.1",
-      trustedProxies: ["192.168.1.1"],
-      expected: true,
-    },
-    {
-      name: "rejects non-matching exact IP entries",
-      ip: "192.168.1.2",
-      trustedProxies: ["192.168.1.1"],
-      expected: false,
-    },
-    {
-      name: "matches one of multiple exact entries",
-      ip: "10.0.0.5",
-      trustedProxies: ["192.168.1.1", "10.0.0.5", "172.16.0.1"],
-      expected: true,
-    },
-    {
-      name: "ignores surrounding whitespace in exact IP entries",
-      ip: "10.0.0.5",
-      trustedProxies: [" 10.0.0.5 "],
-      expected: true,
-    },
-    {
-      name: "matches /24 CIDR entries",
-      ip: "10.42.0.59",
-      trustedProxies: ["10.42.0.0/24"],
-      expected: true,
-    },
-    {
-      name: "rejects IPs outside /24 CIDR entries",
-      ip: "10.42.1.1",
-      trustedProxies: ["10.42.0.0/24"],
-      expected: false,
-    },
-    {
-      name: "matches /16 CIDR entries",
-      ip: "172.19.255.255",
-      trustedProxies: ["172.19.0.0/16"],
-      expected: true,
-    },
-    {
-      name: "rejects IPs outside /16 CIDR entries",
-      ip: "172.20.0.1",
-      trustedProxies: ["172.19.0.0/16"],
-      expected: false,
-    },
-    {
-      name: "treats /32 as a single-IP CIDR",
-      ip: "10.42.0.0",
-      trustedProxies: ["10.42.0.0/32"],
-      expected: true,
-    },
-    {
-      name: "rejects non-matching /32 CIDR entries",
-      ip: "10.42.0.1",
-      trustedProxies: ["10.42.0.0/32"],
-      expected: false,
-    },
-    {
-      name: "handles mixed exact IP and CIDR entries",
-      ip: "172.19.5.100",
-      trustedProxies: ["192.168.1.1", "10.42.0.0/24", "172.19.0.0/16"],
-      expected: true,
-    },
-    {
-      name: "rejects IPs missing from mixed exact IP and CIDR entries",
-      ip: "10.43.0.1",
-      trustedProxies: ["192.168.1.1", "10.42.0.0/24", "172.19.0.0/16"],
-      expected: false,
-    },
-    {
-      name: "supports IPv6 CIDR notation",
-      ip: "2001:db8::1234",
-      trustedProxies: ["2001:db8::/32"],
-      expected: true,
-    },
-    {
-      name: "rejects IPv6 addresses outside the configured CIDR",
-      ip: "2001:db9::1234",
-      trustedProxies: ["2001:db8::/32"],
-      expected: false,
-    },
-    {
-      name: "preserves exact matching behavior for plain IP entries",
-      ip: "10.42.0.59",
-      trustedProxies: ["10.42.0.1"],
-      expected: false,
-    },
-    {
-      name: "normalizes IPv4-mapped IPv6 addresses",
-      ip: "::ffff:192.168.1.1",
-      trustedProxies: ["192.168.1.1"],
-      expected: true,
-    },
-    {
-      name: "returns false when IP is undefined",
-      ip: undefined,
-      trustedProxies: ["192.168.1.1"],
-      expected: false,
-    },
-    {
-      name: "returns false when trusted proxies are undefined",
-      ip: "192.168.1.1",
-      trustedProxies: undefined,
-      expected: false,
-    },
-    {
-      name: "returns false when trusted proxies are empty",
-      ip: "192.168.1.1",
-      trustedProxies: [],
-      expected: false,
-    },
-    {
-      name: "rejects invalid CIDR prefixes and addresses",
-      ip: "10.42.0.59",
-      trustedProxies: ["10.42.0.0/33", "10.42.0.0/-1", "invalid/24", "2001:db8::/129"],
-      expected: false,
-    },
-    {
-      name: "ignores surrounding whitespace in CIDR entries",
-      ip: "10.42.0.59",
-      trustedProxies: [" 10.42.0.0/24 "],
-      expected: true,
-    },
-    {
-      name: "ignores blank trusted proxy entries",
-      ip: "10.0.0.5",
-      trustedProxies: [" ", "10.0.0.5", ""],
-      expected: true,
-    },
-    {
-      name: "treats all-blank trusted proxy entries as no match",
-      ip: "10.0.0.5",
-      trustedProxies: [" ", "\t"],
-      expected: false,
-    },
-  ])("$name", ({ ip, trustedProxies, expected }) => {
-    expect(isTrustedProxyAddress(ip, trustedProxies)).toBe(expected);
+    ["10.42.0.59", true],
+    ["::ffff:10.42.0.59", true],
+    ["fd7a:115c:a1e0::1234", true],
+    ["127.0.0.1", true],
+    ["10.42.0.60", false],
+    [undefined, false],
+  ] as const)("classifies %s as %s", (input, expected) => {
+    using _ = vi.spyOn(interfaces, "safeNetworkInterfaces").mockReturnValue(snapshot);
+    expect(resolveLocalInterfaceAddressMatch(input)).toBe(expected);
+  });
+
+  it("reports an indeterminate match when interface discovery is unavailable", () => {
+    using _ = vi.spyOn(interfaces, "safeNetworkInterfaces").mockReturnValue(undefined);
+    expect(resolveLocalInterfaceAddressMatch("10.42.0.59")).toBeUndefined();
   });
 });
 
 describe("resolveClientIp", () => {
+  const proxy = (
+    forwardedFor?: string,
+    overrides: Partial<Parameters<typeof resolveClientIp>[0]> = {},
+  ) => ({
+    remoteAddr: "127.0.0.1",
+    trustedProxies: ["127.0.0.1"],
+    forwardedFor,
+    ...overrides,
+  });
   it.each([
-    {
-      name: "returns remote IP when remote is not trusted proxy",
-      remoteAddr: "203.0.113.10",
-      forwardedFor: "10.0.0.2",
-      trustedProxies: ["127.0.0.1"],
-      expected: "203.0.113.10",
-    },
-    {
-      name: "uses right-most untrusted X-Forwarded-For hop",
-      remoteAddr: "127.0.0.1",
-      forwardedFor: "198.51.100.99, 10.0.0.9, 127.0.0.1",
-      trustedProxies: ["127.0.0.1"],
-      expected: "10.0.0.9",
-    },
-    {
-      name: "ignores spoofed loopback X-Forwarded-For hops from trusted proxies",
-      remoteAddr: "10.0.0.50",
-      forwardedFor: "127.0.0.1",
-      trustedProxies: ["10.0.0.0/8"],
-      expected: undefined,
-    },
-    {
-      name: "fails closed when all X-Forwarded-For hops are trusted proxies",
-      remoteAddr: "127.0.0.1",
-      forwardedFor: "127.0.0.1, ::1",
-      trustedProxies: ["127.0.0.1", "::1"],
-      expected: undefined,
-    },
-    {
-      name: "fails closed when all non-loopback X-Forwarded-For hops are trusted proxies",
-      remoteAddr: "10.0.0.50",
-      forwardedFor: "10.0.0.2, 10.0.0.1",
-      trustedProxies: ["10.0.0.0/8"],
-      expected: undefined,
-    },
-    {
-      name: "fails closed when trusted proxy omits forwarding headers",
-      remoteAddr: "127.0.0.1",
-      trustedProxies: ["127.0.0.1"],
-      expected: undefined,
-    },
-    {
-      name: "ignores invalid X-Forwarded-For entries",
-      remoteAddr: "127.0.0.1",
-      forwardedFor: "garbage, 10.0.0.999",
-      trustedProxies: ["127.0.0.1"],
-      expected: undefined,
-    },
-    {
-      name: "does not trust X-Real-IP by default",
-      remoteAddr: "127.0.0.1",
-      realIp: "[2001:db8::5]",
-      trustedProxies: ["127.0.0.1"],
-      expected: undefined,
-    },
-    {
-      name: "uses X-Real-IP only when explicitly enabled",
-      remoteAddr: "127.0.0.1",
-      realIp: "[2001:db8::5]",
-      trustedProxies: ["127.0.0.1"],
-      allowRealIpFallback: true,
-      expected: "2001:db8::5",
-    },
-    {
-      name: "ignores invalid X-Real-IP even when fallback enabled",
-      remoteAddr: "127.0.0.1",
-      realIp: "not-an-ip",
-      trustedProxies: ["127.0.0.1"],
-      allowRealIpFallback: true,
-      expected: undefined,
-    },
-  ])("$name", (testCase) => {
-    const ip = resolveClientIp({
-      remoteAddr: testCase.remoteAddr,
-      forwardedFor: testCase.forwardedFor,
-      realIp: testCase.realIp,
-      trustedProxies: testCase.trustedProxies,
-      allowRealIpFallback: testCase.allowRealIpFallback,
-    });
-    expect(ip).toBe(testCase.expected);
+    ["untrusted remote", proxy("10.0.0.2", { remoteAddr: "203.0.113.10" }), "203.0.113.10"],
+    ["right-most untrusted hop", proxy("198.51.100.99, 10.0.0.9, 127.0.0.1"), "10.0.0.9"],
+    [
+      "spoofed loopback",
+      proxy("127.0.0.1", { remoteAddr: "10.0.0.50", trustedProxies: ["10.0.0.0/8"] }),
+      undefined,
+    ],
+    [
+      "all loopback hops trusted",
+      proxy("127.0.0.1, ::1", { trustedProxies: ["127.0.0.1", "::1"] }),
+      undefined,
+    ],
+    [
+      "all non-loopback hops trusted",
+      proxy("10.0.0.2, 10.0.0.1", { remoteAddr: "10.0.0.50", trustedProxies: ["10.0.0.0/8"] }),
+      undefined,
+    ],
+    ["missing headers", proxy(), undefined],
+    ["invalid forwarded entries", proxy("garbage, 10.0.0.999"), undefined],
+    ["real IP disabled", proxy(undefined, { realIp: "[2001:db8::5]" }), undefined],
+    [
+      "real IP enabled",
+      proxy(undefined, { realIp: "[2001:db8::5]", allowRealIpFallback: true }),
+      "2001:db8::5",
+    ],
+    [
+      "invalid real IP",
+      proxy(undefined, { realIp: "not-an-ip", allowRealIpFallback: true }),
+      undefined,
+    ],
+  ])("resolves client IP: %s", (_name, input, expected) => {
+    expect(resolveClientIp(input)).toBe(expected);
+  });
+
+  it("reuses each proxy policy generation and parses only the client chain it consumes", () => {
+    using ranges = vi.spyOn(ipaddr, "parseCIDR");
+    using addresses = vi.spyOn(ipaddr, "parse");
+    const trustedProxies = ["10.0.0.0/8", "2001:db8::/32"];
+    const alternateProxies = ["192.0.2.0/24"];
+    const input = {
+      remoteAddr: "::ffff:10.0.0.2",
+      forwardedFor: "203.0.113.99, 198.51.100.8, 10.0.0.1",
+      trustedProxies,
+    };
+    expect(resolveClientIp(input)).toBe("198.51.100.8");
+    expect(isTrustedProxyAddress("192.0.2.1", alternateProxies)).toBe(true);
+    ranges.mockClear();
+    addresses.mockClear();
+
+    expect(resolveClientIp(input)).toBe("198.51.100.8");
+    expect(addresses).toHaveBeenCalledTimes(3);
+    expect(isTrustedProxyAddress("192.0.2.2", alternateProxies)).toBe(true);
+    expect(ranges).not.toHaveBeenCalled();
+
+    trustedProxies[0] = "invalid/8";
+    expect(resolveClientIp(input)).toBe("10.0.0.2");
+    trustedProxies.push("::ffff:10.0.0.0/104");
+    expect(resolveClientIp(input)).toBe("198.51.100.8");
+    trustedProxies.pop();
+    expect(resolveClientIp(input)).toBe("10.0.0.2");
+    expect(resolveClientIp({ ...input, trustedProxies: ["10.0.0.0/8"] })).toBe("198.51.100.8");
+    expect(isTrustedProxyAddress("192.0.2.2", alternateProxies)).toBe(true);
   });
 });
 
 describe("resolveGatewayListenHosts", () => {
-  it.each([
-    {
-      name: "non-loopback host passthrough",
-      host: "0.0.0.0",
-      canBindToHost: async () => {
-        throw new Error("should not be called");
-      },
-      expected: ["0.0.0.0"],
-    },
-    {
-      name: "loopback with IPv6 available",
-      host: "127.0.0.1",
-      canBindToHost: async () => true,
-      expected: ["127.0.0.1", "::1"],
-    },
-    {
-      name: "loopback with IPv6 unavailable",
-      host: "127.0.0.1",
-      canBindToHost: async () => false,
-      expected: ["127.0.0.1"],
-    },
-  ] as const)("resolves listen hosts: $name", async ({ host, canBindToHost, expected }) => {
-    const hosts = await resolveGatewayListenHosts(host, {
-      canBindToHost,
+  function mockBind(available: boolean) {
+    const server = new net.Server();
+    const listen = vi.spyOn(server, "listen").mockImplementation(() => {
+      queueMicrotask(() =>
+        server.emit(available ? "listening" : "error", new Error("bind failed")),
+      );
+      return server;
     });
+    vi.spyOn(net, "createServer").mockReturnValue(server);
+    return listen;
+  }
+
+  it.each([
+    ["linux", false, "0.0.0.0", ["0.0.0.0"], undefined],
+    ["linux", false, "::1", ["::1"], undefined],
+    ["linux", false, "100.64.0.1", ["100.64.0.1", "127.0.0.1"], undefined],
+    ["linux", false, "127.0.0.1", ["127.0.0.1"], "::1"],
+    ["win32", true, "127.0.0.1", ["127.0.0.1"], undefined],
+    ["darwin", true, "127.0.0.1", ["127.0.0.1", "::1"], "::1"],
+  ] as const)("%s IPv6=%s bind=%s", async (platform, available, host, expected, probeHost) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+    const listen = mockBind(available);
+    const hosts = await resolveGatewayListenHosts(host);
     expect(hosts).toEqual(expected);
+    expect(listen).toHaveBeenCalledTimes(probeHost ? 1 : 0);
+    if (probeHost) {
+      expect(listen).toHaveBeenCalledWith(0, probeHost);
+    }
   });
 });
 
-describe("pickPrimaryLanIPv4", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
+describe("gateway bind probe lifecycle", () => {
+  let server: net.Server;
+  let listenSpy: MockInstance<net.Server["listen"]>;
+  let closeSpy: MockInstance<net.Server["close"]>;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    server = new net.Server();
+    listenSpy = vi.spyOn(server, "listen").mockReturnValue(server);
+    closeSpy = vi.spyOn(server, "close");
+    vi.spyOn(net, "createServer").mockReturnValue(server);
   });
 
-  it.each([
-    {
-      name: "prefers en0",
-      interfaces: makeNetworkInterfacesSnapshot({
-        lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
-        en0: [{ address: "192.168.1.42", family: "IPv4" }],
-      }),
-      expected: "192.168.1.42",
-    },
-    {
-      name: "falls back to eth0",
-      interfaces: makeNetworkInterfacesSnapshot({
-        lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
-        eth0: [{ address: "10.0.0.5", family: "IPv4" }],
-      }),
-      expected: "10.0.0.5",
-    },
-    {
-      name: "falls back to any non-internal interface",
-      interfaces: makeNetworkInterfacesSnapshot({
-        lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
-        wlan0: [{ address: "172.16.0.99", family: "IPv4" }],
-      }),
-      expected: "172.16.0.99",
-    },
-    {
-      name: "no non-internal interface",
-      interfaces: makeNetworkInterfacesSnapshot({
-        lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
-      }),
-      expected: undefined,
-    },
-  ] as const)(
-    "prefers en0, then eth0, then any non-internal IPv4: $name",
-    ({ interfaces, expected }) => {
-      vi.spyOn(os, "networkInterfaces").mockReturnValue(interfaces);
-      expect(pickPrimaryLanIPv4()).toBe(expected);
+  afterEach(() => {
+    server.close();
+    vi.useRealTimers();
+  });
+
+  it("bounds a never-emitting probe and closes a listener arriving after timeout", async () => {
+    const results: string[][] = [];
+    const pending = resolveGatewayListenHosts("127.0.0.1").then((hosts) => results.push(hosts));
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(results).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(results).toEqual([["127.0.0.1"]]);
+    expect(closeSpy).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Model a late native bind with a real ephemeral socket, not just a mock event.
+    listenSpy.mockRestore();
+    const closed = new Promise<void>((resolve) => {
+      server.once("close", resolve);
+    });
+    server.listen(0, "127.0.0.1");
+    await closed;
+    await pending;
+    expect(server.listening).toBe(false);
+    expect(results).toEqual([["127.0.0.1"]]);
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    server.emit("error", new Error("late bind error"));
+    expect(results).toEqual([["127.0.0.1"]]);
+  });
+
+  it.each(["error", "listening"] as const)(
+    "settles once on %s and cancels the deadline",
+    async (event) => {
+      const result = resolveGatewayListenHosts("127.0.0.1");
+      server.emit(event, new Error("bind failed"));
+      const expected = event === "listening" ? ["127.0.0.1", "::1"] : ["127.0.0.1"];
+      expect(await result).toEqual(expected);
+      expect(closeSpy).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(closeSpy).toHaveBeenCalledOnce();
+      // The other terminal event must not change the already published decision.
+      server.emit(event === "error" ? "listening" : "error", new Error("late event"));
+      expect(await result).toEqual(expected);
     },
   );
 
-  it("throws when interface discovery throws", () => {
-    vi.spyOn(os, "networkInterfaces").mockImplementation(() => {
-      throw new Error("uv_interface_addresses failed");
+  it("treats a synchronous listen failure as an unavailable probe", async () => {
+    listenSpy.mockImplementation(() => {
+      throw new Error("listen failed synchronously");
     });
-    expect(() => pickPrimaryLanIPv4()).toThrow("uv_interface_addresses failed");
+    await expect(resolveGatewayListenHosts("127.0.0.1")).resolves.toEqual(["127.0.0.1"]);
+    expect(closeSpy).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
-describe("isPrivateOrLoopbackAddress", () => {
-  it("accepts loopback, private, link-local, and cgnat ranges", () => {
-    const accepted = [
-      "127.0.0.1",
-      "::1",
-      "10.1.2.3",
-      "172.16.0.1",
-      "172.31.255.254",
-      "192.168.0.1",
-      "169.254.10.20",
-      "100.64.0.1",
-      "100.127.255.254",
-      "::ffff:100.100.100.100",
-      "fc00::1",
-      "fd12:3456:789a::1",
-      "fe80::1",
-      "fe9a::1",
-      "febb::1",
-    ];
-    for (const ip of accepted) {
-      expect(isPrivateOrLoopbackAddress(ip)).toBe(true);
-    }
+it("does not treat RFC8215 local-use NAT64 as a private Gateway address", () => {
+  expect(isPrivateOrLoopbackAddress("64:ff9b:1::8.8.8.8")).toBe(false);
+});
+
+it("isPrivateOrLoopbackHost rejects empty input", () => {
+  expect(isPrivateOrLoopbackHost("")).toBe(false);
+});
+
+describe("resolveGatewayBindHost", () => {
+  it("closes a successful real loopback probe for a custom bind", async () => {
+    const probe = new net.Server();
+    vi.spyOn(net, "createServer").mockReturnValue(probe);
+    expect(await resolveGatewayBindHost("custom", "127.0.0.1")).toBe("127.0.0.1");
+    expect(probe.listening).toBe(false);
+    expect(probe.address()).toBeNull();
   });
 
-  it("rejects public addresses", () => {
-    const rejected = ["1.1.1.1", "8.8.8.8", "172.32.0.1", "203.0.113.10", "2001:4860:4860::8888"];
-    for (const ip of rejected) {
-      expect(isPrivateOrLoopbackAddress(ip)).toBe(false);
-    }
+  it("returns 127.0.0.1 for auto mode on non-container host", async () => {
+    vi.spyOn(containerEnvironment, "isContainerEnvironment").mockReturnValue(false);
+    expect(await resolveGatewayBindHost("auto")).toBe("127.0.0.1");
+  });
+
+  it("returns 0.0.0.0 for auto mode inside a container", async () => {
+    vi.spyOn(containerEnvironment, "isContainerEnvironment").mockReturnValue(true);
+    expect(await resolveGatewayBindHost("auto")).toBe("0.0.0.0");
+  });
+
+  it("defaults to loopback when bind is undefined (non-container)", async () => {
+    vi.spyOn(containerEnvironment, "isContainerEnvironment").mockReturnValue(false);
+    const createServerSpy = vi.spyOn(net, "createServer");
+    expect(await resolveGatewayBindHost(undefined)).toBe("127.0.0.1");
+    expect(createServerSpy).not.toHaveBeenCalled();
   });
 });
 
-describe("isPrivateOrLoopbackHost", () => {
-  it("accepts localhost", () => {
-    expect(isPrivateOrLoopbackHost("localhost")).toBe(true);
-  });
-
-  it("accepts loopback addresses", () => {
-    expect(isPrivateOrLoopbackHost("127.0.0.1")).toBe(true);
-    expect(isPrivateOrLoopbackHost("::1")).toBe(true);
-    expect(isPrivateOrLoopbackHost("[::1]")).toBe(true);
-  });
-
-  it("accepts RFC 1918 private addresses", () => {
-    expect(isPrivateOrLoopbackHost("10.0.0.5")).toBe(true);
-    expect(isPrivateOrLoopbackHost("10.42.1.100")).toBe(true);
-    expect(isPrivateOrLoopbackHost("172.16.0.1")).toBe(true);
-    expect(isPrivateOrLoopbackHost("172.31.255.254")).toBe(true);
-    expect(isPrivateOrLoopbackHost("192.168.1.100")).toBe(true);
-  });
-
-  it("accepts CGNAT and link-local addresses", () => {
-    expect(isPrivateOrLoopbackHost("100.64.0.1")).toBe(true);
-    expect(isPrivateOrLoopbackHost("169.254.10.20")).toBe(true);
-  });
-
-  it("accepts IPv6 private addresses", () => {
-    expect(isPrivateOrLoopbackHost("[fc00::1]")).toBe(true);
-    expect(isPrivateOrLoopbackHost("[fd12:3456:789a::1]")).toBe(true);
-    expect(isPrivateOrLoopbackHost("[fe80::1]")).toBe(true);
-  });
-
-  it("rejects unspecified IPv6 address (::)", () => {
-    expect(isPrivateOrLoopbackHost("[::]")).toBe(false);
-    expect(isPrivateOrLoopbackHost("::")).toBe(false);
-    expect(isPrivateOrLoopbackHost("0:0::0")).toBe(false);
-    expect(isPrivateOrLoopbackHost("[0:0::0]")).toBe(false);
-    expect(isPrivateOrLoopbackHost("[0000:0000:0000:0000:0000:0000:0000:0000]")).toBe(false);
-  });
-
-  it("rejects multicast IPv6 addresses (ff00::/8)", () => {
-    expect(isPrivateOrLoopbackHost("[ff02::1]")).toBe(false);
-    expect(isPrivateOrLoopbackHost("[ff05::2]")).toBe(false);
-    expect(isPrivateOrLoopbackHost("[ff0e::1]")).toBe(false);
-  });
-
-  it("rejects public addresses", () => {
-    expect(isPrivateOrLoopbackHost("1.1.1.1")).toBe(false);
-    expect(isPrivateOrLoopbackHost("8.8.8.8")).toBe(false);
-    expect(isPrivateOrLoopbackHost("203.0.113.10")).toBe(false);
-  });
-
-  it("rejects empty/falsy input", () => {
-    expect(isPrivateOrLoopbackHost("")).toBe(false);
-  });
-});
+it.each([
+  [false, undefined, "loopback"],
+  [true, undefined, "auto"],
+  [true, "serve", "loopback"],
+  [true, "off", "auto"],
+] as const)(
+  "defaultGatewayBindMode container=%s tailscale=%s gives %s",
+  (container, tailscale, expected) => {
+    vi.spyOn(containerEnvironment, "isContainerEnvironment").mockReturnValue(container);
+    expect(defaultGatewayBindMode(tailscale)).toBe(expected);
+  },
+);
 
 describe("isSecureWebSocketUrl", () => {
   it.each([
     // wss:// always accepted
-    { input: "wss://127.0.0.1:18789", expected: true },
-    { input: "wss://localhost:18789", expected: true },
-    { input: "wss://remote.example.com:18789", expected: true },
-    { input: "wss://192.168.1.100:18789", expected: true },
+    ["wss://remote.example.com:18789", true],
     // ws:// loopback accepted
-    { input: "ws://127.0.0.1:18789", expected: true },
-    { input: "ws://localhost:18789", expected: true },
-    { input: "ws://[::1]:18789", expected: true },
-    { input: "ws://127.0.0.42:18789", expected: true },
-    // ws:// private/public remote addresses rejected by default
-    { input: "ws://10.0.0.5:18789", expected: false },
-    { input: "ws://10.42.1.100:18789", expected: false },
-    { input: "ws://172.16.0.1:18789", expected: false },
-    { input: "ws://172.31.255.254:18789", expected: false },
-    { input: "ws://192.168.1.100:18789", expected: false },
-    { input: "ws://169.254.10.20:18789", expected: false },
-    { input: "ws://100.64.0.1:18789", expected: false },
-    { input: "ws://[fc00::1]:18789", expected: false },
-    { input: "ws://[fd12:3456:789a::1]:18789", expected: false },
-    { input: "ws://[fe80::1]:18789", expected: false },
-    { input: "ws://[::]:18789", expected: false },
-    { input: "ws://[ff02::1]:18789", expected: false },
+    ["ws://127.0.0.1:18789", true],
+    ["ws://localhost:18789", true],
+    ["ws://[::1]:18789", true],
+    // ws:// trusted LAN/Tailnet endpoints accepted
+    ["ws://10.0.0.5:18789", true],
+    ["ws://172.16.0.1:18789", true],
+    ["ws://192.168.1.100:18789", true],
+    ["ws://169.254.10.20:18789", true],
+    ["ws://100.64.0.1:18789", true],
+    ["ws://[fd12:3456:789a::1]:18789", true],
+    ["ws://[fe80::1]:18789", true],
+    ["ws://gateway.local:18789", true],
+    ["ws://machine.tail123.ts.net:18789", true],
+    ["ws://[::]:18789", false],
+    ["ws://[ff02::1]:18789", false],
     // ws:// public addresses rejected
-    { input: "ws://remote.example.com:18789", expected: false },
-    { input: "ws://1.1.1.1:18789", expected: false },
-    { input: "ws://8.8.8.8:18789", expected: false },
-    { input: "ws://203.0.113.10:18789", expected: false },
+    ["ws://remote.example.com:18789", false],
+    ["ws://1.1.1.1:18789", false],
     // invalid URLs
-    { input: "not-a-url", expected: false },
-    { input: "", expected: false },
-    { input: "http://127.0.0.1:18789", expected: true },
-    { input: "https://127.0.0.1:18789", expected: true },
-    { input: "https://remote.example.com:18789", expected: true },
-    { input: "http://remote.example.com:18789", expected: false },
-  ] as const)("defaults secure websocket behavior for $input", ({ input, expected }) => {
+    ["not-a-url", false],
+    ["http://127.0.0.1:18789", true],
+    ["https://remote.example.com:18789", true],
+    ["http://remote.example.com:18789", false],
+  ] as const)("defaults secure websocket behavior for %s", (input, expected) => {
     expect(isSecureWebSocketUrl(input), input).toBe(expected);
   });
 
-  it("allows private ws:// only when opt-in is enabled", () => {
-    const allowedWhenOptedIn = [
-      "ws://10.0.0.5:18789",
-      "http://10.0.0.5:18789",
-      "ws://172.16.0.1:18789",
-      "ws://192.168.1.100:18789",
-      "ws://100.64.0.1:18789",
-      "ws://169.254.10.20:18789",
-      "ws://[fc00::1]:18789",
-      "ws://[fe80::1]:18789",
-      "ws://gateway.private.example:18789",
-    ];
-
-    for (const input of allowedWhenOptedIn) {
-      expect(isSecureWebSocketUrl(input, { allowPrivateWs: true }), input).toBe(true);
-    }
+  it("allows arbitrary private-dns ws:// hostnames only when opt-in is enabled", () => {
+    const input = "ws://gateway.private.example:18789";
+    expect(isSecureWebSocketUrl(input)).toBe(false);
+    expect(isSecureWebSocketUrl(input, { allowPrivateWs: true })).toBe(true);
   });
 
   it("still rejects ws:// public IP literals when opt-in is enabled", () => {

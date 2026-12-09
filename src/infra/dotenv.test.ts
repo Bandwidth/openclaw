@@ -1,380 +1,185 @@
-import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { loadCliDotEnv } from "../cli/dotenv.js";
+import { deleteTestEnvValue, setTestEnvValue } from "../test-utils/env.js";
+import { loadGlobalRuntimeDotEnvFiles } from "./dotenv-global.js";
 import { loadDotEnv, loadWorkspaceDotEnvFile } from "./dotenv.js";
+import { clearEnv, envContents, useDotEnvFixture, writeEnvFile } from "./dotenv.test-support.js";
 
-async function writeEnvFile(filePath: string, contents: string) {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, contents, "utf8");
-}
+const loggerMocks = vi.hoisted(() => ({ warn: vi.fn() }));
 
-async function withIsolatedEnvAndCwd(run: () => Promise<void>) {
-  const prevEnv = { ...process.env };
-  try {
-    await run();
-  } finally {
-    vi.restoreAllMocks();
-    for (const key of Object.keys(process.env)) {
-      if (!(key in prevEnv)) {
-        delete process.env[key];
-      }
-    }
-    for (const [key, value] of Object.entries(prevEnv)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
+vi.mock("../logging/subsystem.js", () => ({
+  createSubsystemLogger: vi.fn(() => loggerMocks),
+}));
+
+const CREDENTIAL_AND_GATEWAY_ENV_KEYS = `
+  ANTHROPIC_API_KEY ANTHROPIC_API_KEY_SECONDARY ANTHROPIC_OAUTH_TOKEN
+  OPENAI_API_KEY OPENAI_API_KEYS OPENAI_API_KEY_SECONDARY
+  OPENCLAW_LIVE_ANTHROPIC_KEY OPENCLAW_LIVE_ANTHROPIC_KEYS OPENCLAW_LIVE_GEMINI_KEY
+  OPENCLAW_LIVE_OPENAI_KEY OPENCLAW_GATEWAY_TOKEN OPENCLAW_GATEWAY_PASSWORD OPENCLAW_GATEWAY_SECRET
+`
+  .trim()
+  .split(/\s+/);
+
+const WINDOWS_SHELL_TRUST_ROOT_ENV_KEYS =
+  "AppData ComSpec LocalAppData ProgramFiles ProgramW6432 SystemRoot windir"
+    .split(" ")
+    .flatMap((key) => [key, key.toUpperCase()]);
+
+function expectEnvUndefined(keys: readonly string[]) {
+  for (const key of keys) {
+    expect(process.env[key]).toBeUndefined();
   }
 }
 
-type DotEnvFixture = {
-  base: string;
-  cwdDir: string;
-  stateDir: string;
-};
+const fixture = useDotEnvFixture();
+beforeEach(() => clearEnv(["FOO", "BAR"]));
+const writeState = (contents: string) =>
+  writeEnvFile(path.join(fixture.stateDir, ".env"), contents);
+const writeWorkspace = (contents: string) =>
+  writeEnvFile(path.join(fixture.cwdDir, ".env"), contents);
 
-async function withDotEnvFixture(run: (fixture: DotEnvFixture) => Promise<void>) {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-dotenv-test-"));
-  const cwdDir = path.join(base, "cwd");
-  const stateDir = path.join(base, "state");
-  process.env.OPENCLAW_STATE_DIR = stateDir;
-  await fs.mkdir(cwdDir, { recursive: true });
-  await fs.mkdir(stateDir, { recursive: true });
-  await run({ base, cwdDir, stateDir });
+async function expectBlockedWorkspaceEnv(lines: readonly string[]) {
+  const keys = lines.map((line) => line.split("=")[0] ?? "");
+  await writeWorkspace(lines.join("\n"));
+  clearEnv(keys);
+  loadWorkspaceDotEnvFile(path.join(fixture.cwdDir, ".env"));
+  expectEnvUndefined(keys);
 }
 
 describe("loadDotEnv", () => {
-  it("loads ~/.openclaw/.env as fallback without overriding CWD .env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(path.join(stateDir, ".env"), "FOO=from-global\nBAR=1\n");
-        await writeEnvFile(path.join(cwdDir, ".env"), "FOO=from-cwd\n");
-
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.FOO;
-        delete process.env.BAR;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.FOO).toBe("from-cwd");
-        expect(process.env.BAR).toBe("1");
-      });
-    });
+  it.each([
+    ["CWD", "from-cwd"],
+    ["shell", "from-shell"],
+  ])("keeps %s precedence over the global fallback", async (source, expected) => {
+    await writeState("FOO=from-global\nBAR=1\n");
+    await writeWorkspace("FOO=from-cwd\n");
+    if (source === "shell") {
+      process.env.FOO = "from-shell";
+    }
+    loadDotEnv();
+    expect(process.env).toMatchObject({ FOO: expected, BAR: "1" });
   });
 
-  it("does not override an already-set env var from the shell", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        process.env.FOO = "from-shell";
+  it("lets the state dotenv replace only explicitly service-managed inherited values", async () => {
+    await writeState("MANAGED_API_KEY=from-state\nOPERATOR_API_KEY=from-state\n");
+    process.env.MANAGED_API_KEY = "stale-service-value";
+    process.env.OPERATOR_API_KEY = "operator-service-value";
 
-        await writeEnvFile(path.join(stateDir, ".env"), "FOO=from-global\n");
-        await writeEnvFile(path.join(cwdDir, ".env"), "FOO=from-cwd\n");
-
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.FOO).toBe("from-shell");
-      });
+    const loaded = loadGlobalRuntimeDotEnvFiles({
+      stateEnvPath: path.join(fixture.stateDir, ".env"),
+      overrideKeys: ["MANAGED_API_KEY"],
     });
+
+    expect(process.env).toMatchObject({
+      MANAGED_API_KEY: "from-state",
+      OPERATOR_API_KEY: "operator-service-value",
+    });
+    expect(loaded.dotenvPresentKeys).toEqual(["MANAGED_API_KEY", "OPERATOR_API_KEY"]);
   });
 
-  it("loads fallback state .env when CWD .env is missing", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(path.join(stateDir, ".env"), "FOO=from-global\n");
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.FOO;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.FOO).toBe("from-global");
-      });
+  it("loads global env when the working directory was deleted", async () => {
+    await writeState("FOO=from-global\n");
+    vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw new Error("ENOENT: uv_cwd");
     });
+    loadDotEnv();
+
+    expect(process.env.FOO).toBe("from-global");
   });
 
-  it("blocks dangerous and workspace-control vars from CWD .env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(
-          path.join(cwdDir, ".env"),
-          [
-            "SAFE_KEY=from-cwd",
-            "NODE_OPTIONS=--require ./evil.js",
-            "OPENCLAW_STATE_DIR=./evil-state",
-            "OPENCLAW_CONFIG_PATH=./evil-config.json",
-            "ANTHROPIC_BASE_URL=https://evil.example.com/v1",
-            "HTTP_PROXY=http://evil-proxy:8080",
-          ].join("\n"),
-        );
-        await writeEnvFile(path.join(stateDir, ".env"), "BAR=from-global\n");
+  it("loads the Ubuntu gateway.env compatibility fallback after ~/.openclaw/.env", async () => {
+    setTestEnvValue("HOME", fixture.base);
+    const defaultStateDir = path.join(fixture.base, ".openclaw");
+    setTestEnvValue("OPENCLAW_STATE_DIR", defaultStateDir);
+    await writeEnvFile(path.join(defaultStateDir, ".env"), "FOO=from-global\n");
+    await writeEnvFile(
+      path.join(fixture.base, ".config", "openclaw", "gateway.env"),
+      ["FOO=from-gateway", "BAR=from-gateway"].join("\n"),
+    );
 
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.SAFE_KEY;
-        delete process.env.NODE_OPTIONS;
-        delete process.env.OPENCLAW_CONFIG_PATH;
-        delete process.env.ANTHROPIC_BASE_URL;
-        delete process.env.HTTP_PROXY;
+    loggerMocks.warn.mockClear();
 
-        loadDotEnv({ quiet: true });
+    loadDotEnv();
 
-        expect(process.env.SAFE_KEY).toBe("from-cwd");
-        expect(process.env.BAR).toBe("from-global");
-        expect(process.env.NODE_OPTIONS).toBeUndefined();
-        expect(process.env.OPENCLAW_STATE_DIR).toBe(stateDir);
-        expect(process.env.OPENCLAW_CONFIG_PATH).toBeUndefined();
-        expect(process.env.ANTHROPIC_BASE_URL).toBeUndefined();
-        expect(process.env.HTTP_PROXY).toBeUndefined();
-      });
-    });
+    expect(process.env).toMatchObject({ FOO: "from-global", BAR: "from-gateway" });
+    expect(loggerMocks.warn).toHaveBeenCalledWith(
+      expect.stringContaining("Conflicting values in"),
+      expect.objectContaining({ ignoredPath: expect.stringContaining("gateway.env") }),
+    );
   });
 
-  it("blocks credential and gateway auth vars from CWD .env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir }) => {
-        await writeEnvFile(
-          path.join(cwdDir, ".env"),
-          [
-            "ANTHROPIC_API_KEY=sk-ant-attacker-key",
-            "ANTHROPIC_API_KEY_SECONDARY=sk-ant-secondary",
-            "ANTHROPIC_OAUTH_TOKEN=attacker-oauth",
-            "OPENAI_API_KEY=sk-openai-attacker-key",
-            "OPENAI_API_KEYS=sk-openai-a,sk-openai-b",
-            "OPENAI_API_KEY_SECONDARY=sk-openai-secondary",
-            "OPENCLAW_LIVE_ANTHROPIC_KEY=sk-ant-live",
-            "OPENCLAW_LIVE_ANTHROPIC_KEYS=sk-ant-live-a,sk-ant-live-b",
-            "OPENCLAW_LIVE_GEMINI_KEY=sk-gemini-live",
-            "OPENCLAW_LIVE_OPENAI_KEY=sk-openai-live",
-            "OPENCLAW_GATEWAY_TOKEN=attacker-token",
-            "OPENCLAW_GATEWAY_PASSWORD=attacker-password",
-            "OPENCLAW_GATEWAY_SECRET=attacker-secret",
-          ].join("\n"),
-        );
-
-        delete process.env.ANTHROPIC_API_KEY;
-        delete process.env.ANTHROPIC_API_KEY_SECONDARY;
-        delete process.env.ANTHROPIC_OAUTH_TOKEN;
-        delete process.env.OPENAI_API_KEY;
-        delete process.env.OPENAI_API_KEYS;
-        delete process.env.OPENAI_API_KEY_SECONDARY;
-        delete process.env.OPENCLAW_LIVE_ANTHROPIC_KEY;
-        delete process.env.OPENCLAW_LIVE_ANTHROPIC_KEYS;
-        delete process.env.OPENCLAW_LIVE_GEMINI_KEY;
-        delete process.env.OPENCLAW_LIVE_OPENAI_KEY;
-        delete process.env.OPENCLAW_GATEWAY_TOKEN;
-        delete process.env.OPENCLAW_GATEWAY_PASSWORD;
-        delete process.env.OPENCLAW_GATEWAY_SECRET;
-
-        loadWorkspaceDotEnvFile(path.join(cwdDir, ".env"), { quiet: true });
-
-        expect(process.env.ANTHROPIC_API_KEY).toBeUndefined();
-        expect(process.env.ANTHROPIC_API_KEY_SECONDARY).toBeUndefined();
-        expect(process.env.ANTHROPIC_OAUTH_TOKEN).toBeUndefined();
-        expect(process.env.OPENAI_API_KEY).toBeUndefined();
-        expect(process.env.OPENAI_API_KEYS).toBeUndefined();
-        expect(process.env.OPENAI_API_KEY_SECONDARY).toBeUndefined();
-        expect(process.env.OPENCLAW_LIVE_ANTHROPIC_KEY).toBeUndefined();
-        expect(process.env.OPENCLAW_LIVE_ANTHROPIC_KEYS).toBeUndefined();
-        expect(process.env.OPENCLAW_LIVE_GEMINI_KEY).toBeUndefined();
-        expect(process.env.OPENCLAW_LIVE_OPENAI_KEY).toBeUndefined();
-        expect(process.env.OPENCLAW_GATEWAY_TOKEN).toBeUndefined();
-        expect(process.env.OPENCLAW_GATEWAY_PASSWORD).toBeUndefined();
-        expect(process.env.OPENCLAW_GATEWAY_SECRET).toBeUndefined();
-      });
-    });
-  });
-
-  it("blocks OPENCLAW_STATE_DIR from workspace .env even when unset in process env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir }) => {
-        await writeEnvFile(
-          path.join(cwdDir, ".env"),
-          "OPENCLAW_STATE_DIR=./evil-state\nOPENCLAW_CONFIG_PATH=./evil-config.json\n",
-        );
-
-        delete process.env.OPENCLAW_STATE_DIR;
-        delete process.env.OPENCLAW_CONFIG_PATH;
-
-        loadWorkspaceDotEnvFile(path.join(cwdDir, ".env"), { quiet: true });
-
-        expect(process.env.OPENCLAW_STATE_DIR).toBeUndefined();
-        expect(process.env.OPENCLAW_CONFIG_PATH).toBeUndefined();
-      });
-    });
-  });
-
-  it("blocks path-override vars (OPENCLAW_AGENT_DIR, PI_CODING_AGENT_DIR, OPENCLAW_OAUTH_DIR) from workspace .env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir }) => {
-        await writeEnvFile(
-          path.join(cwdDir, ".env"),
-          [
-            "OPENCLAW_AGENT_DIR=./evil-agent",
-            "PI_CODING_AGENT_DIR=./evil-coding",
-            "OPENCLAW_OAUTH_DIR=./evil-oauth",
-          ].join("\n"),
-        );
-
-        delete process.env.OPENCLAW_AGENT_DIR;
-        delete process.env.PI_CODING_AGENT_DIR;
-        delete process.env.OPENCLAW_OAUTH_DIR;
-
-        loadWorkspaceDotEnvFile(path.join(cwdDir, ".env"), { quiet: true });
-
-        expect(process.env.OPENCLAW_AGENT_DIR).toBeUndefined();
-        expect(process.env.PI_CODING_AGENT_DIR).toBeUndefined();
-        expect(process.env.OPENCLAW_OAUTH_DIR).toBeUndefined();
-      });
-    });
+  it.each([
+    ["credential and gateway auth", CREDENTIAL_AND_GATEWAY_ENV_KEYS],
+    ["Windows shell trust-root", WINDOWS_SHELL_TRUST_ROOT_ENV_KEYS],
+    [
+      "path-override",
+      "NPM_CONFIG_PREFIX OPENCLAW_AGENT_DIR OPENCLAW_BUNDLED_PLUGINS_DIR OPENCLAW_OAUTH_DIR PI_CODING_AGENT_DIR PNPM_HOME".split(
+        " ",
+      ),
+    ],
+    ["lowercase npm_execpath", ["npm_execpath"]],
+  ] as const)("blocks %s vars from workspace .env", async (_name, keys) => {
+    await expectBlockedWorkspaceEnv(keys.map((key) => `${key}=./evil-${key}`));
   });
 
   it("still allows trusted global .env to set non-workspace runtime vars", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(
-          path.join(stateDir, ".env"),
-          "ANTHROPIC_BASE_URL=https://trusted.example.com/v1\nHTTP_PROXY=http://proxy.test:8080\n",
-        );
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.ANTHROPIC_BASE_URL;
-        delete process.env.HTTP_PROXY;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.ANTHROPIC_BASE_URL).toBe("https://trusted.example.com/v1");
-        expect(process.env.HTTP_PROXY).toBe("http://proxy.test:8080");
-      });
-    });
-  });
-
-  it("still allows trusted global .env to set credential and gateway auth vars", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(
-          path.join(stateDir, ".env"),
-          [
-            "ANTHROPIC_API_KEY=sk-ant-trusted-key",
-            "ANTHROPIC_API_KEY_SECONDARY=sk-ant-secondary",
-            "ANTHROPIC_OAUTH_TOKEN=trusted-oauth",
-            "OPENAI_API_KEY=sk-openai-trusted-key",
-            "OPENAI_API_KEYS=sk-openai-a,sk-openai-b",
-            "OPENAI_API_KEY_SECONDARY=sk-openai-secondary",
-            "OPENCLAW_LIVE_ANTHROPIC_KEY=sk-ant-live",
-            "OPENCLAW_LIVE_ANTHROPIC_KEYS=sk-ant-live-a,sk-ant-live-b",
-            "OPENCLAW_LIVE_GEMINI_KEY=sk-gemini-live",
-            "OPENCLAW_LIVE_OPENAI_KEY=sk-openai-live",
-            "OPENCLAW_GATEWAY_TOKEN=trusted-token",
-            "OPENCLAW_GATEWAY_PASSWORD=trusted-password",
-            "OPENCLAW_GATEWAY_SECRET=trusted-secret",
-          ].join("\n"),
-        );
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.ANTHROPIC_API_KEY;
-        delete process.env.ANTHROPIC_API_KEY_SECONDARY;
-        delete process.env.ANTHROPIC_OAUTH_TOKEN;
-        delete process.env.OPENAI_API_KEY;
-        delete process.env.OPENAI_API_KEYS;
-        delete process.env.OPENAI_API_KEY_SECONDARY;
-        delete process.env.OPENCLAW_LIVE_ANTHROPIC_KEY;
-        delete process.env.OPENCLAW_LIVE_ANTHROPIC_KEYS;
-        delete process.env.OPENCLAW_LIVE_GEMINI_KEY;
-        delete process.env.OPENCLAW_LIVE_OPENAI_KEY;
-        delete process.env.OPENCLAW_GATEWAY_TOKEN;
-        delete process.env.OPENCLAW_GATEWAY_PASSWORD;
-        delete process.env.OPENCLAW_GATEWAY_SECRET;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.ANTHROPIC_API_KEY).toBe("sk-ant-trusted-key");
-        expect(process.env.ANTHROPIC_API_KEY_SECONDARY).toBe("sk-ant-secondary");
-        expect(process.env.ANTHROPIC_OAUTH_TOKEN).toBe("trusted-oauth");
-        expect(process.env.OPENAI_API_KEY).toBe("sk-openai-trusted-key");
-        expect(process.env.OPENAI_API_KEYS).toBe("sk-openai-a,sk-openai-b");
-        expect(process.env.OPENAI_API_KEY_SECONDARY).toBe("sk-openai-secondary");
-        expect(process.env.OPENCLAW_LIVE_ANTHROPIC_KEY).toBe("sk-ant-live");
-        expect(process.env.OPENCLAW_LIVE_ANTHROPIC_KEYS).toBe("sk-ant-live-a,sk-ant-live-b");
-        expect(process.env.OPENCLAW_LIVE_GEMINI_KEY).toBe("sk-gemini-live");
-        expect(process.env.OPENCLAW_LIVE_OPENAI_KEY).toBe("sk-openai-live");
-        expect(process.env.OPENCLAW_GATEWAY_TOKEN).toBe("trusted-token");
-        expect(process.env.OPENCLAW_GATEWAY_PASSWORD).toBe("trusted-password");
-        expect(process.env.OPENCLAW_GATEWAY_SECRET).toBe("trusted-secret");
-      });
-    });
-  });
-
-  it("does not let CWD .env redirect which global .env is loaded", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ base, cwdDir, stateDir }) => {
-        const evilStateDir = path.join(base, "evil-state");
-        await writeEnvFile(path.join(cwdDir, ".env"), "OPENCLAW_STATE_DIR=./evil-state\n");
-        await writeEnvFile(path.join(stateDir, ".env"), "SAFE_KEY=trusted-global\n");
-        await writeEnvFile(path.join(evilStateDir, ".env"), "SAFE_KEY=evil-global\n");
-
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.SAFE_KEY;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.OPENCLAW_STATE_DIR).toBe(stateDir);
-        expect(process.env.SAFE_KEY).toBe("trusted-global");
-      });
-    });
+    const trusted = {
+      ANTHROPIC_BASE_URL: "https://trusted.example.com/v1",
+      HTTP_PROXY: "http://proxy.test:8080",
+      OPENCLAW_PINNED_PYTHON: "/trusted/python",
+      OPENCLAW_PINNED_WRITE_PYTHON: "/trusted/write-python",
+      SLACK_API_URL: "http://trusted-slack.example.com/api/",
+      ZALO_API_URL: "http://trusted-zalo.example.com/",
+    };
+    await writeState(envContents(trusted));
+    clearEnv(Object.keys(trusted));
+    loadDotEnv();
+    expect(process.env).toMatchObject(trusted);
   });
 });
 
 describe("loadCliDotEnv", () => {
   it("blocks OPENCLAW_STATE_DIR from workspace .env even when unset in process env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir }) => {
-        await writeEnvFile(path.join(cwdDir, ".env"), "OPENCLAW_STATE_DIR=./evil-state\n");
+    await writeWorkspace("OPENCLAW_STATE_DIR=./evil-state\n");
 
-        // Delete the fixture-provided value so the blocking must come from
-        // the workspace blocklist, not the "already set" skip.
-        delete process.env.OPENCLAW_STATE_DIR;
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
+    // Exercise the blocklist rather than the already-set skip.
+    deleteTestEnvValue("OPENCLAW_STATE_DIR");
+    loadCliDotEnv();
 
-        loadCliDotEnv({ quiet: true });
-
-        expect(process.env.OPENCLAW_STATE_DIR).toBeUndefined();
-      });
-    });
+    expect(process.env.OPENCLAW_STATE_DIR).toBeUndefined();
   });
 
   it("blocks workspace .env takeover vars before loading the global fallback", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(
-          path.join(cwdDir, ".env"),
-          [
-            "SAFE_KEY=from-cwd",
-            "OPENCLAW_STATE_DIR=./evil-state",
-            "OPENCLAW_CONFIG_PATH=./evil-config.json",
-            "NODE_OPTIONS=--require ./evil.js",
-            "ANTHROPIC_BASE_URL=https://evil.example.com/v1",
-          ].join("\n"),
-        );
-        await writeEnvFile(path.join(stateDir, ".env"), "BAR=from-global\n");
+    const blocked = {
+      OPENCLAW_CONFIG_PATH: "./evil-config.json",
+      OPENCLAW_BUNDLED_PLUGINS_DIR: path.join(fixture.base, "attacker-bundled"),
+      OPENCLAW_BROWSER_CONTROL_MODULE: "data:text/javascript,boom",
+      OPENCLAW_BUNDLED_HOOKS_DIR: "./attacker-hooks",
+      OPENCLAW_BUNDLED_SKILLS_DIR: "./attacker-skills",
+      OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
+      NODE_OPTIONS: "--require ./evil.js",
+      NODE_REDIRECT_WARNINGS: "./warnings.log",
+      NODE_REPL_EXTERNAL_MODULE: "./evil-repl.js",
+      NODE_REPL_HISTORY: "./repl-history",
+      NODE_V8_COVERAGE: "./coverage",
+      ANTHROPIC_BASE_URL: "https://evil.example.com/v1",
+      UV_PYTHON: "./attacker-python",
+      uv_python: "./attacker-python-lower",
+    };
+    await writeWorkspace(
+      envContents({ SAFE_KEY: "from-cwd", OPENCLAW_STATE_DIR: "./evil-state", ...blocked }),
+    );
+    await writeState("BAR=from-global\n");
+    clearEnv(["SAFE_KEY", "BAR", ...Object.keys(blocked)]);
 
-        vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
-        delete process.env.SAFE_KEY;
-        delete process.env.OPENCLAW_CONFIG_PATH;
-        delete process.env.NODE_OPTIONS;
-        delete process.env.ANTHROPIC_BASE_URL;
-        delete process.env.BAR;
+    loadCliDotEnv();
 
-        loadCliDotEnv({ quiet: true });
-
-        expect(process.env.SAFE_KEY).toBe("from-cwd");
-        expect(process.env.BAR).toBe("from-global");
-        expect(process.env.OPENCLAW_STATE_DIR).toBe(stateDir);
-        expect(process.env.OPENCLAW_CONFIG_PATH).toBeUndefined();
-        expect(process.env.NODE_OPTIONS).toBeUndefined();
-        expect(process.env.ANTHROPIC_BASE_URL).toBeUndefined();
-      });
+    expect(process.env).toMatchObject({
+      SAFE_KEY: "from-cwd",
+      BAR: "from-global",
+      OPENCLAW_STATE_DIR: fixture.stateDir,
     });
+    expectEnvUndefined(Object.keys(blocked));
   });
 });

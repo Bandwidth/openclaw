@@ -1,27 +1,27 @@
-// Private runtime barrel for the bundled Feishu extension.
-// Keep this barrel thin and aligned with the local extension surface.
+// Keep this barrel thin and generic-only.
 
 export type {
+  ChannelGroupContext,
   ChannelMessageActionName,
   ChannelMeta,
   ChannelOutboundAdapter,
-  OpenClawConfig as ClawdbotConfig,
+  ChannelPlugin,
+  HistoryEntry,
   OpenClawConfig,
   OpenClawPluginApi,
+  OutboundIdentity,
   PluginRuntime,
-  RuntimeEnv,
-} from "openclaw/plugin-sdk/feishu";
+  ReplyPayload,
+} from "openclaw/plugin-sdk/core";
+export type { OpenClawConfig as ClawdbotConfig } from "openclaw/plugin-sdk/core";
+export type RuntimeEnv = {
+  log: (...args: unknown[]) => void;
+  error: (...args: unknown[]) => void;
+  exit: (code: number) => void;
+};
 export {
-  DEFAULT_ACCOUNT_ID,
-  PAIRING_APPROVED_MESSAGE,
-  buildChannelConfigSchema,
-  buildProbeChannelStatusSummary,
-  createActionGate,
-  createDefaultChannelRuntimeState,
-} from "openclaw/plugin-sdk/feishu";
-export * from "openclaw/plugin-sdk/feishu";
-export {
-  isRequestBodyLimitError,
-  readRequestBodyWithLimit,
-  requestBodyErrorToText,
-} from "openclaw/plugin-sdk/webhook-ingress";
+  evaluateSupplementalContextVisibility,
+  resolveChannelContextVisibilityMode,
+} from "openclaw/plugin-sdk/context-visibility-runtime";
+export { normalizeAgentId } from "openclaw/plugin-sdk/routing";
+export { setFeishuRuntime } from "./src/runtime.js";

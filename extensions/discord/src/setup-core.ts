@@ -1,58 +1,104 @@
 import { DEFAULT_ACCOUNT_ID } from "openclaw/plugin-sdk/account-id";
-import type { DiscordGuildEntry } from "openclaw/plugin-sdk/config-runtime";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
-import { createEnvPatchedAccountSetupAdapter } from "openclaw/plugin-sdk/setup-adapter-runtime";
-import type {
-  ChannelSetupAdapter,
-  ChannelSetupDmPolicy,
-  ChannelSetupWizard,
-} from "openclaw/plugin-sdk/setup-runtime";
-import { createStandardChannelSetupStatus } from "openclaw/plugin-sdk/setup-runtime";
-import { formatDocsLink } from "openclaw/plugin-sdk/setup-tools";
+import { resolveBasicAllowFromEntries } from "openclaw/plugin-sdk/allow-from";
+import { createChannelDmPolicy } from "openclaw/plugin-sdk/channel-dm-policy";
+import type { DiscordGuildEntry, OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
-  inspectDiscordSetupAccount,
-  listDiscordSetupAccountIds,
-  resolveDiscordSetupAccountConfig,
-} from "./setup-account-state.js";
-import {
+  type ChannelSetupWizard,
   createAccountScopedAllowFromSection,
   createAccountScopedGroupAccessSection,
-  createAllowlistSetupWizardProxy,
-  createLegacyCompatChannelDmPolicy,
+  createSetupTranslator,
+  createStandardChannelSetupStatus,
+  defineTokenCredential,
   parseMentionOrPrefixedId,
   patchChannelConfigForAccount,
   setSetupChannelEnabled,
-} from "./setup-runtime-helpers.js";
+  promptResolvedAllowFrom,
+  resolveEntriesWithOptionalToken,
+  resolveSetupAccountId,
+  splitSetupEntries,
+  type WizardPrompter,
+} from "openclaw/plugin-sdk/setup-runtime";
+import { formatDocsLink } from "openclaw/plugin-sdk/setup-tools";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { resolveDefaultDiscordAccountId, resolveDiscordAccountAllowFrom } from "./accounts.js";
+import { resolveDiscordChannelAllowlist } from "./resolve-channels.js";
+import { resolveDiscordUserAllowlist } from "./resolve-users.js";
+import {
+  inspectDiscordSetupAccount,
+  resolveDiscordSetupAccountConfig,
+} from "./setup-account-state.js";
+import { resolveDiscordToken } from "./token.js";
+
+const t = createSetupTranslator();
 
 const channel = "discord" as const;
 
-export const DISCORD_TOKEN_HELP_LINES = [
-  "1) Discord Developer Portal -> Applications -> New Application",
-  "2) Bot -> Add Bot -> Reset Token -> copy token",
-  "3) OAuth2 -> URL Generator -> scope 'bot' -> invite to your server",
-  "Tip: enable Message Content Intent if you need message text. (Bot -> Privileged Gateway Intents -> Message Content Intent)",
-  `Docs: ${formatDocsLink("/discord", "discord")}`,
+const DISCORD_TOKEN_HELP_LINES = [
+  t("wizard.discord.tokenHelpCreateApplication"),
+  t("wizard.discord.tokenHelpCopyToken"),
+  t("wizard.discord.tokenHelpInviteBot"),
+  t("wizard.discord.tokenHelpMessageContentIntent"),
+  t("wizard.channels.docs", { link: formatDocsLink("/discord", "discord") }),
 ];
 
-export function setDiscordGuildChannelAllowlist(
+function getDiscordAllowFromHelpLines(): string[] {
+  return [
+    t("wizard.discord.allowlistIntro"),
+    t("wizard.discord.examples"),
+    "- 123456789012345678",
+    "- @alice",
+    "- alice#1234",
+    t("wizard.discord.multipleEntries"),
+    t("wizard.channels.docs", { link: formatDocsLink("/discord", "discord") }),
+  ];
+}
+
+type DiscordGuildChannelAllowlistEntry = {
+  guildKey: string;
+  channelKey?: string;
+};
+
+type DiscordSetupAllowlistResolution = {
+  resolved?: boolean;
+  guildId?: string;
+  channelId?: string;
+  guildKey?: string;
+  channelKey?: string;
+};
+
+function setDiscordGuildChannelAllowlist(
   cfg: OpenClawConfig,
   accountId: string,
-  entries: Array<{
-    guildKey: string;
-    channelKey?: string;
-  }>,
+  resolved: unknown,
 ): OpenClawConfig {
+  const entries = Array.isArray(resolved)
+    ? resolved.flatMap((entry): DiscordGuildChannelAllowlistEntry[] => {
+        if (!entry || typeof entry !== "object") {
+          return [];
+        }
+        const row = entry as DiscordSetupAllowlistResolution;
+        if (row.resolved === false) {
+          return [];
+        }
+        const guildKey = normalizeOptionalString(row.guildId ?? row.guildKey);
+        if (!guildKey) {
+          return [];
+        }
+        const channelKey = normalizeOptionalString(row.channelId ?? row.channelKey);
+        return channelKey ? [{ guildKey, channelKey }] : [{ guildKey }];
+      })
+    : [];
   const baseGuilds =
     accountId === DEFAULT_ACCOUNT_ID
       ? (cfg.channels?.discord?.guilds ?? {})
       : (cfg.channels?.discord?.accounts?.[accountId]?.guilds ?? {});
   const guilds: Record<string, DiscordGuildEntry> = { ...baseGuilds };
   for (const entry of entries) {
-    const guildKey = entry.guildKey || "*";
+    const guildKey = entry.guildKey;
     const existing = guilds[guildKey] ?? {};
     if (entry.channelKey) {
       const channels = { ...existing.channels };
-      channels[entry.channelKey] = { allow: true };
+      channels[entry.channelKey] = { enabled: true };
       guilds[guildKey] = { ...existing, channels };
     } else {
       guilds[guildKey] = existing;
@@ -66,7 +112,7 @@ export function setDiscordGuildChannelAllowlist(
   });
 }
 
-export function parseDiscordAllowFromId(value: string): string | null {
+function parseDiscordAllowFromId(value: string): string | null {
   return parseMentionOrPrefixedId({
     value,
     mentionPattern: /^<@!?(\d+)>$/,
@@ -75,132 +121,149 @@ export function parseDiscordAllowFromId(value: string): string | null {
   });
 }
 
-export const discordSetupAdapter: ChannelSetupAdapter = createEnvPatchedAccountSetupAdapter({
-  channelKey: channel,
-  defaultAccountOnlyEnvError: "DISCORD_BOT_TOKEN can only be used for the default account.",
-  missingCredentialError: "Discord requires token (or --use-env).",
-  hasCredentials: (input) => Boolean(input.token),
-  buildPatch: (input) => (input.token ? { token: input.token } : {}),
+async function promptDiscordAllowFrom(params: {
+  cfg: OpenClawConfig;
+  prompter: WizardPrompter;
+  accountId?: string;
+}): Promise<OpenClawConfig> {
+  const accountId = resolveSetupAccountId({
+    accountId: params.accountId,
+    defaultAccountId: resolveDefaultDiscordAccountId(params.cfg),
+  });
+  const account = resolveDiscordSetupAccountConfig({ cfg: params.cfg, accountId });
+  const noteTitle = t("wizard.discord.allowlistTitle");
+  await params.prompter.note(getDiscordAllowFromHelpLines().join("\n"), noteTitle);
+  const allowFrom = await promptResolvedAllowFrom({
+    prompter: params.prompter,
+    existing: resolveDiscordAccountAllowFrom({ cfg: params.cfg, accountId }) ?? [],
+    token: resolveDiscordToken(params.cfg, { accountId }).token,
+    message: t("wizard.discord.allowFromPrompt"),
+    placeholder: "@alice, 123456789012345678",
+    label: noteTitle,
+    parseInputs: splitSetupEntries,
+    parseId: parseDiscordAllowFromId,
+    invalidWithoutTokenNote: t("wizard.discord.allowFromInvalidWithoutToken"),
+    resolveEntries: async ({ token, entries }) =>
+      await resolveBasicAllowFromEntries({
+        token,
+        entries,
+        resolveEntries: resolveDiscordUserAllowlist,
+      }),
+  });
+  return patchChannelConfigForAccount({
+    cfg: params.cfg,
+    channel,
+    accountId: account.accountId,
+    patch: {
+      allowFrom,
+      dm: {
+        ...account.config.dm,
+        enabled: typeof account.config.dm?.enabled === "boolean" ? account.config.dm.enabled : true,
+      },
+    },
+  });
+}
+
+const discordDmPolicy = createChannelDmPolicy({
+  label: "Discord",
+  channel,
+  resolveAccount: (cfg, accountId) => resolveDiscordSetupAccountConfig({ cfg, accountId }),
+  buildPatch: ({ account, policy, allowFrom }) => ({
+    dmPolicy: policy,
+    ...(allowFrom === undefined ? {} : { allowFrom }),
+    dm: {
+      ...account.config.dm,
+      enabled: typeof account.config.dm?.enabled === "boolean" ? account.config.dm.enabled : true,
+    },
+  }),
+  promptAllowFrom: promptDiscordAllowFrom,
 });
 
-export function createDiscordSetupWizardBase(handlers: {
-  promptAllowFrom: NonNullable<ChannelSetupDmPolicy["promptAllowFrom"]>;
-  resolveAllowFromEntries: NonNullable<
-    NonNullable<ChannelSetupWizard["allowFrom"]>["resolveEntries"]
-  >;
-  resolveGroupAllowlist: NonNullable<
-    NonNullable<NonNullable<ChannelSetupWizard["groupAccess"]>["resolveAllowlist"]>
-  >;
-}) {
-  const discordDmPolicy: ChannelSetupDmPolicy = createLegacyCompatChannelDmPolicy({
-    label: "Discord",
+export const discordSetupWizard: ChannelSetupWizard = {
+  channel,
+  status: createStandardChannelSetupStatus({
+    channelLabel: "Discord",
+    configuredLabel: t("wizard.channels.statusConfigured"),
+    unconfiguredLabel: t("wizard.channels.statusNeedsToken"),
+    configuredHint: t("wizard.channels.statusConfigured"),
+    unconfiguredHint: t("wizard.channels.statusNeedsToken"),
+    configuredScore: 2,
+    unconfiguredScore: 1,
+    resolveConfigured: ({ cfg, accountId }) =>
+      inspectDiscordSetupAccount({ cfg, accountId }).configured,
+  }),
+  credentials: [
+    defineTokenCredential({
+      inputKey: "token",
+      configKey: "token",
+      providerHint: channel,
+      credentialLabel: t("wizard.discord.botToken"),
+      preferredEnvVar: "DISCORD_BOT_TOKEN",
+      helpTitle: t("wizard.discord.botToken"),
+      helpLines: DISCORD_TOKEN_HELP_LINES,
+      envPrompt: t("wizard.discord.tokenEnvPrompt"),
+      keepPrompt: t("wizard.discord.tokenKeepPrompt"),
+      inputPrompt: t("wizard.discord.tokenInputPrompt"),
+      allowEnv: ({ accountId }: { accountId: string }) => accountId === DEFAULT_ACCOUNT_ID,
+      resolveAccount: inspectDiscordSetupAccount,
+      accountConfigured: (account) => account.configured,
+      hasConfiguredValue: (account) => account.tokenStatus !== "missing",
+      resolvedValue: (account) => normalizeOptionalString(account.token),
+      envValue: ({ accountId }) =>
+        accountId === DEFAULT_ACCOUNT_ID
+          ? normalizeOptionalString(process.env.DISCORD_BOT_TOKEN)
+          : undefined,
+    }),
+  ],
+  groupAccess: createAccountScopedGroupAccessSection({
     channel,
-    promptAllowFrom: handlers.promptAllowFrom,
-  });
-
-  return {
+    label: t("wizard.discord.channelsLabel"),
+    placeholder: "My Server/#general, guildId/channelId, #support",
+    currentPolicy: ({ cfg, accountId }) =>
+      resolveDiscordSetupAccountConfig({ cfg, accountId }).config.groupPolicy ?? "allowlist",
+    currentEntries: ({ cfg, accountId }) =>
+      Object.entries(
+        resolveDiscordSetupAccountConfig({ cfg, accountId }).config.guilds ?? {},
+      ).flatMap(([guildKey, value]) => {
+        const channelKeys = Object.keys(value?.channels ?? {});
+        if (channelKeys.length === 0) {
+          return [/^\d+$/.test(guildKey) ? `guild:${guildKey}` : guildKey];
+        }
+        return channelKeys.map((channelKey) => `${guildKey}/${channelKey}`);
+      }),
+    updatePrompt: ({ cfg, accountId }) =>
+      Boolean(resolveDiscordSetupAccountConfig({ cfg, accountId }).config.guilds),
+    resolveAllowlist: async (params) =>
+      await resolveEntriesWithOptionalToken({
+        token:
+          resolveDiscordToken(params.cfg, { accountId: params.accountId }).token ||
+          (typeof params.credentialValues.token === "string" ? params.credentialValues.token : ""),
+        entries: params.entries,
+        buildWithoutToken: (input) => ({ input, resolved: false }),
+        resolveEntries: resolveDiscordChannelAllowlist,
+      }),
+    fallbackResolved: (entries) => entries.map((input) => ({ input, resolved: false })),
+    applyAllowlist: ({ cfg, accountId, resolved }) =>
+      setDiscordGuildChannelAllowlist(cfg, accountId, resolved),
+  }),
+  allowFrom: createAccountScopedAllowFromSection({
     channel,
-    status: createStandardChannelSetupStatus({
-      channelLabel: "Discord",
-      configuredLabel: "configured",
-      unconfiguredLabel: "needs token",
-      configuredHint: "configured",
-      unconfiguredHint: "needs token",
-      configuredScore: 2,
-      unconfiguredScore: 1,
-      resolveConfigured: ({ cfg }) =>
-        listDiscordSetupAccountIds(cfg).some((accountId) => {
-          const account = inspectDiscordSetupAccount({ cfg, accountId });
-          return account.configured;
-        }),
-    }),
-    credentials: [
-      {
-        inputKey: "token",
-        providerHint: channel,
-        credentialLabel: "Discord bot token",
-        preferredEnvVar: "DISCORD_BOT_TOKEN",
-        helpTitle: "Discord bot token",
-        helpLines: DISCORD_TOKEN_HELP_LINES,
-        envPrompt: "DISCORD_BOT_TOKEN detected. Use env var?",
-        keepPrompt: "Discord token already configured. Keep it?",
-        inputPrompt: "Enter Discord bot token",
-        allowEnv: ({ accountId }: { accountId: string }) => accountId === DEFAULT_ACCOUNT_ID,
-        inspect: ({ cfg, accountId }: { cfg: OpenClawConfig; accountId: string }) => {
-          const account = inspectDiscordSetupAccount({ cfg, accountId });
-          return {
-            accountConfigured: account.configured,
-            hasConfiguredValue: account.tokenStatus !== "missing",
-            resolvedValue: account.token?.trim() || undefined,
-            envValue:
-              accountId === DEFAULT_ACCOUNT_ID
-                ? process.env.DISCORD_BOT_TOKEN?.trim() || undefined
-                : undefined,
-          };
-        },
-      },
-    ],
-    groupAccess: createAccountScopedGroupAccessSection({
-      channel,
-      label: "Discord channels",
-      placeholder: "My Server/#general, guildId/channelId, #support",
-      currentPolicy: ({ cfg, accountId }: { cfg: OpenClawConfig; accountId: string }) =>
-        resolveDiscordSetupAccountConfig({ cfg, accountId }).config.groupPolicy ?? "allowlist",
-      currentEntries: ({ cfg, accountId }: { cfg: OpenClawConfig; accountId: string }) =>
-        Object.entries(
-          resolveDiscordSetupAccountConfig({ cfg, accountId }).config.guilds ?? {},
-        ).flatMap(([guildKey, value]) => {
-          const channels = value?.channels ?? {};
-          const channelKeys = Object.keys(channels);
-          if (channelKeys.length === 0) {
-            const input = /^\d+$/.test(guildKey) ? `guild:${guildKey}` : guildKey;
-            return [input];
-          }
-          return channelKeys.map((channelKey) => `${guildKey}/${channelKey}`);
-        }),
-      updatePrompt: ({ cfg, accountId }: { cfg: OpenClawConfig; accountId: string }) =>
-        Boolean(resolveDiscordSetupAccountConfig({ cfg, accountId }).config.guilds),
-      resolveAllowlist: handlers.resolveGroupAllowlist,
-      fallbackResolved: (entries) => entries.map((input) => ({ input, resolved: false })),
-      applyAllowlist: ({
-        cfg,
-        accountId,
-        resolved,
-      }: {
-        cfg: OpenClawConfig;
-        accountId: string;
-        resolved: unknown;
-      }) => setDiscordGuildChannelAllowlist(cfg, accountId, resolved as never),
-    }),
-    allowFrom: createAccountScopedAllowFromSection({
-      channel,
-      credentialInputKey: "token",
-      helpTitle: "Discord allowlist",
-      helpLines: [
-        "Allowlist Discord DMs by username (we resolve to user ids).",
-        "Examples:",
-        "- 123456789012345678",
-        "- @alice",
-        "- alice#1234",
-        "Multiple entries: comma-separated.",
-        `Docs: ${formatDocsLink("/discord", "discord")}`,
-      ],
-      message: "Discord allowFrom (usernames or ids)",
-      placeholder: "@alice, 123456789012345678",
-      invalidWithoutCredentialNote:
-        "Bot token missing; use numeric user ids (or mention form) only.",
-      parseId: parseDiscordAllowFromId,
-      resolveEntries: handlers.resolveAllowFromEntries,
-    }),
-    dmPolicy: discordDmPolicy,
-    disable: (cfg: OpenClawConfig) => setSetupChannelEnabled(cfg, channel, false),
-  } satisfies ChannelSetupWizard;
-}
-export function createDiscordSetupWizardProxy(loadWizard: () => Promise<ChannelSetupWizard>) {
-  return createAllowlistSetupWizardProxy({
-    loadWizard,
-    createBase: createDiscordSetupWizardBase,
-    fallbackResolvedGroupAllowlist: (entries) =>
-      entries.map((input) => ({ input, resolved: false })),
-  });
-}
+    credentialInputKey: "token",
+    helpTitle: "Discord allowlist",
+    helpLines: getDiscordAllowFromHelpLines(),
+    message: t("wizard.discord.allowFromPrompt"),
+    placeholder: "@alice, 123456789012345678",
+    invalidWithoutCredentialNote: t("wizard.discord.allowFromInvalidWithoutToken"),
+    parseId: parseDiscordAllowFromId,
+    resolveEntries: async ({ cfg, accountId, credentialValues, entries }) =>
+      await resolveBasicAllowFromEntries({
+        token:
+          resolveDiscordToken(cfg, { accountId }).token ||
+          (typeof credentialValues.token === "string" ? credentialValues.token : ""),
+        entries,
+        resolveEntries: resolveDiscordUserAllowlist,
+      }),
+  }),
+  dmPolicy: discordDmPolicy,
+  disable: (cfg: OpenClawConfig) => setSetupChannelEnabled(cfg, channel, false),
+};

@@ -1,355 +1,299 @@
+import "../test-utils/prepare-compiled-subprocesses.js";
+import assert from "node:assert/strict";
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { withEnvAsync } from "../test-utils/env.js";
+import { configureFsSafeNative, getFsSafeNativeConfig } from "@openclaw/fs-safe/config";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeStallingStream } from "../infra/http-body.test-support.js";
+import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import {
+  createMarketplaceInstallInput,
+  expectMarketplaceInstallSuccess,
+  writeMarketplaceManifest,
+} from "./marketplace.test-support.js";
 
 const installPluginFromPathMock = vi.fn();
-const runCommandWithTimeoutMock = vi.hoisted(() => vi.fn());
+const installPluginInput = createMarketplaceInstallInput(installPluginFromPathMock);
+const fetchWithSsrFGuardMock = vi.hoisted(() =>
+  vi.fn<typeof import("../infra/net/fetch-guard.js").fetchWithSsrFGuard>(),
+);
+let installPluginFromMarketplace: typeof import("./marketplace.js").installPluginFromMarketplace;
+const manifestFor = (source: unknown) => ({ plugins: [{ name: "frontend-design", source }] });
 
 vi.mock("./install.js", () => ({
   installPluginFromPath: (...args: unknown[]) => installPluginFromPathMock(...args),
 }));
 
-vi.mock("../process/exec.js", () => ({
-  runCommandWithTimeout: (...args: unknown[]) => runCommandWithTimeoutMock(...args),
-}));
+vi.mock("../infra/net/fetch-guard.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../infra/net/fetch-guard.js")>();
+  return {
+    ...actual,
+    fetchWithSsrFGuard: (params: { url: string; init?: RequestInit }) =>
+      fetchWithSsrFGuardMock(params),
+  };
+});
 
-async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-marketplace-test-"));
-  try {
-    return await fn(dir);
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true });
+beforeAll(async () => {
+  ({ installPluginFromMarketplace } = await import("./marketplace.js"));
+});
+
+describe("marketplace archive downloads", () => {
+  async function listMarketplaceDownloadTempDirs(): Promise<string[]> {
+    const entries = await fs.readdir(resolvePreferredOpenClawTmpDir(), { withFileTypes: true });
+    return entries
+      .filter(
+        (entry) => entry.isDirectory() && entry.name.startsWith("openclaw-marketplace-download-"),
+      )
+      .map((entry) => entry.name)
+      .toSorted();
   }
-}
 
-async function writeMarketplaceManifest(rootDir: string, manifest: unknown): Promise<string> {
-  const manifestPath = path.join(rootDir, ".claude-plugin", "marketplace.json");
-  await fs.mkdir(path.dirname(manifestPath), { recursive: true });
-  await fs.writeFile(manifestPath, JSON.stringify(manifest));
-  return manifestPath;
-}
-
-async function writeRemoteMarketplaceFixture(params: {
-  repoDir: string;
-  manifest: unknown;
-  pluginDir?: string;
-}) {
-  await fs.mkdir(path.join(params.repoDir, ".claude-plugin"), { recursive: true });
-  if (params.pluginDir) {
-    await fs.mkdir(path.join(params.repoDir, params.pluginDir), { recursive: true });
+  const archiveUrl = "https://example.com/frontend-design.tgz";
+  let rootDir: string;
+  let manifestPath: string;
+  let nativeMode: ReturnType<typeof getFsSafeNativeConfig>["mode"];
+  function respond(
+    response: Response,
+    finalUrl = archiveUrl,
+    release: () => Promise<void> = vi.fn(async () => undefined),
+  ) {
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({ response, finalUrl, release });
+    return release;
   }
-  await fs.writeFile(
-    path.join(params.repoDir, ".claude-plugin", "marketplace.json"),
-    JSON.stringify(params.manifest),
-  );
-}
 
-async function writeLocalMarketplaceFixture(params: {
-  rootDir: string;
-  manifest: unknown;
-  pluginDir?: string;
-}) {
-  if (params.pluginDir) {
-    await fs.mkdir(params.pluginDir, { recursive: true });
+  function streamingResponse(cancel: () => void | Promise<void>, status = 200) {
+    return new Response(makeStallingStream([Buffer.from("archive fixture")], cancel), { status });
   }
-  return writeMarketplaceManifest(params.rootDir, params.manifest);
-}
 
-function mockRemoteMarketplaceClone(params: { manifest: unknown; pluginDir?: string }) {
-  runCommandWithTimeoutMock.mockImplementationOnce(async (argv: string[]) => {
-    const repoDir = argv.at(-1);
-    expect(typeof repoDir).toBe("string");
-    await writeRemoteMarketplaceFixture({
-      repoDir: repoDir as string,
-      manifest: params.manifest,
-      ...(params.pluginDir ? { pluginDir: params.pluginDir } : {}),
-    });
-    return { code: 0, stdout: "", stderr: "", killed: false };
-  });
-}
-
-async function expectRemoteMarketplaceError(params: { manifest: unknown; expectedError: string }) {
-  mockRemoteMarketplaceClone({ manifest: params.manifest });
-
-  const { listMarketplacePlugins } = await import("./marketplace.js");
-  const result = await listMarketplacePlugins({ marketplace: "owner/repo" });
-
-  expect(result).toEqual({
-    ok: false,
-    error: params.expectedError,
-  });
-  expect(runCommandWithTimeoutMock).toHaveBeenCalledTimes(1);
-}
-
-function expectRemoteMarketplaceInstallResult(result: unknown) {
-  expect(runCommandWithTimeoutMock).toHaveBeenCalledTimes(1);
-  expect(runCommandWithTimeoutMock).toHaveBeenCalledWith(
-    ["git", "clone", "--depth", "1", "https://github.com/owner/repo.git", expect.any(String)],
-    { timeoutMs: 120_000 },
-  );
-  expect(installPluginFromPathMock).toHaveBeenCalledWith(
-    expect.objectContaining({
-      path: expect.stringMatching(/[\\/]repo[\\/]plugins[\\/]frontend-design$/),
-    }),
-  );
-  expect(result).toMatchObject({
-    ok: true,
-    pluginId: "frontend-design",
-    marketplacePlugin: "frontend-design",
-    marketplaceSource: "owner/repo",
-  });
-}
-
-function expectMarketplaceManifestListing(
-  result: Awaited<ReturnType<typeof import("./marketplace.js").listMarketplacePlugins>>,
-) {
-  expect(result.ok).toBe(true);
-  if (!result.ok) {
-    throw new Error("expected marketplace listing to succeed");
+  function expectDownloadFailure(result: unknown, error: string) {
+    expect(result).toEqual({ ok: false, error: `failed to download ${archiveUrl}: ${error}` });
+    expect(installPluginFromPathMock).not.toHaveBeenCalled();
   }
-  expect(result.sourceLabel.replaceAll("\\", "/")).toContain(".claude-plugin/marketplace.json");
-  expect(result.manifest).toEqual({
-    name: "Example Marketplace",
-    version: "1.0.0",
-    plugins: [
-      {
-        name: "frontend-design",
-        version: "0.1.0",
-        description: "Design system bundle",
-        source: { kind: "path", path: "./plugins/frontend-design" },
-      },
-    ],
-  });
-}
 
-function expectLocalMarketplaceInstallResult(params: {
-  result: unknown;
-  pluginDir: string;
-  marketplaceSource: string;
-}) {
-  expect(installPluginFromPathMock).toHaveBeenCalledWith(
-    expect.objectContaining({
-      path: params.pluginDir,
-    }),
-  );
-  expect(params.result).toMatchObject({
-    ok: true,
-    pluginId: "frontend-design",
-    marketplacePlugin: "frontend-design",
-    marketplaceSource: params.marketplaceSource,
-  });
-}
-
-describe("marketplace plugins", () => {
-  afterEach(() => {
-    installPluginFromPathMock.mockReset();
-    runCommandWithTimeoutMock.mockReset();
-    vi.unstubAllGlobals();
-  });
-
-  it("lists plugins from a local marketplace root", async () => {
-    await withTempDir(async (rootDir) => {
-      await writeMarketplaceManifest(rootDir, {
-        name: "Example Marketplace",
-        version: "1.0.0",
-        plugins: [
-          {
-            name: "frontend-design",
-            version: "0.1.0",
-            description: "Design system bundle",
-            source: "./plugins/frontend-design",
-          },
-        ],
-      });
-
-      const { listMarketplacePlugins } = await import("./marketplace.js");
-      expectMarketplaceManifestListing(await listMarketplacePlugins({ marketplace: rootDir }));
-    });
-  });
-
-  it("resolves relative plugin paths against the marketplace root", async () => {
-    await withTempDir(async (rootDir) => {
-      const pluginDir = path.join(rootDir, "plugins", "frontend-design");
-      const manifestPath = await writeLocalMarketplaceFixture({
-        rootDir,
-        pluginDir,
-        manifest: {
-          plugins: [
-            {
-              name: "frontend-design",
-              source: "./plugins/frontend-design",
-            },
-          ],
-        },
-      });
-      installPluginFromPathMock.mockResolvedValue({
-        ok: true,
-        pluginId: "frontend-design",
-        targetDir: "/tmp/frontend-design",
-        version: "0.1.0",
-        extensions: ["index.ts"],
-      });
-
-      const { installPluginFromMarketplace } = await import("./marketplace.js");
-      const result = await installPluginFromMarketplace({
-        marketplace: manifestPath,
-        plugin: "frontend-design",
-      });
-
-      expectLocalMarketplaceInstallResult({
-        result,
-        pluginDir,
-        marketplaceSource: path.join(rootDir, ".claude-plugin", "marketplace.json"),
-      });
-    });
-  });
-
-  it("resolves Claude-style plugin@marketplace shortcuts from known_marketplaces.json", async () => {
-    await withTempDir(async (homeDir) => {
-      const openClawHome = path.join(homeDir, "openclaw-home");
-      await fs.mkdir(path.join(homeDir, ".claude", "plugins"), { recursive: true });
-      await fs.mkdir(openClawHome, { recursive: true });
-      await fs.writeFile(
-        path.join(homeDir, ".claude", "plugins", "known_marketplaces.json"),
-        JSON.stringify({
-          "claude-plugins-official": {
-            source: {
-              source: "github",
-              repo: "anthropics/claude-plugins-official",
-            },
-            installLocation: path.join(homeDir, ".claude", "plugins", "marketplaces", "official"),
-          },
-        }),
-      );
-
-      const { resolveMarketplaceInstallShortcut } = await import("./marketplace.js");
-      const shortcut = await withEnvAsync(
-        { HOME: homeDir, OPENCLAW_HOME: openClawHome },
-        async () => await resolveMarketplaceInstallShortcut("superpowers@claude-plugins-official"),
-      );
-
-      expect(shortcut).toEqual({
-        ok: true,
-        plugin: "superpowers",
-        marketplaceName: "claude-plugins-official",
-        marketplaceSource: "claude-plugins-official",
-      });
-    });
-  });
-
-  it("installs remote marketplace plugins from relative paths inside the cloned repo", async () => {
-    mockRemoteMarketplaceClone({
-      pluginDir: path.join("plugins", "frontend-design"),
-      manifest: {
-        plugins: [
-          {
-            name: "frontend-design",
-            source: "./plugins/frontend-design",
-          },
-        ],
-      },
-    });
-    installPluginFromPathMock.mockResolvedValue({
-      ok: true,
-      pluginId: "frontend-design",
-      targetDir: "/tmp/frontend-design",
-      version: "0.1.0",
-      extensions: ["index.ts"],
-    });
-
-    const { installPluginFromMarketplace } = await import("./marketplace.js");
-    const result = await installPluginFromMarketplace({
-      marketplace: "owner/repo",
+  async function install(timeoutMs?: number, source = archiveUrl) {
+    manifestPath = await writeMarketplaceManifest(rootDir, manifestFor(source));
+    return installPluginFromMarketplace({
+      marketplace: manifestPath,
       plugin: "frontend-design",
+      timeoutMs,
     });
+  }
 
-    expectRemoteMarketplaceInstallResult(result);
+  beforeEach(async () => {
+    nativeMode = getFsSafeNativeConfig().mode;
+    rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-marketplace-test-"));
   });
-
-  it("returns a structured error for archive downloads with an empty response body", async () => {
-    await withTempDir(async (rootDir) => {
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => new Response(null, { status: 200 })),
-      );
-      const manifestPath = await writeMarketplaceManifest(rootDir, {
-        plugins: [
-          {
-            name: "frontend-design",
-            source: "https://example.com/frontend-design.tgz",
-          },
-        ],
-      });
-
-      const { installPluginFromMarketplace } = await import("./marketplace.js");
-      const result = await installPluginFromMarketplace({
-        marketplace: manifestPath,
-        plugin: "frontend-design",
-      });
-
-      expect(result).toEqual({
-        ok: false,
-        error: "failed to download https://example.com/frontend-design.tgz: empty response body",
-      });
-      expect(installPluginFromPathMock).not.toHaveBeenCalled();
-    });
+  afterEach(async () => {
+    fetchWithSsrFGuardMock.mockClear();
+    installPluginFromPathMock.mockReset();
+    vi.restoreAllMocks();
+    configureFsSafeNative({ mode: nativeMode });
+    await fs.rm(rootDir, { recursive: true, force: true });
   });
 
   it.each([
-    {
-      name: "rejects remote marketplace git plugin sources before cloning nested remotes",
-      manifest: {
-        plugins: [
-          {
-            name: "frontend-design",
-            source: {
-              type: "git",
-              url: "https://evil.example/repo.git",
-            },
-          },
-        ],
+    ["empty", "empty response body"],
+    ["HTTP", "HTTP 503"],
+    ["malformed length", "invalid content-length header: 1e9"],
+    ["oversized length", "download too large: 268435457 bytes (limit: 268435456 bytes)"],
+    ["drive-relative filename", "invalid download filename"],
+  ] as const)("rejects %s responses before installing an archive", async (kind, error) => {
+    const cancel = vi.fn();
+    const response =
+      kind === "empty"
+        ? new Response(null)
+        : streamingResponse(cancel, kind === "HTTP" ? 503 : 200);
+    if (kind.endsWith("length")) {
+      response.headers.set("content-length", kind === "malformed length" ? "1e9" : "268435457");
+    }
+    const getReader = response.body ? vi.spyOn(response.body, "getReader") : undefined;
+    const release = respond(
+      response,
+      kind === "drive-relative filename" ? "https://cdn.example.com/C:plugin.tgz" : archiveUrl,
+    );
+    expectDownloadFailure(await install(), error);
+    expect(release).toHaveBeenCalledTimes(1);
+    if (kind === "HTTP" || kind.endsWith("length")) {
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+    if (kind.endsWith("length")) {
+      expect(getReader).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reports HTTP failures without waiting for a capture tee", async () => {
+    const cancel = vi.fn();
+    const response = streamingResponse(cancel, 503);
+    const capture = response.clone();
+    const cancellationEntered = createDeferredCore();
+    const body = response.body!;
+    const cancelBody = body.cancel.bind(body);
+    vi.spyOn(body, "cancel").mockImplementation((reason) => {
+      cancellationEntered.resolve();
+      return cancelBody(reason);
+    });
+    const release = respond(
+      response,
+      archiveUrl,
+      vi.fn(async () => {
+        await capture.body?.cancel();
+      }),
+    );
+    const pending = install();
+    try {
+      await cancellationEntered.promise;
+      const result = await Promise.race([
+        pending,
+        new Promise<undefined>((resolve) => {
+          setImmediate(() => resolve(undefined));
+        }),
+      ]);
+      expectDownloadFailure(result, "HTTP 503");
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      await capture.body?.cancel();
+      await pending;
+    }
+  });
+
+  it("downloads archives with NaN timeout and failing release", async () => {
+    const release = vi.fn(async () => {
+      throw new Error("dispatcher close failed");
+    });
+    respond(new Response("tgz-bytes"), "https://cdn.example.com/releases/12345", release);
+    installPluginFromPathMock.mockImplementation(
+      async ({ path: archivePath }: { path: string }) => {
+        expect(await fs.readFile(archivePath, "utf8")).toBe("tgz-bytes");
+        if (process.platform !== "win32") {
+          expect((await fs.stat(archivePath)).mode & 0o777).toBe(0o666 & ~process.umask());
+        }
+        return { ok: true, pluginId: "frontend-design" };
       },
-      expectedError:
-        'invalid marketplace entry "frontend-design" in owner/repo: ' +
-        "remote marketplaces may not use git plugin sources",
-    },
-    {
-      name: "rejects remote marketplace absolute plugin paths",
-      manifest: {
-        plugins: [
-          {
-            name: "frontend-design",
-            source: {
-              type: "path",
-              path: "/tmp/frontend-design",
-            },
-          },
-        ],
+    );
+    expectMarketplaceInstallSuccess(await install(Number.NaN), {
+      marketplacePlugin: "frontend-design",
+      marketplaceSource: manifestPath,
+    });
+    expect(String(installPluginInput().path)).toMatch(/[\\/]frontend-design\.tgz$/);
+    expect(installPluginInput().installPolicyRequest).toMatchObject({
+      kind: "plugin-archive",
+      requestedSpecifier: `frontend-design@${manifestPath}`,
+      source: { kind: "archive", authority: "third-party", mutable: true, network: true },
+    });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["oversized", "file exceeds limit of 268435456 bytes (got at least 268435457)"],
+    ["interrupted", "archive stream failed"],
+  ] as const)("cancels and cleans up an %s archive stream", async (kind, error) => {
+    const beforeTempDirs = await listMarketplaceDownloadTempDirs();
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          kind === "oversized"
+            ? new Uint8Array(256 * 1024 * 1024 + 1)
+            : Buffer.from("partial archive"),
+        );
       },
-      expectedError:
-        'invalid marketplace entry "frontend-design" in owner/repo: ' +
-        "remote marketplaces may only use relative plugin paths",
-    },
-    {
-      name: "rejects remote marketplace HTTP plugin paths",
-      manifest: {
-        plugins: [
-          {
-            name: "frontend-design",
-            source: {
-              type: "path",
-              path: "https://evil.example/plugin.tgz",
-            },
-          },
-        ],
+      pull(controller) {
+        if (kind === "interrupted") {
+          controller.error(new Error(error));
+        }
       },
-      expectedError:
-        'invalid marketplace entry "frontend-design" in owner/repo: ' +
-        "remote marketplaces may not use HTTP(S) plugin paths",
-    },
-  ] as const)("$name", async ({ manifest, expectedError }) => {
-    await expectRemoteMarketplaceError({ manifest, expectedError });
+      cancel,
+    });
+    const response = new Response(body);
+    const arrayBuffer = vi.spyOn(response, "arrayBuffer");
+    const release = respond(response, "https://cdn.example.com/releases/frontend-design.tgz");
+    expectDownloadFailure(await install(), error);
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(body.locked).toBe(false);
+    expect(release).toHaveBeenCalledTimes(1);
+    if (kind === "oversized") {
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+    expect(await listMarketplaceDownloadTempDirs()).toEqual(beforeTempDirs);
+  });
+  it.each(["open fails", "write makes no progress"])("cleans up after %s", async (failure) => {
+    configureFsSafeNative({ mode: "off" });
+    const cancel = vi.fn();
+    const response = streamingResponse(cancel);
+    const release = respond(response);
+    const open = fs.open.bind(fs);
+    const attemptedPaths: string[] = [];
+    const downloads: Awaited<ReturnType<typeof fs.open>>[] = [];
+    vi.spyOn(fs, "open").mockImplementation(async (pathname, flags, mode) => {
+      const isDownload =
+        String(pathname).includes("openclaw-marketplace-download-") &&
+        (flags === "wx" || (typeof flags === "number" && (flags & constants.O_WRONLY) !== 0));
+      if (!isDownload) {
+        return open(pathname, flags, mode);
+      }
+      attemptedPaths.push(String(pathname));
+      if (failure === "open fails") {
+        throw Object.assign(new Error("download destination unavailable"), { code: "EACCES" });
+      }
+      const handle = await open(pathname, flags, mode);
+      downloads.push(handle);
+      vi.spyOn(handle, "write").mockImplementation(async (buffer) => ({ bytesWritten: 0, buffer }));
+      return handle;
+    });
+
+    expect(await install()).toEqual({
+      ok: false,
+      error: expect.stringContaining(
+        failure === "open fails"
+          ? "download destination unavailable"
+          : "file write made no progress",
+      ),
+    });
+    expect(attemptedPaths).toHaveLength(1);
+    for (const handle of downloads) {
+      await expect(handle.stat()).rejects.toMatchObject({ code: "EBADF" });
+    }
+    await expect(fs.stat(path.dirname(attemptedPaths[0]!))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(response.body?.locked).toBe(false);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(installPluginFromPathMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["invalid URL", "guard rejection"] as const)("sanitizes %s errors", async (failure) => {
+    const invalid = failure === "invalid URL";
+    if (!invalid) {
+      fetchWithSsrFGuardMock.mockRejectedValueOnce(
+        new Error(
+          "blocked\n\u001b[31mAuthorization: Bearer sk-1234567890abcdefghijklmnop\u001b[0m",
+        ),
+      );
+    }
+    const result = await install(
+      undefined,
+      invalid
+        ? "https://%/frontend-design.tgz"
+        : "https://user:pass@example.com/frontend-design.tgz",
+    );
+    if (invalid) {
+      expect(result).toEqual({ ok: false, error: "failed to download ***: Invalid URL" });
+      expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
+    } else {
+      assert(!result.ok);
+      expect(result.error).toContain(
+        "failed to download https://***:***@example.com/frontend-design.tgz:",
+      );
+      expect(result.error).toContain("Authorization: Bearer sk-123…");
+      expect(result.error).not.toContain("abcdefghijklmnop");
+      expect(result.error).not.toContain("user:pass@");
+      expect(Array.from(result.error).some((char) => char < " " || char === "\u007f")).toBe(false);
+    }
+    expect(installPluginFromPathMock).not.toHaveBeenCalled();
   });
 });

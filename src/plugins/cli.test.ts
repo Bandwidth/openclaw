@@ -1,348 +1,115 @@
-import { Command } from "commander";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { getPluginCliCommandDescriptors } from "./cli-root-descriptors.js";
 
-const mocks = vi.hoisted(() => ({
-  memoryRegister: vi.fn(),
-  otherRegister: vi.fn(),
-  memoryListAction: vi.fn(),
-  loadOpenClawPluginCliRegistry: vi.fn(),
-  loadOpenClawPlugins: vi.fn(),
-  applyPluginAutoEnable: vi.fn(),
+const mocks = vi.hoisted(() => ({ load: vi.fn(), snapshot: vi.fn() }));
+// mock-isolation: Manifest help must not initialize the runtime registry or hook runner.
+vi.mock("./loader-shared.js", () => {
+  throw new Error("Manifest CLI help imported the plugin runtime loader");
+});
+// mock-isolation: CLI discovery uses fixture registries without loading plugin runtimes.
+vi.mock("./loader.js", () => ({ loadOpenClawPluginCliRegistry: mocks.load }));
+// mock-isolation: Metadata selection uses the fixture snapshot, never host config or plugin state.
+vi.mock("../config/io.plugin-metadata.js", () => ({
+  resolveConfigWidePluginMetadataSnapshot: mocks.snapshot,
 }));
-
-vi.mock("./loader.js", () => ({
-  loadOpenClawPluginCliRegistry: (...args: unknown[]) =>
-    mocks.loadOpenClawPluginCliRegistry(...args),
-  loadOpenClawPlugins: (...args: unknown[]) => mocks.loadOpenClawPlugins(...args),
-}));
-
+// mock-isolation: Explicit fixture enablement keeps auto-detection outside descriptor discovery proof.
 vi.mock("../config/plugin-auto-enable.js", () => ({
-  applyPluginAutoEnable: (...args: unknown[]) => mocks.applyPluginAutoEnable(...args),
+  applyPluginAutoEnable: ({ config }: { config: OpenClawConfig }) => ({
+    config,
+    changes: [],
+    autoEnabledReasons: {},
+  }),
+}));
+vi.mock("./plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./plugin-metadata-snapshot.js")>()),
+  isPluginMetadataSnapshotCompatible: () => true,
+  rebasePluginMetadataSnapshotManifestRegistry: <T>(value: T) => value,
+  resolvePluginMetadataSnapshot: mocks.snapshot,
 }));
 
-import { getPluginCliCommandDescriptors, registerPluginCliCommands } from "./cli.js";
-
-function createProgram(existingCommandName?: string) {
-  const program = new Command();
-  if (existingCommandName) {
-    program.command(existingCommandName);
-  }
-  return program;
-}
-
-function createCliRegistry(params?: {
-  memoryCommands?: string[];
-  memoryDescriptors?: Array<{
-    name: string;
-    description: string;
-    hasSubcommands: boolean;
-  }>;
-}) {
+const descriptor = (name: string, description: string) => ({
+  name,
+  description,
+  hasSubcommands: true,
+});
+const matrixPlugin = {
+  id: "matrix",
+  origin: "bundled",
+  format: "openclaw",
+  cliCommands: [descriptor("matrix", "Matrix channel utilities")],
+};
+const legacyPlugin = { id: "legacy-cli", origin: "config", format: "openclaw" };
+function snapshot(
+  ...plugins: Array<{
+    id: string;
+    origin: string;
+    format: string;
+    cliCommands?: ReturnType<typeof descriptor>[];
+  }>
+) {
   return {
-    cliRegistrars: [
-      {
-        pluginId: "memory-core",
-        register: mocks.memoryRegister,
-        commands: params?.memoryCommands ?? ["memory"],
-        descriptors: params?.memoryDescriptors ?? [
-          {
-            name: "memory",
-            description: "Memory commands",
-            hasSubcommands: true,
-          },
-        ],
-        source: "bundled",
-      },
-      {
-        pluginId: "other",
-        register: mocks.otherRegister,
-        commands: ["other"],
-        descriptors: [],
-        source: "bundled",
-      },
-    ],
-  };
-}
-
-function createEmptyCliRegistry(params?: { diagnostics?: Array<{ message: string }> }) {
-  return {
-    cliRegistrars: [],
-    diagnostics: params?.diagnostics ?? [],
-  };
-}
-
-function expectPluginLoaderConfig(config: OpenClawConfig) {
-  expect(mocks.loadOpenClawPlugins).toHaveBeenCalledWith(
-    expect.objectContaining({
-      config,
-    }),
-  );
-}
-
-function createAutoEnabledCliFixture() {
-  const rawConfig = {
-    plugins: {},
-    channels: { demo: { enabled: true } },
-  } as OpenClawConfig;
-  const autoEnabledConfig = {
-    ...rawConfig,
-    plugins: {
-      entries: {
-        demo: { enabled: true },
-      },
+    policyHash: "test",
+    index: {
+      installRecords: {},
+      plugins: plugins.map(({ id, origin }) => ({
+        pluginId: id,
+        enabled: true,
+        origin,
+        ...(origin === "bundled" ? { enabledByDefault: true } : {}),
+      })),
     },
-  } as OpenClawConfig;
-  return { rawConfig, autoEnabledConfig };
+    manifestRegistry: { plugins, diagnostics: [] },
+    plugins,
+    diagnostics: [],
+    byPluginId: new Map(plugins.map((plugin) => [plugin.id, plugin])),
+    owners: {},
+  };
 }
+beforeEach(() => {
+  mocks.load.mockReset();
+  mocks.snapshot.mockReset();
+});
+afterEach(() => vi.restoreAllMocks());
 
-function expectAutoEnabledCliLoad(params: {
-  rawConfig: OpenClawConfig;
-  autoEnabledConfig: OpenClawConfig;
-}) {
-  expect(mocks.applyPluginAutoEnable).toHaveBeenCalledWith({
-    config: params.rawConfig,
-    env: process.env,
+it("loads manifest root help without plugin code and respects enabled policy", async () => {
+  const sibling = {
+    id: "external-cli",
+    origin: "global",
+    format: "openclaw",
+    cliCommands: [{ ...descriptor("external-cli", "External utilities"), hasSubcommands: false }],
+  };
+  const metadata = snapshot(matrixPlugin, sibling);
+  metadata.index.plugins.splice(1, 0, {
+    pluginId: "matrix",
+    enabled: true,
+    enabledByDefault: false,
+    origin: "bundled",
   });
-  expectPluginLoaderConfig(params.autoEnabledConfig);
-}
+  mocks.snapshot.mockReturnValue(metadata);
+  const config: OpenClawConfig = {
+    plugins: { entries: { matrix: { enabled: true }, "external-cli": { enabled: false } } },
+  };
+  await expect(getPluginCliCommandDescriptors(config)).resolves.toEqual(matrixPlugin.cliCommands);
+  config.plugins!.entries!.matrix = { enabled: false };
+  config.plugins!.entries!["external-cli"] = { enabled: true };
+  await expect(getPluginCliCommandDescriptors(config)).resolves.toEqual(sibling.cliCommands);
+  expect(mocks.load).not.toHaveBeenCalled();
+});
 
-describe("registerPluginCliCommands", () => {
-  beforeEach(() => {
-    mocks.memoryRegister.mockReset();
-    mocks.memoryRegister.mockImplementation(({ program }: { program: Command }) => {
-      const memory = program.command("memory").description("Memory commands");
-      memory.command("list").action(mocks.memoryListAction);
-    });
-    mocks.otherRegister.mockReset();
-    mocks.otherRegister.mockImplementation(({ program }: { program: Command }) => {
-      program.command("other").description("Other commands");
-    });
-    mocks.memoryListAction.mockReset();
-    mocks.loadOpenClawPluginCliRegistry.mockReset();
-    mocks.loadOpenClawPluginCliRegistry.mockResolvedValue(createCliRegistry());
-    mocks.loadOpenClawPlugins.mockReset();
-    mocks.loadOpenClawPlugins.mockReturnValue({
-      ...createCliRegistry(),
-      diagnostics: [],
-    });
-    mocks.applyPluginAutoEnable.mockReset();
-    mocks.applyPluginAutoEnable.mockImplementation(({ config }) => ({ config, changes: [] }));
-  });
-
-  it("skips plugin CLI registrars when commands already exist", async () => {
-    const program = createProgram("memory");
-
-    await registerPluginCliCommands(program, {} as OpenClawConfig);
-
-    expect(mocks.memoryRegister).not.toHaveBeenCalled();
-    expect(mocks.otherRegister).toHaveBeenCalledTimes(1);
-  });
-
-  it("forwards an explicit env to plugin loading", async () => {
-    const env = { OPENCLAW_HOME: "/srv/openclaw-home" } as NodeJS.ProcessEnv;
-
-    await registerPluginCliCommands(createProgram(), {} as OpenClawConfig, env);
-
-    expect(mocks.loadOpenClawPlugins).toHaveBeenCalledWith(
-      expect.objectContaining({
-        env,
-      }),
-    );
-  });
-
-  it("loads plugin CLI commands from the auto-enabled config snapshot", async () => {
-    const { rawConfig, autoEnabledConfig } = createAutoEnabledCliFixture();
-    mocks.applyPluginAutoEnable.mockReturnValue({ config: autoEnabledConfig, changes: [] });
-
-    await registerPluginCliCommands(createProgram(), rawConfig);
-
-    expectAutoEnabledCliLoad({ rawConfig, autoEnabledConfig });
-    expect(mocks.memoryRegister).toHaveBeenCalledWith(
-      expect.objectContaining({
-        config: autoEnabledConfig,
-      }),
-    );
-  });
-
-  it("loads root-help descriptors through the dedicated non-activating CLI collector", async () => {
-    const { rawConfig, autoEnabledConfig } = createAutoEnabledCliFixture();
-    mocks.applyPluginAutoEnable.mockReturnValue({ config: autoEnabledConfig, changes: [] });
-    mocks.loadOpenClawPluginCliRegistry.mockResolvedValue({
-      cliRegistrars: [
-        {
-          pluginId: "matrix",
-          register: vi.fn(),
-          commands: ["matrix"],
-          descriptors: [
-            {
-              name: "matrix",
-              description: "Matrix channel utilities",
-              hasSubcommands: true,
-            },
-          ],
-          source: "bundled",
-        },
-        {
-          pluginId: "duplicate-matrix",
-          register: vi.fn(),
-          commands: ["matrix"],
-          descriptors: [
-            {
-              name: "matrix",
-              description: "Duplicate Matrix channel utilities",
-              hasSubcommands: true,
-            },
-          ],
-          source: "bundled",
-        },
-      ],
-    });
-
-    await expect(getPluginCliCommandDescriptors(rawConfig)).resolves.toEqual([
+it("preserves deduplicated manifest root help alongside a legacy plugin", async () => {
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  mocks.snapshot.mockReturnValue(
+    snapshot(
       {
-        name: "matrix",
-        description: "Matrix channel utilities",
-        hasSubcommands: true,
+        ...matrixPlugin,
+        cliCommands: [...matrixPlugin.cliCommands, ...matrixPlugin.cliCommands],
       },
-    ]);
-    expect(mocks.loadOpenClawPluginCliRegistry).toHaveBeenCalledWith(
-      expect.objectContaining({
-        config: autoEnabledConfig,
-      }),
-    );
-  });
-
-  it("keeps runtime CLI command registration on the full plugin loader for legacy channel plugins", async () => {
-    const { rawConfig, autoEnabledConfig } = createAutoEnabledCliFixture();
-    mocks.applyPluginAutoEnable.mockReturnValue({ config: autoEnabledConfig, changes: [] });
-    mocks.loadOpenClawPlugins.mockReturnValue(
-      createCliRegistry({
-        memoryCommands: ["legacy-channel"],
-        memoryDescriptors: [
-          {
-            name: "legacy-channel",
-            description: "Legacy channel commands",
-            hasSubcommands: true,
-          },
-        ],
-      }),
-    );
-
-    await registerPluginCliCommands(createProgram(), rawConfig, undefined, undefined, {
-      mode: "lazy",
-    });
-
-    expect(mocks.loadOpenClawPlugins).toHaveBeenCalledWith(
-      expect.objectContaining({
-        config: autoEnabledConfig,
-      }),
-    );
-    expect(mocks.loadOpenClawPluginCliRegistry).not.toHaveBeenCalled();
-  });
-
-  it("falls back to awaited CLI metadata collection when runtime loading ignored async registration", async () => {
-    const asyncRegistrar = vi.fn(async ({ program }: { program: Command }) => {
-      const asyncCommand = program.command("async-cli").description("Async CLI");
-      asyncCommand.command("run").action(mocks.memoryListAction);
-    });
-    mocks.loadOpenClawPlugins.mockReturnValue(
-      createEmptyCliRegistry({
-        diagnostics: [
-          {
-            message: "plugin register returned a promise; async registration is ignored",
-          },
-        ],
-      }),
-    );
-    mocks.loadOpenClawPluginCliRegistry.mockResolvedValue({
-      cliRegistrars: [
-        {
-          pluginId: "async-plugin",
-          register: asyncRegistrar,
-          commands: ["async-cli"],
-          descriptors: [
-            {
-              name: "async-cli",
-              description: "Async CLI",
-              hasSubcommands: true,
-            },
-          ],
-          source: "bundled",
-        },
-      ],
-      diagnostics: [],
-    });
-    const program = createProgram();
-    program.exitOverride();
-
-    await registerPluginCliCommands(program, {} as OpenClawConfig, undefined, undefined, {
-      mode: "lazy",
-    });
-
-    expect(mocks.loadOpenClawPluginCliRegistry).toHaveBeenCalledTimes(1);
-    await program.parseAsync(["async-cli", "run"], { from: "user" });
-    expect(asyncRegistrar).toHaveBeenCalledTimes(1);
-    expect(mocks.memoryListAction).toHaveBeenCalledTimes(1);
-  });
-
-  it("lazy-registers descriptor-backed plugin commands on first invocation", async () => {
-    const program = createProgram();
-    program.exitOverride();
-
-    await registerPluginCliCommands(program, {} as OpenClawConfig, undefined, undefined, {
-      mode: "lazy",
-    });
-
-    expect(program.commands.map((command) => command.name())).toEqual(["memory", "other"]);
-    expect(mocks.memoryRegister).not.toHaveBeenCalled();
-    expect(mocks.otherRegister).toHaveBeenCalledTimes(1);
-
-    await program.parseAsync(["memory", "list"], { from: "user" });
-
-    expect(mocks.memoryRegister).toHaveBeenCalledTimes(1);
-    expect(mocks.memoryListAction).toHaveBeenCalledTimes(1);
-  });
-
-  it("falls back to eager registration when descriptors do not cover every command root", async () => {
-    mocks.loadOpenClawPlugins.mockReturnValue(
-      createCliRegistry({
-        memoryCommands: ["memory", "memory-admin"],
-        memoryDescriptors: [
-          {
-            name: "memory",
-            description: "Memory commands",
-            hasSubcommands: true,
-          },
-        ],
-      }),
-    );
-    mocks.memoryRegister.mockImplementation(({ program }: { program: Command }) => {
-      program.command("memory");
-      program.command("memory-admin");
-    });
-
-    await registerPluginCliCommands(createProgram(), {} as OpenClawConfig, undefined, undefined, {
-      mode: "lazy",
-    });
-
-    expect(mocks.memoryRegister).toHaveBeenCalledTimes(1);
-  });
-
-  it("registers a selected plugin primary eagerly during lazy startup", async () => {
-    const program = createProgram();
-    program.exitOverride();
-
-    await registerPluginCliCommands(program, {} as OpenClawConfig, undefined, undefined, {
-      mode: "lazy",
-      primary: "memory",
-    });
-
-    expect(program.commands.filter((command) => command.name() === "memory")).toHaveLength(1);
-
-    await program.parseAsync(["memory", "list"], { from: "user" });
-
-    expect(mocks.memoryRegister).toHaveBeenCalledTimes(1);
-    expect(mocks.memoryListAction).toHaveBeenCalledTimes(1);
-  });
+      legacyPlugin,
+    ),
+  );
+  const config: OpenClawConfig = { plugins: { entries: { "legacy-cli": { enabled: true } } } };
+  await expect(getPluginCliCommandDescriptors(config)).resolves.toEqual(matrixPlugin.cliCommands);
+  expect(stderr).not.toHaveBeenCalled();
+  expect(mocks.load).not.toHaveBeenCalled();
 });

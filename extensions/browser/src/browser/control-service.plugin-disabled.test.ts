@@ -1,7 +1,7 @@
+// Browser tests cover control service.plugin disabled plugin behavior.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  ensureBrowserControlAuth: vi.fn(async () => ({ generatedToken: false })),
   createBrowserRuntimeState: vi.fn(async () => ({ ok: true })),
   loadConfig: vi.fn(() => ({
     browser: {
@@ -17,10 +17,14 @@ const mocks = vi.hoisted(() => ({
   })),
 }));
 
-vi.mock("../config/config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/config.js")>();
+vi.mock("openclaw/plugin-sdk/runtime-config-snapshot", async () => {
+  const actual = await vi.importActual<
+    typeof import("openclaw/plugin-sdk/runtime-config-snapshot")
+  >("openclaw/plugin-sdk/runtime-config-snapshot");
   return {
     ...actual,
+    readRuntimeConfig: mocks.loadConfig,
+    captureRuntimeConfigAsyncReader: () => async () => mocks.loadConfig(),
     loadConfig: mocks.loadConfig,
   };
 });
@@ -33,31 +37,28 @@ vi.mock("./config.js", () => ({
   })),
 }));
 
-vi.mock("./control-auth.js", () => ({
-  ensureBrowserControlAuth: mocks.ensureBrowserControlAuth,
-}));
-
 vi.mock("./runtime-lifecycle.js", () => ({
   createBrowserRuntimeState: mocks.createBrowserRuntimeState,
   stopBrowserRuntime: vi.fn(async () => {}),
 }));
 
-let startBrowserControlServiceFromConfig: typeof import("../control-service.js").startBrowserControlServiceFromConfig;
+vi.mock("./server-context.js", () => ({
+  createBrowserRouteContext: vi.fn(),
+}));
+
+const { startBrowserControlServiceFromConfig } = await import("../control-service.js");
+vi.doUnmock("./server-context.js");
 
 describe("startBrowserControlServiceFromConfig", () => {
-  beforeEach(async () => {
-    mocks.ensureBrowserControlAuth.mockClear();
+  beforeEach(() => {
     mocks.createBrowserRuntimeState.mockClear();
     mocks.loadConfig.mockClear();
-    vi.resetModules();
-    ({ startBrowserControlServiceFromConfig } = await import("../control-service.js"));
   });
 
   it("does not start the default service when the browser plugin is disabled", async () => {
     const started = await startBrowserControlServiceFromConfig();
 
     expect(started).toBeNull();
-    expect(mocks.ensureBrowserControlAuth).not.toHaveBeenCalled();
     expect(mocks.createBrowserRuntimeState).not.toHaveBeenCalled();
   });
 });

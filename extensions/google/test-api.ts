@@ -1,1 +1,1 @@
-export { buildGoogleGeminiCliBackend } from "./cli-backend.js";
+export { createGoogleGenerativeAiTransportStreamFn } from "./transport-stream.js";

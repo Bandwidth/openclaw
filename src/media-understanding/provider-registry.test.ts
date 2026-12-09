@@ -1,61 +1,53 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { createEmptyPluginRegistry } from "../plugins/registry.js";
-import { setActivePluginRegistry } from "../plugins/runtime.js";
+import { describe, expect, it, vi } from "vitest";
+import type { OpenClawConfig } from "../config/types.js";
+import { mediaModels } from "./media-config.test-support.js";
 import {
   buildMediaUnderstandingRegistry,
   getMediaUnderstandingProvider,
 } from "./provider-registry.js";
 
+// mock-isolation: Test explicit registry entries without loading installed providers.
+vi.mock("../plugins/capability-provider-runtime.js", () => ({
+  resolvePluginCapabilityProviders: () => [],
+}));
+
+const cfg: OpenClawConfig = { models: mediaModels("acme", "vision", ["text", "image"]) };
+
 describe("media-understanding provider registry", () => {
-  afterEach(() => {
-    setActivePluginRegistry(createEmptyPluginRegistry());
-  });
-
-  it("returns no providers by default when no active registry is present", () => {
-    const registry = buildMediaUnderstandingRegistry();
-    expect(getMediaUnderstandingProvider("groq", registry)).toBeUndefined();
-    expect(getMediaUnderstandingProvider("deepgram", registry)).toBeUndefined();
-  });
-
-  it("merges plugin-registered media providers into the active registry", async () => {
-    const pluginRegistry = createEmptyPluginRegistry();
-    pluginRegistry.mediaUnderstandingProviders.push({
-      pluginId: "google",
-      pluginName: "Google Plugin",
-      source: "test",
-      provider: {
-        id: "google",
-        capabilities: ["image", "audio", "video"],
-        describeImage: async () => ({ text: "plugin image" }),
-        transcribeAudio: async () => ({ text: "plugin audio" }),
-        describeVideo: async () => ({ text: "plugin video" }),
+  it("preserves partial native overrides for dispatch", () => {
+    const overrideImage = vi.fn(async () => ({ text: "override image" }));
+    const registered = { id: "acme", capabilities: ["audio" as const] };
+    expect(
+      buildMediaUnderstandingRegistry(undefined, cfg, [registered]).get("acme")?.capabilities,
+    ).toEqual(["audio"]);
+    const registry = buildMediaUnderstandingRegistry(
+      {
+        acme: { id: "acme", capabilities: ["image"], describeImage: overrideImage },
       },
+      cfg,
+      [registered],
+    );
+    expect(getMediaUnderstandingProvider("acme", registry)).toMatchObject({
+      capabilities: ["image"],
+      describeImage: overrideImage,
     });
-    setActivePluginRegistry(pluginRegistry);
-
-    const registry = buildMediaUnderstandingRegistry();
-    const provider = getMediaUnderstandingProvider("gemini", registry);
-
-    expect(provider?.id).toBe("google");
-    expect(await provider?.describeVideo?.({} as never)).toEqual({ text: "plugin video" });
+    expect(getMediaUnderstandingProvider("acme", registry)?.describeImages).toBeUndefined();
   });
 
-  it("keeps provider id normalization behavior for plugin-owned providers", () => {
-    const pluginRegistry = createEmptyPluginRegistry();
-    pluginRegistry.mediaUnderstandingProviders.push({
-      pluginId: "google",
-      pluginName: "Google Plugin",
-      source: "test",
-      provider: {
-        id: "google",
-        capabilities: ["image", "audio", "video"],
+  it("auto-registers media-understanding for config providers with image-capable models (#51392)", () => {
+    const imageConfig: OpenClawConfig = {
+      models: {
+        providers: {
+          ...mediaModels("glm", "glm-4.6v", ["text", "image"]).providers,
+          ...mediaModels("textOnly", "text-model", ["text"]).providers,
+        },
       },
-    });
-    setActivePluginRegistry(pluginRegistry);
-
-    const registry = buildMediaUnderstandingRegistry();
-    const provider = getMediaUnderstandingProvider("gemini", registry);
-
-    expect(provider?.id).toBe("google");
+    };
+    const registry = buildMediaUnderstandingRegistry(undefined, imageConfig);
+    const provider = getMediaUnderstandingProvider("glm", registry);
+    expect(provider).toMatchObject({ id: "glm", capabilities: ["image"] });
+    expect(provider?.describeImage).toBeUndefined();
+    expect(provider?.describeImages).toBeUndefined();
+    expect(getMediaUnderstandingProvider("textOnly", registry)).toBeUndefined();
   });
 });

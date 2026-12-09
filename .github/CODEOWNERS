@@ -1,55 +1,37 @@
-# Protect the ownership rules themselves.
-* @Bandwidth/band-innovation @Bandwidth/band-innovation-github-repo-admin
-/.github/CODEOWNERS
+# Hard security tier: an independent SecOps review is required for every author.
+# Enable required code-owner reviews and dismiss stale approvals in branch protection.
+# Last matching rule wins. Keep SecOps the sole owner of these paths: listing
+# another team on the same line would allow that team to satisfy the requirement.
 
-# WARNING: GitHub CODEOWNERS uses last-match-wins semantics.
-# If you add overlapping rules below the secops block, include @openclaw/secops
-# on those entries too or you can silently remove required secops review.
-# Security-sensitive code, config, and docs require secops review.
-/SECURITY.md
-/.github/dependabot.yml
-/.github/codeql/
-/.github/workflows/codeql.yml
-/src/security/
-/src/secrets/
-/src/config/*secret*.ts
-/src/config/**/*secret*.ts
-/src/gateway/*auth*.ts
-/src/gateway/**/*auth*.ts
-/src/gateway/*secret*.ts
-/src/gateway/**/*secret*.ts
-/src/gateway/security-path*.ts
-/src/gateway/resolve-configured-secret-input-string*.ts
-/src/gateway/protocol/**/*secret*.ts
-/src/gateway/server-methods/secrets*.ts
-/src/agents/*auth*.ts
-/src/agents/**/*auth*.ts
-/src/agents/auth-profiles*.ts
-/src/agents/auth-health*.ts
-/src/agents/auth-profiles/
-/src/agents/sandbox.ts
-/src/agents/sandbox-*.ts
-/src/agents/sandbox/
-/src/infra/secret-file*.ts
-/src/cron/stagger.ts
-/src/cron/service/jobs.ts
-/docs/security/
-/docs/gateway/authentication.md
-/docs/gateway/sandbox-vs-tool-policy-vs-elevated.md
-/docs/gateway/sandboxing.md
-/docs/gateway/secrets-plan-contract.md
-/docs/gateway/secrets.md
-/docs/gateway/security/
-/docs/cli/approvals.md
-/docs/cli/sandbox.md
-/docs/cli/security.md
-/docs/cli/secrets.md
-/docs/reference/secretref-credential-surface.md
-/docs/reference/secretref-user-supplied-credentials-matrix.json
+# Security policy and ownership determine who can approve protected changes.
+/.github/CODEOWNERS @openclaw/openclaw-secops
+/SECURITY.md @openclaw/openclaw-secops
+
+# CodeQL policy, queries, and execution; vulnerability update and workflow-audit policy.
+/.github/codeql/ @openclaw/openclaw-secops
+/.github/workflows/codeql*.yml @openclaw/openclaw-secops
+/.github/dependabot.yml @openclaw/openclaw-secops
+/.github/zizmor.yml @openclaw/openclaw-secops
+
+# Security-review classification, authorization, publication, and trusted API reads.
+/.github/workflows/security-review.yml @openclaw/openclaw-secops
+/scripts/github/dependency-guard.mjs @openclaw/openclaw-secops
+/scripts/github/dependency-manifests.mjs @openclaw/openclaw-secops
+/scripts/github/security-sensitive-guard.mjs @openclaw/openclaw-secops
+/scripts/github/security-review.mjs @openclaw/openclaw-secops
+/scripts/github/security-review-event.mjs @openclaw/openclaw-secops
+/scripts/github/security-review-rollout.mjs @openclaw/openclaw-secops
+/.github/security-review-policy.yml @openclaw/openclaw-secops
+/.github/actions/setup-security-review/ @openclaw/openclaw-secops
+/scripts/github/security-review-policy.mjs @openclaw/openclaw-secops
+/scripts/github/guard-review.mjs @openclaw/openclaw-secops
+/scripts/github/guard-shared.mjs @openclaw/openclaw-secops
+/scripts/lib/bounded-response.mjs @openclaw/openclaw-secops
+/scripts/lib/release-version.mjs @openclaw/openclaw-secops
 
 # Release workflow and its supporting release-path checks.
-/.github/workflows/openclaw-npm-release.yml
-/docs/reference/RELEASING.md
-/scripts/openclaw-npm-publish.sh
-/scripts/openclaw-npm-release-check.ts
-/scripts/release-check.ts
+/.github/workflows/openclaw-npm-release.yml @openclaw/openclaw-release-managers
+/docs/reference/RELEASING.md @openclaw/openclaw-release-managers
+/scripts/openclaw-npm-publish.sh @openclaw/openclaw-release-managers
+/scripts/openclaw-npm-release-check.ts @openclaw/openclaw-release-managers
+/scripts/release-check.ts @openclaw/openclaw-release-managers

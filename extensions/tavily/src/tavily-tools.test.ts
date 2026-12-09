@@ -1,21 +1,11 @@
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-runtime";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import plugin from "../index.js";
-import {
-  DEFAULT_TAVILY_BASE_URL,
-  DEFAULT_TAVILY_EXTRACT_TIMEOUT_SECONDS,
-  DEFAULT_TAVILY_SEARCH_TIMEOUT_SECONDS,
-  resolveTavilyApiKey,
-  resolveTavilyBaseUrl,
-  resolveTavilyExtractTimeoutSeconds,
-  resolveTavilySearchConfig,
-  resolveTavilySearchTimeoutSeconds,
-} from "./config.js";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { assert, beforeEach, expect, it, vi } from "vitest";
+import { createTavilyWebSearchProvider } from "../web-search-contract-api.js";
+import { captureTavilyTools } from "./tavily-tools.test-support.js";
 
 const { runTavilySearch, runTavilyExtract } = vi.hoisted(() => ({
   runTavilySearch: vi.fn(async (params: Record<string, unknown>) => params),
-  runTavilyExtract: vi.fn(async (params: unknown) => ({ ok: true, params })),
+  runTavilyExtract: vi.fn(async (params: Record<string, unknown>) => ({ ok: true, params })),
 }));
 
 vi.mock("./tavily-client.js", () => ({
@@ -23,276 +13,83 @@ vi.mock("./tavily-client.js", () => ({
   runTavilyExtract,
 }));
 
-function fakeApi(): OpenClawPluginApi {
-  return {
-    config: {},
-  } as OpenClawPluginApi;
+function configWithWebSearch(webSearch: Record<string, unknown>): OpenClawConfig {
+  return { plugins: { entries: { tavily: { config: { webSearch } } } } };
 }
 
-describe("tavily tools", () => {
-  let createTavilyWebSearchProvider: typeof import("./tavily-search-provider.js").createTavilyWebSearchProvider;
-  let createTavilySearchTool: typeof import("./tavily-search-tool.js").createTavilySearchTool;
-  let createTavilyExtractTool: typeof import("./tavily-extract-tool.js").createTavilyExtractTool;
-  let tavilyClientTesting: typeof import("./tavily-client.js").__testing;
+beforeEach(() => {
+  runTavilySearch.mockReset().mockImplementation(async (params) => params);
+  runTavilyExtract.mockReset().mockImplementation(async (params) => ({ ok: true, params }));
+  vi.unstubAllEnvs();
+});
 
-  beforeAll(async () => {
-    vi.resetModules();
-    ({ createTavilyWebSearchProvider } = await import("./tavily-search-provider.js"));
-    ({ createTavilySearchTool } = await import("./tavily-search-tool.js"));
-    ({ createTavilyExtractTool } = await import("./tavily-extract-tool.js"));
-    ({ __testing: tavilyClientTesting } =
-      await vi.importActual<typeof import("./tavily-client.js")>("./tavily-client.js"));
+function providerTool() {
+  const tool = createTavilyWebSearchProvider().createTool({ config: {} });
+  assert(tool, "Expected tool definition");
+  return tool;
+}
+
+it.each(["web_search", "search", "extract"] as const)("forwards %s aborts", async (operation) => {
+  const args = operation === "extract" ? { urls: ["https://example.com"] } : { query: "cancel" };
+  const execute =
+    operation === "web_search"
+      ? (signal: AbortSignal) => providerTool().execute(args, { signal })
+      : (signal: AbortSignal) =>
+          captureTavilyTools()(`tavily_${operation}`).execute("cancel", args, signal);
+  const networkOwner = operation === "extract" ? runTavilyExtract : runTavilySearch;
+  const controller = new AbortController();
+  await execute(controller.signal);
+  expect(networkOwner).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
+  controller.abort(new Error("preflight aborted"));
+  await expect(execute(controller.signal)).rejects.toBe(controller.signal.reason);
+  expect(networkOwner).toHaveBeenCalledOnce();
+});
+
+it("normalizes generic Tavily search count before dispatch", async () => {
+  const tool = providerTool();
+  const result = await tool.execute({ query: "weather sf", count: "7" });
+  expect(result).toEqual({ cfg: {}, query: "weather sf", maxResults: 7 });
+  await expect(tool.execute({ query: "weather sf", count: "7.5" })).rejects.toThrow(
+    "count must be an integer from 1 to 20",
+  );
+});
+
+it("late-binds tools to the resolved runtime config snapshot", async () => {
+  const rawConfig = configWithWebSearch({
+    apiKey: { source: "exec", provider: "default", id: "printf resolved-key" },
   });
-
-  beforeEach(() => {
-    runTavilySearch.mockReset();
-    runTavilySearch.mockImplementation(async (params: Record<string, unknown>) => params);
-    runTavilyExtract.mockReset();
-    runTavilyExtract.mockImplementation(async (params: unknown) => ({ ok: true, params }));
-    vi.unstubAllEnvs();
+  const runtimeConfig = configWithWebSearch({ apiKey: "resolved-key" });
+  const tools = captureTavilyTools(rawConfig);
+  const searchTool = tools("tavily_search", { config: rawConfig, runtimeConfig });
+  const extractTool = tools("tavily_extract", {
+    config: rawConfig,
+    getRuntimeConfig: () => runtimeConfig,
   });
+  expect(searchTool.resultContentSource).toBe("network");
+  expect(extractTool.resultContentSource).toBe("network");
+  await searchTool.execute("search-call", { query: "openclaw" });
+  await extractTool.execute("extract-call", { urls: ["https://example.com"] });
+  expect(runTavilySearch.mock.calls[0]?.[0]?.cfg).toBe(runtimeConfig);
+  expect(runTavilySearch.mock.calls[0]?.[0]?.query).toBe("openclaw");
+  expect(runTavilyExtract.mock.calls[0]?.[0]?.cfg).toBe(runtimeConfig);
+  expect(runTavilyExtract.mock.calls[0]?.[0]?.urls).toEqual(["https://example.com"]);
+});
 
-  it("exposes the expected metadata and selection wiring", () => {
-    const provider = createTavilyWebSearchProvider();
-    if (!provider.applySelectionConfig) {
-      throw new Error("Expected applySelectionConfig to be defined");
-    }
-    const applied = provider.applySelectionConfig({});
+it("rejects chunks_per_source without query", async () => {
+  const tool = captureTavilyTools()("tavily_extract");
+  const result = tool.execute("id", { urls: ["https://example.com"], chunks_per_source: 2 });
+  await expect(result).rejects.toThrow(
+    "tavily_extract requires query when chunks_per_source is set.",
+  );
+  expect(runTavilyExtract).not.toHaveBeenCalled();
+});
 
-    expect(provider.id).toBe("tavily");
-    expect(provider.credentialPath).toBe("plugins.entries.tavily.config.webSearch.apiKey");
-    expect(applied.plugins?.entries?.tavily?.enabled).toBe(true);
-  });
-
-  it("registers web search provider and two tools", () => {
-    const registrations: {
-      webSearchProviders: unknown[];
-      tools: unknown[];
-    } = { webSearchProviders: [], tools: [] };
-
-    const mockApi = {
-      registerWebSearchProvider(provider: unknown) {
-        registrations.webSearchProviders.push(provider);
-      },
-      registerTool(tool: unknown) {
-        registrations.tools.push(tool);
-      },
-      config: {},
-    };
-
-    plugin.register(mockApi as never);
-
-    expect(plugin.id).toBe("tavily");
-    expect(plugin.name).toBe("Tavily Plugin");
-    expect(registrations.webSearchProviders).toHaveLength(1);
-    expect(registrations.tools).toHaveLength(2);
-
-    const provider = registrations.webSearchProviders[0] as Record<string, unknown>;
-    expect(provider.id).toBe("tavily");
-    expect(provider.autoDetectOrder).toBe(70);
-    expect(provider.envVars).toEqual(["TAVILY_API_KEY"]);
-
-    const toolNames = registrations.tools.map((t) => (t as Record<string, unknown>).name);
-    expect(toolNames).toContain("tavily_search");
-    expect(toolNames).toContain("tavily_extract");
-  });
-
-  it("maps generic provider args into Tavily search params", async () => {
-    const provider = createTavilyWebSearchProvider();
-    const tool = provider.createTool({
-      config: { test: true },
-    } as never);
-    if (!tool) {
-      throw new Error("Expected tool definition");
-    }
-
-    const result = await tool.execute({
-      query: "weather sf",
-      count: 7,
-    });
-
-    expect(runTavilySearch).toHaveBeenCalledWith({
-      cfg: { test: true },
-      query: "weather sf",
-      maxResults: 7,
-    });
-    expect(result).toEqual({
-      cfg: { test: true },
-      query: "weather sf",
-      maxResults: 7,
-    });
-  });
-
-  it("normalizes optional parameters before invoking Tavily", async () => {
-    runTavilySearch.mockImplementationOnce(async (params: Record<string, unknown>) => ({
-      ok: true,
-      params,
-    }));
-    const tool = createTavilySearchTool({
-      config: { env: "test" },
-    } as never);
-
-    const result = await tool.execute("call-1", {
-      query: "best docs",
-      search_depth: "advanced",
-      topic: "news",
-      max_results: 5,
-      include_answer: true,
-      time_range: "week",
-      include_domains: ["docs.openclaw.ai", "", "openclaw.ai"],
-      exclude_domains: ["bad.example", ""],
-    });
-
-    expect(runTavilySearch).toHaveBeenCalledWith({
-      cfg: { env: "test" },
-      query: "best docs",
-      searchDepth: "advanced",
-      topic: "news",
-      maxResults: 5,
-      includeAnswer: true,
-      timeRange: "week",
-      includeDomains: ["docs.openclaw.ai", "openclaw.ai"],
-      excludeDomains: ["bad.example"],
-    });
-    expect(result).toMatchObject({
-      details: {
-        ok: true,
-        params: {
-          cfg: { env: "test" },
-          query: "best docs",
-          searchDepth: "advanced",
-          topic: "news",
-          maxResults: 5,
-          includeAnswer: true,
-          timeRange: "week",
-          includeDomains: ["docs.openclaw.ai", "openclaw.ai"],
-          excludeDomains: ["bad.example"],
-        },
-      },
-    });
-    expect(result.content[0]).toMatchObject({
-      type: "text",
-    });
-  });
-
-  it("drops empty domain arrays and forwards query-scoped chunking", async () => {
-    runTavilySearch.mockImplementationOnce(async (params: Record<string, unknown>) => ({
-      ok: true,
-      params,
-    }));
-    const searchTool = createTavilySearchTool({
-      config: { env: "test" },
-    } as never);
-
-    await expect(
-      searchTool.execute("call-2", {
-        query: "simple",
-        include_domains: [""],
-        exclude_domains: [],
-      }),
-    ).resolves.toMatchObject({
-      details: {
-        ok: true,
-        params: {
-          cfg: { env: "test" },
-          query: "simple",
-          includeAnswer: false,
-        },
-      },
-    });
-
-    const extractTool = createTavilyExtractTool(fakeApi());
-    await extractTool.execute("id", {
-      urls: ["https://example.com"],
-      query: "pricing",
-      chunks_per_source: 2,
-    });
-
-    expect(runTavilyExtract).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cfg: {},
-        urls: ["https://example.com"],
-        query: "pricing",
-        chunksPerSource: 2,
-      }),
-    );
-  });
-
-  it("rejects chunks_per_source without query", async () => {
-    const tool = createTavilyExtractTool(fakeApi());
-
-    await expect(
-      tool.execute("id", {
-        urls: ["https://example.com"],
-        chunks_per_source: 2,
-      }),
-    ).rejects.toThrow("tavily_extract requires query when chunks_per_source is set.");
-
-    expect(runTavilyExtract).not.toHaveBeenCalled();
-  });
-
-  it("reads plugin web search config and prefers it over env defaults", () => {
-    vi.stubEnv("TAVILY_API_KEY", "env-key");
-    vi.stubEnv("TAVILY_BASE_URL", "https://env.tavily.test");
-
-    const cfg = {
-      plugins: {
-        entries: {
-          tavily: {
-            config: {
-              webSearch: {
-                apiKey: "plugin-key",
-                baseUrl: "https://plugin.tavily.test",
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig;
-
-    expect(resolveTavilySearchConfig(cfg)).toEqual({
-      apiKey: "plugin-key",
-      baseUrl: "https://plugin.tavily.test",
-    });
-    expect(resolveTavilyApiKey(cfg)).toBe("plugin-key");
-    expect(resolveTavilyBaseUrl(cfg)).toBe("https://plugin.tavily.test");
-  });
-
-  it("falls back to environment values and defaults", () => {
-    vi.stubEnv("TAVILY_API_KEY", "env-key");
-    vi.stubEnv("TAVILY_BASE_URL", "https://env.tavily.test");
-
-    expect(resolveTavilyApiKey()).toBe("env-key");
-    expect(resolveTavilyBaseUrl()).toBe("https://env.tavily.test");
-    expect(resolveTavilyBaseUrl({} as OpenClawConfig)).not.toBe(DEFAULT_TAVILY_BASE_URL);
-    expect(resolveTavilySearchTimeoutSeconds()).toBe(DEFAULT_TAVILY_SEARCH_TIMEOUT_SECONDS);
-    expect(resolveTavilyExtractTimeoutSeconds()).toBe(DEFAULT_TAVILY_EXTRACT_TIMEOUT_SECONDS);
-  });
-
-  it("accepts positive numeric timeout overrides and floors them", () => {
-    expect(resolveTavilySearchTimeoutSeconds(19.9)).toBe(19);
-    expect(resolveTavilyExtractTimeoutSeconds(42.7)).toBe(42);
-    expect(resolveTavilySearchTimeoutSeconds(0)).toBe(DEFAULT_TAVILY_SEARCH_TIMEOUT_SECONDS);
-    expect(resolveTavilyExtractTimeoutSeconds(Number.NaN)).toBe(
-      DEFAULT_TAVILY_EXTRACT_TIMEOUT_SECONDS,
-    );
-  });
-
-  it("appends endpoints to reverse-proxy base urls", () => {
-    expect(tavilyClientTesting.resolveEndpoint("https://proxy.example/api/tavily", "/search")).toBe(
-      "https://proxy.example/api/tavily/search",
-    );
-    expect(
-      tavilyClientTesting.resolveEndpoint("https://proxy.example/api/tavily/", "/extract"),
-    ).toBe("https://proxy.example/api/tavily/extract");
-  });
-
-  it("falls back to the default host for invalid base urls", () => {
-    expect(tavilyClientTesting.resolveEndpoint("not a url", "/search")).toBe(
-      "https://api.tavily.com/search",
-    );
-    expect(tavilyClientTesting.resolveEndpoint("", "/extract")).toBe(
-      "https://api.tavily.com/extract",
-    );
-  });
+it("rejects blank extract URLs before Tavily calls and trims valid URLs", async () => {
+  const tool = captureTavilyTools()("tavily_extract");
+  await expect(tool.execute("extract", { urls: ["   "] })).rejects.toThrow(
+    "tavily_extract requires at least one URL.",
+  );
+  expect(runTavilyExtract).not.toHaveBeenCalled();
+  await tool.execute("extract", { urls: [" https://example.com/article "] });
+  expect(runTavilyExtract.mock.calls[0]?.[0]?.urls).toEqual(["https://example.com/article"]);
 });
